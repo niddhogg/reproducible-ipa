@@ -250,7 +250,7 @@
 <section class="hero">
   <div class="wrap">
     <div class="hero-one">
-      <div class="kicker">checkable source code for iPhone, Apple Watch and Mac</div>
+      <div class="kicker">reproducible builds for iPhone, Apple Watch and Mac</div>
       <h1>Verify iPhone apps against their source. <em><span class="nw">No jailbreak.</span> <span class="nw">No decryption.</span></em></h1>
       <div class="ps">
         <div class="side before"><div class="lbl">the problem</div>
@@ -265,7 +265,7 @@
       </div>
       <p class="lead">Five iPhone apps rebuilt from their public source code and matched against their App Store copies: Telegram
         and Bitwarden with their Apple Watch apps, Signal, Firefox and MetaMask. And Apple's hash itself put to the test:
-        the 100 most popular iPhone apps, and a developer trying to cheat it. Mac apps are not encrypted, so
+        100+ popular iPhone apps, and a developer trying to cheat it. Mac apps are not encrypted, so
         there we check both ways, every byte of code and every page's signed hash, and the two confirm each other: both
         builds of Telegram for Mac matched.</p>
       <div class="cta">
@@ -456,10 +456,9 @@
         <p>The XNU kernel declares the field (<code>cs_blobs.h</code>, <code>preEncryptOffset</code>). Apple's code-signing
           library names it "pre-encrypt hash slots", and its <code>validateSlot(..., preEncrypt)</code> makes exactly
           this comparison.</p></div>
-      <div class="card"><div class="n">2 · MEASUREMENT</div><h3>Hundreds of thousands of pages</h3>
-        <p>Every encrypted page of our rebuilds equals its entry: 26,733 in Telegram's TelegramUI alone. On 22 popular
-          apps also offered on Macs, where the Mac copy is plain, the iPhone table matched the real code on 564,934 of
-          564,934 pages. And Apple's signature verifies on all of the 100 most popular iPhone apps.</p></div>
+      <div class="card"><div class="n">2 · MEASUREMENT</div><h3>Over a million pages, no mismatch</h3>
+        <p>We compared the table with real code wherever that code can be read: the unencrypted pages of 100+ popular
+          apps, and the Mac copies of 22 of them, where almost nothing is encrypted. Every page matched.</p></div>
       <div class="card"><div class="n">3 · THE SIGNATURE</div><h3>Signed, and recomputed, by Apple</h3>
         <p>The table sits inside the structure Apple signs; the tool verifies that signature to the Apple Root CA. And
           Apple computes the table itself from the uploaded code: a developer who uploads a false one gets it replaced
@@ -590,9 +589,9 @@
       <tr><td>A <b>16 KB page size</b> in the table</td><td class="new">cannot even be made: <code>codesign</code> sets 4 KB for iPhone code, and editing the field breaks Apple's signature.</td></tr>
       <tr><td>Changed <b>resources</b>: an Info.plist key, a strings file, game data, added files, a symbolic link</td><td><b>kept</b> as uploaded: Apple's table covers code only. This tool compares every other file byte for byte, so each one is a NO MATCH.</td></tr>
     </table>
-    <p style="margin-top:22px">And on apps we did not build: on the <b>100 most popular iPhone apps</b>, Apple's
-      signature verifies on every executable and the table matches every page that is not encrypted, Apple Watch apps
-      included. 22 of them are also offered on Macs, where the copy is plain: there the iPhone table matched the real code
+    <p style="margin-top:22px">And on apps we did not build: on <b>100+ popular iPhone apps</b>, 26 of them with
+      an Apple Watch app, Apple's signature verifies on every executable and the table matches every page that is not
+      encrypted, <b>1,179,201 of 1,179,201</b>. 22 of them are also offered on Macs, where the copy is plain: there the iPhone table matched the real code
       on <b>564,934 of 564,934 pages</b>, across every architecture slice.</p>
     <p>So a developer cannot put a false hash, or loose code, past Apple: Apple computes the table itself from the code it
       receives, and every executable must be an app, extension or framework it encrypts.</p>

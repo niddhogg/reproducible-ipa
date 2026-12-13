@@ -46,8 +46,8 @@ Apple does not document this table. So we tested it, from three sides:
 
 1. **Apple's own source.** The XNU kernel and Apple's code-signing library declare the field (CodeDirectory version
    0x20500, `preEncryptOffset`, "offset of pre-encrypt hash slots") and compare a page with it exactly as this tool does.
-2. **The 100 most popular iPhone apps.** On all of them Apple's signature verifies to the Apple Root CA on every
-   executable, and the table matches every page that is not encrypted, Apple Watch apps included. 22 of them are also
+2. **100+ popular iPhone apps, 26 of them with an Apple Watch app.** On all of them Apple's signature verifies to the
+   Apple Root CA on every executable, and the table matches every page that is not encrypted: **1,179,201 of 1,179,201**. 22 of them are also
    offered on Apple Silicon Macs, where the copy is plain except at most one page per executable, so there the iPhone
    table can be checked against the real code: **564,934 of 564,934 pages match**, across all architectures.
 3. **A developer trying to cheat.** On a test app we published on the App Store and in TestFlight, we uploaded builds

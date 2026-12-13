@@ -41,8 +41,8 @@ code (Apple recomputed the table) or still holds the false one (Apple kept the d
 
 ## And on apps we did not build
 
-On the 100 most popular iPhone apps, Apple's signature verifies to the Apple Root CA on every executable, and the table
-matches every page that is not encrypted, Apple Watch apps included. 22 of them are also offered on Apple Silicon Macs,
+On 117 popular iPhone apps (26 of them with an Apple Watch app), Apple's signature verifies to the Apple Root CA on every
+executable, and the table matches every page that is not encrypted: **1,179,201 of 1,179,201**. 22 of them are also offered on Apple Silicon Macs,
 where the copy is plain except at most one page per executable, so there the iPhone table can be compared with the real
 code: **564,934 of 564,934 pages match**, across all architecture slices.
 

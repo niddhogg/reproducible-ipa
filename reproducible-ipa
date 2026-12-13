@@ -1048,7 +1048,7 @@ def lzfse_decode(src):
 
 
 def bitmap_pixels(data, w=None, h=None):
-    """Pixels of a CSI bitmap ('MLEC': LZFSE or uncompressed, optionally in 'KCBC' chunks; deepmap2, rules 13-15)."""
+    """Pixels of a CSI bitmap ('MLEC': LZFSE, gzip or uncompressed, optionally in 'KCBC' chunks; deepmap2, rules 13-15)."""
     if data[:4] != b'MLEC': raise ValueError('not a bitmap')
     _, comp, nchunks = struct.unpack('<3I', data[4:16])
     p, out = 16, bytearray()
@@ -1059,6 +1059,7 @@ def bitmap_pixels(data, w=None, h=None):
             body = data[p:]
         if comp == 4: out += lzfse_decode(body)
         elif comp == 0: out += body
+        elif comp == 2: out += zlib.decompress(body, 47)          # gzip
         elif comp == 11 and w: return deepmap2_pixels(data, w, h)
         else: raise ValueError(f'bitmap compression {comp} is not supported for rendered icons')
     return bytes(out)
