@@ -1,0 +1,77 @@
+Checked copy:   ph.telegra.Telegraph 13.5 (37946)
+Reference:      ph.telegra.Telegraph 13.5 (37946)  Telegram-iOS release-13.5 (4334a025cfdfcbf10ed5d98d5f07914797e7c19f), rebuilt from public source with the Apple Watch app; recipe: telegram-ios-repro 13.5/
+
+Files identical byte for byte: 913; asset catalogs compared by content: 1
+Asset catalogs: 5867 renditions, 5861 identical; actool-rendered icons: 0 with the same pixels under a random temporary name, 6 within the pixel tolerance of rule 6; 2 PNG icon(s) within it
+Executables:
+  Extensions/WidgetRuntime.appex/WidgetRuntime: 20 pages identical, 4 encrypted page(s) match Apple pre-encrypt hash, header: LC_CODE_SIGNATURE.datasize, LC_ENCRYPTION_INFO_64.cryptid, LC_SEGMENT_64(__LINKEDIT).filesize
+  Frameworks/MtProtoKitFramework.framework/MtProtoKitFramework: 54 pages identical, 140 encrypted page(s) match Apple pre-encrypt hash, header: LC_CODE_SIGNATURE.datasize, LC_ENCRYPTION_INFO_64.cryptid, LC_SEGMENT_64(__LINKEDIT).filesize
+  Frameworks/PostboxFramework.framework/PostboxFramework: 167 pages identical, 972 encrypted page(s) match Apple pre-encrypt hash, header: LC_CODE_SIGNATURE.datasize, LC_ENCRYPTION_INFO_64.cryptid, LC_SEGMENT_64(__LINKEDIT).filesize, LC_SEGMENT_64(__LINKEDIT).vmsize
+  Frameworks/SwiftSignalKitFramework.framework/SwiftSignalKitFramework: 29 pages identical, 52 encrypted page(s) match Apple pre-encrypt hash, header: LC_CODE_SIGNATURE.datasize, LC_ENCRYPTION_INFO_64.cryptid, LC_SEGMENT_64(__LINKEDIT).filesize, LC_SEGMENT_64(__LINKEDIT).vmsize
+  Frameworks/TelegramCoreFramework.framework/TelegramCoreFramework: 566 pages identical, 3716 encrypted page(s) match Apple pre-encrypt hash, header: LC_CODE_SIGNATURE.datasize, LC_ENCRYPTION_INFO_64.cryptid, LC_SEGMENT_64(__LINKEDIT).filesize, LC_SEGMENT_64(__LINKEDIT).vmsize
+  Frameworks/TelegramUIFramework.framework/TelegramUIFramework: 3411 pages identical, 26733 encrypted page(s) match Apple pre-encrypt hash, 87 encrypted stub page(s) match it for the other GOT pick (rule 3), header: LC_CODE_SIGNATURE.datasize, LC_ENCRYPTION_INFO_64.cryptid, LC_SEGMENT_64(__LINKEDIT).filesize, LC_SEGMENT_64(__LINKEDIT).vmsize, LC_UUID.uuid
+  Frameworks/WidgetRuntimeFramework.framework/WidgetRuntimeFramework: 232 pages identical, 2080 encrypted page(s) match Apple pre-encrypt hash, header: LC_CODE_SIGNATURE.datasize, LC_ENCRYPTION_INFO_64.cryptid, LC_SEGMENT_64(__LINKEDIT).filesize, LC_SEGMENT_64(__LINKEDIT).vmsize
+  PlugIns/BroadcastUploadExtension.appex/BroadcastUploadExtension: 30 pages identical, 8 encrypted page(s) match Apple pre-encrypt hash, header: LC_CODE_SIGNATURE.datasize, LC_ENCRYPTION_INFO_64.cryptid, LC_SEGMENT_64(__LINKEDIT).filesize
+  PlugIns/IntentsExtension.appex/IntentsExtension: 56 pages identical, 124 encrypted page(s) match Apple pre-encrypt hash, header: LC_CODE_SIGNATURE.datasize, LC_ENCRYPTION_INFO_64.cryptid, LC_SEGMENT_64(__LINKEDIT).filesize
+  PlugIns/NotificationContentExtension.appex/NotificationContentExtension: 32 pages identical, 4 encrypted page(s) match Apple pre-encrypt hash, header: LC_CODE_SIGNATURE.datasize, LC_ENCRYPTION_INFO_64.cryptid, LC_SEGMENT_64(__LINKEDIT).filesize, LC_SEGMENT_64(__LINKEDIT).vmsize
+  PlugIns/NotificationServiceExtensionv1.appex/NotificationServiceExtensionv1: 49 pages identical, 52 encrypted page(s) match Apple pre-encrypt hash, header: LC_CODE_SIGNATURE.datasize, LC_ENCRYPTION_INFO_64.cryptid, LC_SEGMENT_64(__LINKEDIT).filesize
+  PlugIns/ShareExtension.appex/ShareExtension: 48 pages identical, 24 encrypted page(s) match Apple pre-encrypt hash, header: LC_CODE_SIGNATURE.datasize, LC_ENCRYPTION_INFO_64.cryptid, LC_SEGMENT_64(__LINKEDIT).filesize, LC_SEGMENT_64(__LINKEDIT).vmsize
+  PlugIns/WidgetExtension.appex/WidgetExtension: 58 pages identical, 116 encrypted page(s) match Apple pre-encrypt hash, header: LC_CODE_SIGNATURE.datasize, LC_ENCRYPTION_INFO_64.cryptid, LC_SEGMENT_64(__LINKEDIT).filesize, LC_SEGMENT_64(__LINKEDIT).vmsize
+  Telegram: 27 pages identical, 4 encrypted page(s) match Apple pre-encrypt hash, header: LC_CODE_SIGNATURE.datasize, LC_ENCRYPTION_INFO_64.cryptid, LC_SEGMENT_64(__LINKEDIT).filesize
+  Watch/tgwatch Watch App.app/Frameworks/TDLibFramework.framework/TDLibFramework [arm64]: 4 pages identical, header: LC_CODE_SIGNATURE.datasize, LC_SEGMENT_64(__LINKEDIT).filesize
+  Watch/tgwatch Watch App.app/Frameworks/TDLibFramework.framework/TDLibFramework [arm64_32]: 4 pages identical, header: LC_CODE_SIGNATURE.datasize, LC_SEGMENT(__LINKEDIT).filesize
+  Watch/tgwatch Watch App.app/tgwatch Watch App [arm64]: 1096 pages identical, 7336 encrypted page(s) match Apple pre-encrypt hash, header: LC_CODE_SIGNATURE.datasize, LC_ENCRYPTION_INFO_64.cryptid, LC_SEGMENT_64(__LINKEDIT).filesize, LC_SEGMENT_64(__LINKEDIT).vmsize
+  Watch/tgwatch Watch App.app/tgwatch Watch App [arm64_32]: 908 pages identical, 7528 encrypted page(s) match Apple pre-encrypt hash, header: LC_CODE_SIGNATURE.datasize, LC_ENCRYPTION_INFO.cryptid, LC_SEGMENT(__LINKEDIT).filesize, LC_SEGMENT(__LINKEDIT).vmsize
+Entitlements (what each executable may do):
+  Extensions/WidgetRuntime.appex/WidgetRuntime: 7 identical; Apple dropped get-task-allow (rule 8)
+  PlugIns/BroadcastUploadExtension.appex/BroadcastUploadExtension: 4 identical; Apple dropped beta-reports-active, get-task-allow (rule 8)
+  PlugIns/IntentsExtension.appex/IntentsExtension: 4 identical; Apple dropped beta-reports-active, get-task-allow (rule 8)
+  PlugIns/NotificationContentExtension.appex/NotificationContentExtension: 4 identical; Apple dropped beta-reports-active, get-task-allow (rule 8)
+  PlugIns/NotificationServiceExtensionv1.appex/NotificationServiceExtensionv1: 5 identical; Apple dropped beta-reports-active, get-task-allow (rule 8)
+  PlugIns/ShareExtension.appex/ShareExtension: 2 identical; Apple dropped get-task-allow (rule 8)
+  PlugIns/WidgetExtension.appex/WidgetExtension: 4 identical; Apple dropped beta-reports-active, get-task-allow (rule 8)
+  Telegram: 16 identical; Apple dropped get-task-allow (rule 8)
+  Watch/tgwatch Watch App.app/tgwatch Watch App [arm64]: 4 identical; Apple dropped beta-reports-active, get-task-allow (rule 8)
+  Watch/tgwatch Watch App.app/tgwatch Watch App [arm64_32]: 4 identical; Apple dropped beta-reports-active, get-task-allow (rule 8)
+Notes:
+  Assets.car: 6 rendered icon(s) within rule 6 (largest block change 0.27/255, allowed 4)
+  Extensions/WidgetRuntime.appex/Info.plist: ['BuildMachineOSBuild'] differs: another build machine (rule 5)
+  Extensions/WidgetRuntime.appex/WidgetRuntime: Apple App Store signature valid (chain to Apple Root CA b0b1730e...)
+  Frameworks/MtProtoKitFramework.framework/Info.plist: ['BuildMachineOSBuild'] differs: another build machine (rule 5)
+  Frameworks/MtProtoKitFramework.framework/MtProtoKitFramework: Apple App Store signature valid (chain to Apple Root CA b0b1730e...)
+  Frameworks/PostboxFramework.framework/Info.plist: ['BuildMachineOSBuild'] differs: another build machine (rule 5)
+  Frameworks/PostboxFramework.framework/PostboxFramework: Apple App Store signature valid (chain to Apple Root CA b0b1730e...)
+  Frameworks/SwiftSignalKitFramework.framework/Info.plist: ['BuildMachineOSBuild'] differs: another build machine (rule 5)
+  Frameworks/SwiftSignalKitFramework.framework/SwiftSignalKitFramework: Apple App Store signature valid (chain to Apple Root CA b0b1730e...)
+  Frameworks/TelegramCoreFramework.framework/Info.plist: ['BuildMachineOSBuild'] differs: another build machine (rule 5)
+  Frameworks/TelegramCoreFramework.framework/TelegramCoreFramework: Apple App Store signature valid (chain to Apple Root CA b0b1730e...)
+  Frameworks/TelegramUIFramework.framework/Info.plist: ['BuildMachineOSBuild'] differs: another build machine (rule 5)
+  Frameworks/TelegramUIFramework.framework/TelegramUIFramework: Apple App Store signature valid (chain to Apple Root CA b0b1730e...)
+  Frameworks/TelegramUIFramework.framework/TelegramUIFramework: LC_UUID differs (rule 4: the linker's hash of the whole unstripped output; the code pages are compared on their own)
+  Frameworks/WidgetRuntimeFramework.framework/Info.plist: ['BuildMachineOSBuild'] differs: another build machine (rule 5)
+  Frameworks/WidgetRuntimeFramework.framework/WidgetRuntimeFramework: Apple App Store signature valid (chain to Apple Root CA b0b1730e...)
+  Info.plist: Apple changed ['DTAppStoreToolsBuild'] (rule 5)
+  Info.plist: ['BuildMachineOSBuild'] differs: another build machine (rule 5)
+  PlugIns/BroadcastUploadExtension.appex/BroadcastUploadExtension: Apple App Store signature valid (chain to Apple Root CA b0b1730e...)
+  PlugIns/BroadcastUploadExtension.appex/Info.plist: ['BuildMachineOSBuild'] differs: another build machine (rule 5)
+  PlugIns/IntentsExtension.appex/Info.plist: ['BuildMachineOSBuild'] differs: another build machine (rule 5)
+  PlugIns/IntentsExtension.appex/IntentsExtension: Apple App Store signature valid (chain to Apple Root CA b0b1730e...)
+  PlugIns/NotificationContentExtension.appex/Info.plist: ['BuildMachineOSBuild'] differs: another build machine (rule 5)
+  PlugIns/NotificationContentExtension.appex/NotificationContentExtension: Apple App Store signature valid (chain to Apple Root CA b0b1730e...)
+  PlugIns/NotificationServiceExtensionv1.appex/Info.plist: ['BuildMachineOSBuild'] differs: another build machine (rule 5)
+  PlugIns/NotificationServiceExtensionv1.appex/NotificationServiceExtensionv1: Apple App Store signature valid (chain to Apple Root CA b0b1730e...)
+  PlugIns/ShareExtension.appex/Info.plist: ['BuildMachineOSBuild'] differs: another build machine (rule 5)
+  PlugIns/ShareExtension.appex/ShareExtension: Apple App Store signature valid (chain to Apple Root CA b0b1730e...)
+  PlugIns/WidgetExtension.appex/Info.plist: ['BuildMachineOSBuild'] differs: another build machine (rule 5)
+  PlugIns/WidgetExtension.appex/WidgetExtension: Apple App Store signature valid (chain to Apple Root CA b0b1730e...)
+  Telegram: Apple App Store signature valid (chain to Apple Root CA b0b1730e...)
+  Telegram60x60@2x.png: rendered icon within rule 6 (largest block change 0.50/255)
+  Telegram76x76@2x~ipad.png: rendered icon within rule 6 (largest block change 0.50/255)
+  Watch/tgwatch Watch App.app/Frameworks/TDLibFramework.framework/TDLibFramework [arm64]: Apple App Store signature valid (chain to Apple Root CA b0b1730e...)
+  Watch/tgwatch Watch App.app/Frameworks/TDLibFramework.framework/TDLibFramework [arm64_32]: Apple App Store signature valid (chain to Apple Root CA b0b1730e...)
+  Watch/tgwatch Watch App.app/Info.plist: ['BuildMachineOSBuild'] differs: another build machine (rule 5)
+  Watch/tgwatch Watch App.app/tgwatch Watch App [arm64]: Apple App Store signature valid (chain to Apple Root CA b0b1730e...)
+  Watch/tgwatch Watch App.app/tgwatch Watch App [arm64_32]: Apple App Store signature valid (chain to Apple Root CA b0b1730e...)
+
+MATCH: the App Store copy is the reference build 13.5 (37946) Telegram-iOS release-13.5 (4334a025cfdfcbf10ed5d98d5f07914797e7c19f), rebuilt from public source with the Apple Watch app; recipe: telegram-ios-repro 13.5/
+       except only the differences RULES allow.

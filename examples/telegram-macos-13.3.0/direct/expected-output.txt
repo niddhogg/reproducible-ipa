@@ -1,0 +1,192 @@
+Checked copy:   ru.keepcoder.Telegram 13.3.0 (283611)
+Reference:      ru.keepcoder.Telegram 13.3.0 (283611)  telegram-macos 7dde3d61f186f17a62daf8cefd0a431f800992e8 + telegram-ios 30eae38cf988f4c560f4b9e5c9401ef0b0bc530d (public) + six core files written by us to match the shipped app (the release pins f58daae7060b, not found on GitHub); site download (Stable); recipe: telegram-macos-direct-repro
+
+Files identical byte for byte: 297; asset catalogs compared by content: 1; symbolic links identical: 8
+Asset catalogs: 2872 renditions, 2865 identical; actool-rendered icons: 7 with the same pixels under a random temporary name, 0 within the pixel tolerance of rule 6
+Executables:
+  Contents/Frameworks/SharedCore.framework/Versions/A/SharedCore [arm64]: 8542 pages identical, header: LC_CODE_SIGNATURE.datasize, LC_SEGMENT_64(__LINKEDIT).filesize, LC_UUID.uuid
+  Contents/Frameworks/SharedCore.framework/Versions/A/SharedCore [x86_64]: 9516 pages identical, header: LC_CODE_SIGNATURE.datasize, LC_SEGMENT_64(__LINKEDIT).filesize, LC_UUID.uuid
+  Contents/Frameworks/Sparkle.framework/Versions/B/Autoupdate [arm64]: 96 pages identical, header: LC_CODE_SIGNATURE.datasize, LC_SEGMENT_64(__LINKEDIT).filesize
+  Contents/Frameworks/Sparkle.framework/Versions/B/Autoupdate [x86_64]: 100 pages identical, header: LC_CODE_SIGNATURE.datasize, LC_SEGMENT_64(__LINKEDIT).filesize
+  Contents/Frameworks/Sparkle.framework/Versions/B/Sparkle [arm64]: 80 pages identical, header: LC_CODE_SIGNATURE.datasize, LC_SEGMENT_64(__LINKEDIT).filesize
+  Contents/Frameworks/Sparkle.framework/Versions/B/Sparkle [x86_64]: 81 pages identical, header: LC_CODE_SIGNATURE.datasize, LC_SEGMENT_64(__LINKEDIT).filesize
+  Contents/Frameworks/Sparkle.framework/Versions/B/Updater.app/Contents/MacOS/Updater [arm64]: 25 pages identical, header: LC_CODE_SIGNATURE.datasize, LC_SEGMENT_64(__LINKEDIT).filesize
+  Contents/Frameworks/Sparkle.framework/Versions/B/Updater.app/Contents/MacOS/Updater [x86_64]: 23 pages identical, header: LC_CODE_SIGNATURE.datasize, LC_SEGMENT_64(__LINKEDIT).filesize
+  Contents/Helpers/TelegramUpdateDelta [arm64]: 17 pages identical, header: LC_CODE_SIGNATURE.datasize, LC_SEGMENT_64(__LINKEDIT).filesize
+  Contents/Helpers/TelegramUpdateDelta [x86_64]: 8 pages identical, header: LC_CODE_SIGNATURE.datasize, LC_SEGMENT_64(__LINKEDIT).filesize
+  Contents/MacOS/Telegram [arm64]: 20911 pages identical, header: LC_CODE_SIGNATURE.datasize, LC_SEGMENT_64(__LINKEDIT).filesize
+  Contents/MacOS/Telegram [x86_64]: 24436 pages identical, header: LC_CODE_SIGNATURE.datasize, LC_SEGMENT_64(__LINKEDIT).filesize
+  Contents/PlugIns/TelegramShare.appex/Contents/MacOS/TelegramShare [arm64]: 449 pages identical, header: LC_CODE_SIGNATURE.datasize, LC_SEGMENT_64(__LINKEDIT).filesize
+  Contents/PlugIns/TelegramShare.appex/Contents/MacOS/TelegramShare [x86_64]: 481 pages identical, header: LC_CODE_SIGNATURE.datasize, LC_SEGMENT_64(__LINKEDIT).filesize
+  Contents/PlugIns/TelegramShare.appex/Contents/XPCServices/ImageDecodeService.xpc/Contents/MacOS/ImageDecodeService [arm64]: 141 pages identical, header: LC_CODE_SIGNATURE.datasize, LC_SEGMENT_64(__LINKEDIT).filesize
+  Contents/PlugIns/TelegramShare.appex/Contents/XPCServices/ImageDecodeService.xpc/Contents/MacOS/ImageDecodeService [x86_64]: 166 pages identical, header: LC_CODE_SIGNATURE.datasize, LC_SEGMENT_64(__LINKEDIT).filesize
+  Contents/PlugIns/TelegramShare.appex/Contents/XPCServices/LottieRenderService.xpc/Contents/MacOS/LottieRenderService [arm64]: 243 pages identical, header: LC_CODE_SIGNATURE.datasize, LC_SEGMENT_64(__LINKEDIT).filesize
+  Contents/PlugIns/TelegramShare.appex/Contents/XPCServices/LottieRenderService.xpc/Contents/MacOS/LottieRenderService [x86_64]: 273 pages identical, header: LC_CODE_SIGNATURE.datasize, LC_SEGMENT_64(__LINKEDIT).filesize
+  Contents/XPCServices/CallsMediaHelper.xpc/Contents/MacOS/CallsMediaHelper [arm64]: 319 pages identical, header: LC_CODE_SIGNATURE.datasize, LC_SEGMENT_64(__LINKEDIT).filesize
+  Contents/XPCServices/CallsMediaHelper.xpc/Contents/MacOS/CallsMediaHelper [x86_64]: 650 pages identical, header: LC_CODE_SIGNATURE.datasize, LC_SEGMENT_64(__LINKEDIT).filesize
+  Contents/XPCServices/CodeHighlightService.xpc/Contents/MacOS/CodeHighlightService [arm64]: 86 pages identical, header: LC_CODE_SIGNATURE.datasize, LC_SEGMENT_64(__LINKEDIT).filesize
+  Contents/XPCServices/CodeHighlightService.xpc/Contents/MacOS/CodeHighlightService [x86_64]: 82 pages identical, header: LC_CODE_SIGNATURE.datasize, LC_SEGMENT_64(__LINKEDIT).filesize
+  Contents/XPCServices/DocumentFastService.xpc/Contents/MacOS/DocumentFastService [arm64]: 580 pages identical, header: LC_CODE_SIGNATURE.datasize, LC_SEGMENT_64(__LINKEDIT).filesize
+  Contents/XPCServices/DocumentFastService.xpc/Contents/MacOS/DocumentFastService [x86_64]: 637 pages identical, header: LC_CODE_SIGNATURE.datasize, LC_SEGMENT_64(__LINKEDIT).filesize
+  Contents/XPCServices/DocumentRecognitionService.xpc/Contents/MacOS/DocumentRecognitionService [arm64]: 580 pages identical, header: LC_CODE_SIGNATURE.datasize, LC_SEGMENT_64(__LINKEDIT).filesize
+  Contents/XPCServices/DocumentRecognitionService.xpc/Contents/MacOS/DocumentRecognitionService [x86_64]: 637 pages identical, header: LC_CODE_SIGNATURE.datasize, LC_SEGMENT_64(__LINKEDIT).filesize
+  Contents/XPCServices/DocumentService.xpc/Contents/MacOS/DocumentService [arm64]: 580 pages identical, header: LC_CODE_SIGNATURE.datasize, LC_SEGMENT_64(__LINKEDIT).filesize
+  Contents/XPCServices/DocumentService.xpc/Contents/MacOS/DocumentService [x86_64]: 637 pages identical, header: LC_CODE_SIGNATURE.datasize, LC_SEGMENT_64(__LINKEDIT).filesize
+  Contents/XPCServices/ImageDecodeService.xpc/Contents/MacOS/ImageDecodeService [arm64]: 141 pages identical, header: LC_CODE_SIGNATURE.datasize, LC_SEGMENT_64(__LINKEDIT).filesize
+  Contents/XPCServices/ImageDecodeService.xpc/Contents/MacOS/ImageDecodeService [x86_64]: 166 pages identical, header: LC_CODE_SIGNATURE.datasize, LC_SEGMENT_64(__LINKEDIT).filesize
+  Contents/XPCServices/LottieRenderService.xpc/Contents/MacOS/LottieRenderService [arm64]: 243 pages identical, header: LC_CODE_SIGNATURE.datasize, LC_SEGMENT_64(__LINKEDIT).filesize
+  Contents/XPCServices/LottieRenderService.xpc/Contents/MacOS/LottieRenderService [x86_64]: 273 pages identical, header: LC_CODE_SIGNATURE.datasize, LC_SEGMENT_64(__LINKEDIT).filesize
+  Contents/XPCServices/MediaDecodeService.xpc/Contents/MacOS/MediaDecodeService [arm64]: 1707 pages identical, header: LC_CODE_SIGNATURE.datasize, LC_SEGMENT_64(__LINKEDIT).filesize
+  Contents/XPCServices/MediaDecodeService.xpc/Contents/MacOS/MediaDecodeService [x86_64]: 2316 pages identical, header: LC_CODE_SIGNATURE.datasize, LC_SEGMENT_64(__LINKEDIT).filesize
+  Contents/XPCServices/MediaDecodeStandbyService.xpc/Contents/MacOS/MediaDecodeStandbyService [arm64]: 1707 pages identical, header: LC_CODE_SIGNATURE.datasize, LC_SEGMENT_64(__LINKEDIT).filesize
+  Contents/XPCServices/MediaDecodeStandbyService.xpc/Contents/MacOS/MediaDecodeStandbyService [x86_64]: 2316 pages identical, header: LC_CODE_SIGNATURE.datasize, LC_SEGMENT_64(__LINKEDIT).filesize
+  Contents/XPCServices/ModelPreviewService.xpc/Contents/MacOS/ModelPreviewService [arm64]: 67 pages identical, header: LC_CODE_SIGNATURE.datasize, LC_SEGMENT_64(__LINKEDIT).filesize
+  Contents/XPCServices/ModelPreviewService.xpc/Contents/MacOS/ModelPreviewService [x86_64]: 67 pages identical, header: LC_CODE_SIGNATURE.datasize, LC_SEGMENT_64(__LINKEDIT).filesize
+  Contents/XPCServices/WidgetService.xpc/Contents/MacOS/WidgetService [arm64]: 3911 pages identical, header: LC_CODE_SIGNATURE.datasize, LC_SEGMENT_64(__LINKEDIT).filesize
+  Contents/XPCServices/WidgetService.xpc/Contents/MacOS/WidgetService [x86_64]: 3656 pages identical, header: LC_CODE_SIGNATURE.datasize, LC_SEGMENT_64(__LINKEDIT).filesize
+Entitlements (what each executable may do):
+  Contents/MacOS/Telegram [arm64]: 5 identical (ours from Telegram-Mac.entitlements)
+  Contents/MacOS/Telegram [x86_64]: 5 identical (ours from Telegram-Mac.entitlements)
+  Contents/PlugIns/TelegramShare.appex/Contents/MacOS/TelegramShare [arm64]: 4 identical (ours from TelegramShare.entitlements)
+  Contents/PlugIns/TelegramShare.appex/Contents/MacOS/TelegramShare [x86_64]: 4 identical (ours from TelegramShare.entitlements)
+  Contents/PlugIns/TelegramShare.appex/Contents/XPCServices/ImageDecodeService.xpc/Contents/MacOS/ImageDecodeService [arm64]: 7 identical (ours from ImageDecodeService.entitlements)
+  Contents/PlugIns/TelegramShare.appex/Contents/XPCServices/ImageDecodeService.xpc/Contents/MacOS/ImageDecodeService [x86_64]: 7 identical (ours from ImageDecodeService.entitlements)
+  Contents/PlugIns/TelegramShare.appex/Contents/XPCServices/LottieRenderService.xpc/Contents/MacOS/LottieRenderService [arm64]: 7 identical (ours from LottieRenderService.entitlements)
+  Contents/PlugIns/TelegramShare.appex/Contents/XPCServices/LottieRenderService.xpc/Contents/MacOS/LottieRenderService [x86_64]: 7 identical (ours from LottieRenderService.entitlements)
+  Contents/XPCServices/CallsMediaHelper.xpc/Contents/MacOS/CallsMediaHelper [arm64]: 1 identical (ours from CallsMediaHelper.entitlements)
+  Contents/XPCServices/CallsMediaHelper.xpc/Contents/MacOS/CallsMediaHelper [x86_64]: 1 identical (ours from CallsMediaHelper.entitlements)
+  Contents/XPCServices/CodeHighlightService.xpc/Contents/MacOS/CodeHighlightService [arm64]: 7 identical (ours from CodeHighlightService.entitlements)
+  Contents/XPCServices/CodeHighlightService.xpc/Contents/MacOS/CodeHighlightService [x86_64]: 7 identical (ours from CodeHighlightService.entitlements)
+  Contents/XPCServices/DocumentFastService.xpc/Contents/MacOS/DocumentFastService [arm64]: 7 identical (ours from DocumentFastService.entitlements)
+  Contents/XPCServices/DocumentFastService.xpc/Contents/MacOS/DocumentFastService [x86_64]: 7 identical (ours from DocumentFastService.entitlements)
+  Contents/XPCServices/DocumentRecognitionService.xpc/Contents/MacOS/DocumentRecognitionService [arm64]: 7 identical (ours from DocumentRecognitionService.entitlements)
+  Contents/XPCServices/DocumentRecognitionService.xpc/Contents/MacOS/DocumentRecognitionService [x86_64]: 7 identical (ours from DocumentRecognitionService.entitlements)
+  Contents/XPCServices/DocumentService.xpc/Contents/MacOS/DocumentService [arm64]: 7 identical (ours from DocumentService.entitlements)
+  Contents/XPCServices/DocumentService.xpc/Contents/MacOS/DocumentService [x86_64]: 7 identical (ours from DocumentService.entitlements)
+  Contents/XPCServices/ImageDecodeService.xpc/Contents/MacOS/ImageDecodeService [arm64]: 7 identical (ours from ImageDecodeService.entitlements)
+  Contents/XPCServices/ImageDecodeService.xpc/Contents/MacOS/ImageDecodeService [x86_64]: 7 identical (ours from ImageDecodeService.entitlements)
+  Contents/XPCServices/LottieRenderService.xpc/Contents/MacOS/LottieRenderService [arm64]: 7 identical (ours from LottieRenderService.entitlements)
+  Contents/XPCServices/LottieRenderService.xpc/Contents/MacOS/LottieRenderService [x86_64]: 7 identical (ours from LottieRenderService.entitlements)
+  Contents/XPCServices/MediaDecodeService.xpc/Contents/MacOS/MediaDecodeService [arm64]: 7 identical (ours from MediaDecodeService.entitlements)
+  Contents/XPCServices/MediaDecodeService.xpc/Contents/MacOS/MediaDecodeService [x86_64]: 7 identical (ours from MediaDecodeService.entitlements)
+  Contents/XPCServices/MediaDecodeStandbyService.xpc/Contents/MacOS/MediaDecodeStandbyService [arm64]: 7 identical (ours from MediaDecodeStandbyService.entitlements)
+  Contents/XPCServices/MediaDecodeStandbyService.xpc/Contents/MacOS/MediaDecodeStandbyService [x86_64]: 7 identical (ours from MediaDecodeStandbyService.entitlements)
+  Contents/XPCServices/ModelPreviewService.xpc/Contents/MacOS/ModelPreviewService [arm64]: 7 identical (ours from ModelPreviewService.entitlements)
+  Contents/XPCServices/ModelPreviewService.xpc/Contents/MacOS/ModelPreviewService [x86_64]: 7 identical (ours from ModelPreviewService.entitlements)
+  Contents/XPCServices/WidgetService.xpc/Contents/MacOS/WidgetService [arm64]: 7 identical (ours from WidgetService.entitlements)
+  Contents/XPCServices/WidgetService.xpc/Contents/MacOS/WidgetService [x86_64]: 7 identical (ours from WidgetService.entitlements)
+Notes:
+  Contents/Frameworks/SharedCore.framework/Versions/A/Resources/Info.plist: ['BuildMachineOSBuild'] differs: another build machine (rule 5)
+  Contents/Frameworks/SharedCore.framework/Versions/A/SharedCore [arm64]: Developer ID signature of team 6N38VWS5BX valid (certificate by Apple, chain to Apple Root CA b0b1730e...)
+  Contents/Frameworks/SharedCore.framework/Versions/A/SharedCore [arm64]: LC_UUID differs (rule 4: the linker's hash of the whole unstripped output; the code pages are compared on their own)
+  Contents/Frameworks/SharedCore.framework/Versions/A/SharedCore [x86_64]: Developer ID signature of team 6N38VWS5BX valid (certificate by Apple, chain to Apple Root CA b0b1730e...)
+  Contents/Frameworks/SharedCore.framework/Versions/A/SharedCore [x86_64]: LC_UUID differs (rule 4: the linker's hash of the whole unstripped output; the code pages are compared on their own)
+  Contents/Frameworks/Sparkle.framework/Versions/B/Autoupdate [arm64]: Developer ID signature of team 6N38VWS5BX valid (certificate by Apple, chain to Apple Root CA b0b1730e...)
+  Contents/Frameworks/Sparkle.framework/Versions/B/Autoupdate [x86_64]: Developer ID signature of team 6N38VWS5BX valid (certificate by Apple, chain to Apple Root CA b0b1730e...)
+  Contents/Frameworks/Sparkle.framework/Versions/B/Resources/Info.plist: ['BuildMachineOSBuild'] differs: another build machine (rule 5)
+  Contents/Frameworks/Sparkle.framework/Versions/B/Sparkle [arm64]: Developer ID signature of team 6N38VWS5BX valid (certificate by Apple, chain to Apple Root CA b0b1730e...)
+  Contents/Frameworks/Sparkle.framework/Versions/B/Sparkle [x86_64]: Developer ID signature of team 6N38VWS5BX valid (certificate by Apple, chain to Apple Root CA b0b1730e...)
+  Contents/Frameworks/Sparkle.framework/Versions/B/Updater.app/Contents/Info.plist: ['BuildMachineOSBuild'] differs: another build machine (rule 5)
+  Contents/Frameworks/Sparkle.framework/Versions/B/Updater.app/Contents/MacOS/Updater [arm64]: Developer ID signature of team 6N38VWS5BX valid (certificate by Apple, chain to Apple Root CA b0b1730e...)
+  Contents/Frameworks/Sparkle.framework/Versions/B/Updater.app/Contents/MacOS/Updater [x86_64]: Developer ID signature of team 6N38VWS5BX valid (certificate by Apple, chain to Apple Root CA b0b1730e...)
+  Contents/Frameworks/libswiftAVFoundation.dylib: Apple's own code, signed by Apple Software Signing, identical to the reference build (Xcode copies it unchanged)
+  Contents/Frameworks/libswiftAccelerate.dylib: Apple's own code, signed by Apple Software Signing, identical to the reference build (Xcode copies it unchanged)
+  Contents/Frameworks/libswiftAppKit.dylib: Apple's own code, signed by Apple Software Signing, identical to the reference build (Xcode copies it unchanged)
+  Contents/Frameworks/libswiftCore.dylib: Apple's own code, signed by Apple Software Signing, identical to the reference build (Xcode copies it unchanged)
+  Contents/Frameworks/libswiftCoreAudio.dylib: Apple's own code, signed by Apple Software Signing, identical to the reference build (Xcode copies it unchanged)
+  Contents/Frameworks/libswiftCoreData.dylib: Apple's own code, signed by Apple Software Signing, identical to the reference build (Xcode copies it unchanged)
+  Contents/Frameworks/libswiftCoreFoundation.dylib: Apple's own code, signed by Apple Software Signing, identical to the reference build (Xcode copies it unchanged)
+  Contents/Frameworks/libswiftCoreGraphics.dylib: Apple's own code, signed by Apple Software Signing, identical to the reference build (Xcode copies it unchanged)
+  Contents/Frameworks/libswiftCoreImage.dylib: Apple's own code, signed by Apple Software Signing, identical to the reference build (Xcode copies it unchanged)
+  Contents/Frameworks/libswiftCoreLocation.dylib: Apple's own code, signed by Apple Software Signing, identical to the reference build (Xcode copies it unchanged)
+  Contents/Frameworks/libswiftCoreMedia.dylib: Apple's own code, signed by Apple Software Signing, identical to the reference build (Xcode copies it unchanged)
+  Contents/Frameworks/libswiftDarwin.dylib: Apple's own code, signed by Apple Software Signing, identical to the reference build (Xcode copies it unchanged)
+  Contents/Frameworks/libswiftDispatch.dylib: Apple's own code, signed by Apple Software Signing, identical to the reference build (Xcode copies it unchanged)
+  Contents/Frameworks/libswiftFoundation.dylib: Apple's own code, signed by Apple Software Signing, identical to the reference build (Xcode copies it unchanged)
+  Contents/Frameworks/libswiftGLKit.dylib: Apple's own code, signed by Apple Software Signing, identical to the reference build (Xcode copies it unchanged)
+  Contents/Frameworks/libswiftIOKit.dylib: Apple's own code, signed by Apple Software Signing, identical to the reference build (Xcode copies it unchanged)
+  Contents/Frameworks/libswiftMapKit.dylib: Apple's own code, signed by Apple Software Signing, identical to the reference build (Xcode copies it unchanged)
+  Contents/Frameworks/libswiftMetal.dylib: Apple's own code, signed by Apple Software Signing, identical to the reference build (Xcode copies it unchanged)
+  Contents/Frameworks/libswiftMetalKit.dylib: Apple's own code, signed by Apple Software Signing, identical to the reference build (Xcode copies it unchanged)
+  Contents/Frameworks/libswiftModelIO.dylib: Apple's own code, signed by Apple Software Signing, identical to the reference build (Xcode copies it unchanged)
+  Contents/Frameworks/libswiftNaturalLanguage.dylib: Apple's own code, signed by Apple Software Signing, identical to the reference build (Xcode copies it unchanged)
+  Contents/Frameworks/libswiftNetwork.dylib: Apple's own code, signed by Apple Software Signing, identical to the reference build (Xcode copies it unchanged)
+  Contents/Frameworks/libswiftObjectiveC.dylib: Apple's own code, signed by Apple Software Signing, identical to the reference build (Xcode copies it unchanged)
+  Contents/Frameworks/libswiftQuartzCore.dylib: Apple's own code, signed by Apple Software Signing, identical to the reference build (Xcode copies it unchanged)
+  Contents/Frameworks/libswiftSceneKit.dylib: Apple's own code, signed by Apple Software Signing, identical to the reference build (Xcode copies it unchanged)
+  Contents/Frameworks/libswiftXPC.dylib: Apple's own code, signed by Apple Software Signing, identical to the reference build (Xcode copies it unchanged)
+  Contents/Frameworks/libswift_Concurrency.dylib: Apple's own code, signed by Apple Software Signing, identical to the reference build (Xcode copies it unchanged)
+  Contents/Frameworks/libswiftos.dylib: Apple's own code, signed by Apple Software Signing, identical to the reference build (Xcode copies it unchanged)
+  Contents/Frameworks/libswiftsimd.dylib: Apple's own code, signed by Apple Software Signing, identical to the reference build (Xcode copies it unchanged)
+  Contents/Helpers/TelegramUpdateDelta [arm64]: Developer ID signature of team 6N38VWS5BX valid (certificate by Apple, chain to Apple Root CA b0b1730e...)
+  Contents/Helpers/TelegramUpdateDelta [x86_64]: Developer ID signature of team 6N38VWS5BX valid (certificate by Apple, chain to Apple Root CA b0b1730e...)
+  Contents/Info.plist: ['BuildMachineOSBuild'] differs: another build machine (rule 5)
+  Contents/MacOS/Telegram [arm64]: Developer ID signature of team 6N38VWS5BX valid (certificate by Apple, chain to Apple Root CA b0b1730e...)
+  Contents/MacOS/Telegram [x86_64]: Developer ID signature of team 6N38VWS5BX valid (certificate by Apple, chain to Apple Root CA b0b1730e...)
+  Contents/PlugIns/TelegramShare.appex/Contents/Info.plist: ['BuildMachineOSBuild'] differs: another build machine (rule 5)
+  Contents/PlugIns/TelegramShare.appex/Contents/MacOS/TelegramShare [arm64]: Developer ID signature of team 6N38VWS5BX valid (certificate by Apple, chain to Apple Root CA b0b1730e...)
+  Contents/PlugIns/TelegramShare.appex/Contents/MacOS/TelegramShare [x86_64]: Developer ID signature of team 6N38VWS5BX valid (certificate by Apple, chain to Apple Root CA b0b1730e...)
+  Contents/PlugIns/TelegramShare.appex/Contents/XPCServices/ImageDecodeService.xpc/Contents/Info.plist: ['BuildMachineOSBuild'] differs: another build machine (rule 5)
+  Contents/PlugIns/TelegramShare.appex/Contents/XPCServices/ImageDecodeService.xpc/Contents/MacOS/ImageDecodeService [arm64]: Developer ID signature of team 6N38VWS5BX valid (certificate by Apple, chain to Apple Root CA b0b1730e...)
+  Contents/PlugIns/TelegramShare.appex/Contents/XPCServices/ImageDecodeService.xpc/Contents/MacOS/ImageDecodeService [x86_64]: Developer ID signature of team 6N38VWS5BX valid (certificate by Apple, chain to Apple Root CA b0b1730e...)
+  Contents/PlugIns/TelegramShare.appex/Contents/XPCServices/LottieRenderService.xpc/Contents/Info.plist: ['BuildMachineOSBuild'] differs: another build machine (rule 5)
+  Contents/PlugIns/TelegramShare.appex/Contents/XPCServices/LottieRenderService.xpc/Contents/MacOS/LottieRenderService [arm64]: Developer ID signature of team 6N38VWS5BX valid (certificate by Apple, chain to Apple Root CA b0b1730e...)
+  Contents/PlugIns/TelegramShare.appex/Contents/XPCServices/LottieRenderService.xpc/Contents/MacOS/LottieRenderService [x86_64]: Developer ID signature of team 6N38VWS5BX valid (certificate by Apple, chain to Apple Root CA b0b1730e...)
+  Contents/Resources/AIAssistantUI_AIAssistantUI.bundle/Contents/Info.plist: ['BuildMachineOSBuild'] differs: another build machine (rule 5)
+  Contents/Resources/AlertsUI_AlertsUI.bundle/Contents/Info.plist: ['BuildMachineOSBuild'] differs: another build machine (rule 5)
+  Contents/Resources/CallVideoLayer_CallVideoLayer.bundle/Contents/Info.plist: ['BuildMachineOSBuild'] differs: another build machine (rule 5)
+  Contents/Resources/CubeUI_CubeUI.bundle/Contents/Info.plist: ['BuildMachineOSBuild'] differs: another build machine (rule 5)
+  Contents/Resources/DataUsageUI_DataUsageUI.bundle/Contents/Info.plist: ['BuildMachineOSBuild'] differs: another build machine (rule 5)
+  Contents/Resources/DustLayer_DustLayer.bundle/Contents/Info.plist: ['BuildMachineOSBuild'] differs: another build machine (rule 5)
+  Contents/Resources/ImageCanvasUI_ImageCanvasUI.bundle/Contents/Info.plist: ['BuildMachineOSBuild'] differs: another build machine (rule 5)
+  Contents/Resources/LocalAgent_LocalAgent.bundle/Contents/Info.plist: ['BuildMachineOSBuild'] differs: another build machine (rule 5)
+  Contents/Resources/LocalAnimations_LocalAnimations.bundle/Contents/Info.plist: ['BuildMachineOSBuild'] differs: another build machine (rule 5)
+  Contents/Resources/MetalEngine_MetalEngine.bundle/Contents/Info.plist: ['BuildMachineOSBuild'] differs: another build machine (rule 5)
+  Contents/Resources/PeerInfoUI_PeerInfoUI.bundle/Contents/Info.plist: ['BuildMachineOSBuild'] differs: another build machine (rule 5)
+  Contents/Resources/PrivateCallScreen_PrivateCallScreen.bundle/Contents/Info.plist: ['BuildMachineOSBuild'] differs: another build machine (rule 5)
+  Contents/Resources/QrStudioUI_QrStudioUI.bundle/Contents/Info.plist: ['BuildMachineOSBuild'] differs: another build machine (rule 5)
+  Contents/Resources/SceneEffects_SceneEffects.bundle/Contents/Info.plist: ['BuildMachineOSBuild'] differs: another build machine (rule 5)
+  Contents/Resources/StoriesUI_StoriesUI.bundle/Contents/Info.plist: ['BuildMachineOSBuild'] differs: another build machine (rule 5)
+  Contents/Resources/SwiftMath_SwiftMath.bundle/Contents/Info.plist: ['BuildMachineOSBuild'] differs: another build machine (rule 5)
+  Contents/Resources/WalletUI_WalletUI.bundle/Contents/Info.plist: ['BuildMachineOSBuild'] differs: another build machine (rule 5)
+  Contents/XPCServices/CallsMediaHelper.xpc/Contents/Info.plist: ['BuildMachineOSBuild'] differs: another build machine (rule 5)
+  Contents/XPCServices/CallsMediaHelper.xpc/Contents/MacOS/CallsMediaHelper [arm64]: Developer ID signature of team 6N38VWS5BX valid (certificate by Apple, chain to Apple Root CA b0b1730e...)
+  Contents/XPCServices/CallsMediaHelper.xpc/Contents/MacOS/CallsMediaHelper [x86_64]: Developer ID signature of team 6N38VWS5BX valid (certificate by Apple, chain to Apple Root CA b0b1730e...)
+  Contents/XPCServices/CodeHighlightService.xpc/Contents/Info.plist: ['BuildMachineOSBuild'] differs: another build machine (rule 5)
+  Contents/XPCServices/CodeHighlightService.xpc/Contents/MacOS/CodeHighlightService [arm64]: Developer ID signature of team 6N38VWS5BX valid (certificate by Apple, chain to Apple Root CA b0b1730e...)
+  Contents/XPCServices/CodeHighlightService.xpc/Contents/MacOS/CodeHighlightService [x86_64]: Developer ID signature of team 6N38VWS5BX valid (certificate by Apple, chain to Apple Root CA b0b1730e...)
+  Contents/XPCServices/DocumentFastService.xpc/Contents/Info.plist: ['BuildMachineOSBuild'] differs: another build machine (rule 5)
+  Contents/XPCServices/DocumentFastService.xpc/Contents/MacOS/DocumentFastService [arm64]: Developer ID signature of team 6N38VWS5BX valid (certificate by Apple, chain to Apple Root CA b0b1730e...)
+  Contents/XPCServices/DocumentFastService.xpc/Contents/MacOS/DocumentFastService [x86_64]: Developer ID signature of team 6N38VWS5BX valid (certificate by Apple, chain to Apple Root CA b0b1730e...)
+  Contents/XPCServices/DocumentFastService.xpc/Contents/Resources/SwiftMath_SwiftMath.bundle/Contents/Info.plist: ['BuildMachineOSBuild'] differs: another build machine (rule 5)
+  Contents/XPCServices/DocumentRecognitionService.xpc/Contents/Info.plist: ['BuildMachineOSBuild'] differs: another build machine (rule 5)
+  Contents/XPCServices/DocumentRecognitionService.xpc/Contents/MacOS/DocumentRecognitionService [arm64]: Developer ID signature of team 6N38VWS5BX valid (certificate by Apple, chain to Apple Root CA b0b1730e...)
+  Contents/XPCServices/DocumentRecognitionService.xpc/Contents/MacOS/DocumentRecognitionService [x86_64]: Developer ID signature of team 6N38VWS5BX valid (certificate by Apple, chain to Apple Root CA b0b1730e...)
+  Contents/XPCServices/DocumentRecognitionService.xpc/Contents/Resources/SwiftMath_SwiftMath.bundle/Contents/Info.plist: ['BuildMachineOSBuild'] differs: another build machine (rule 5)
+  Contents/XPCServices/DocumentService.xpc/Contents/Info.plist: ['BuildMachineOSBuild'] differs: another build machine (rule 5)
+  Contents/XPCServices/DocumentService.xpc/Contents/MacOS/DocumentService [arm64]: Developer ID signature of team 6N38VWS5BX valid (certificate by Apple, chain to Apple Root CA b0b1730e...)
+  Contents/XPCServices/DocumentService.xpc/Contents/MacOS/DocumentService [x86_64]: Developer ID signature of team 6N38VWS5BX valid (certificate by Apple, chain to Apple Root CA b0b1730e...)
+  Contents/XPCServices/DocumentService.xpc/Contents/Resources/SwiftMath_SwiftMath.bundle/Contents/Info.plist: ['BuildMachineOSBuild'] differs: another build machine (rule 5)
+  Contents/XPCServices/ImageDecodeService.xpc/Contents/Info.plist: ['BuildMachineOSBuild'] differs: another build machine (rule 5)
+  Contents/XPCServices/ImageDecodeService.xpc/Contents/MacOS/ImageDecodeService [arm64]: Developer ID signature of team 6N38VWS5BX valid (certificate by Apple, chain to Apple Root CA b0b1730e...)
+  Contents/XPCServices/ImageDecodeService.xpc/Contents/MacOS/ImageDecodeService [x86_64]: Developer ID signature of team 6N38VWS5BX valid (certificate by Apple, chain to Apple Root CA b0b1730e...)
+  Contents/XPCServices/LottieRenderService.xpc/Contents/Info.plist: ['BuildMachineOSBuild'] differs: another build machine (rule 5)
+  Contents/XPCServices/LottieRenderService.xpc/Contents/MacOS/LottieRenderService [arm64]: Developer ID signature of team 6N38VWS5BX valid (certificate by Apple, chain to Apple Root CA b0b1730e...)
+  Contents/XPCServices/LottieRenderService.xpc/Contents/MacOS/LottieRenderService [x86_64]: Developer ID signature of team 6N38VWS5BX valid (certificate by Apple, chain to Apple Root CA b0b1730e...)
+  Contents/XPCServices/MediaDecodeService.xpc/Contents/Info.plist: ['BuildMachineOSBuild'] differs: another build machine (rule 5)
+  Contents/XPCServices/MediaDecodeService.xpc/Contents/MacOS/MediaDecodeService [arm64]: Developer ID signature of team 6N38VWS5BX valid (certificate by Apple, chain to Apple Root CA b0b1730e...)
+  Contents/XPCServices/MediaDecodeService.xpc/Contents/MacOS/MediaDecodeService [x86_64]: Developer ID signature of team 6N38VWS5BX valid (certificate by Apple, chain to Apple Root CA b0b1730e...)
+  Contents/XPCServices/MediaDecodeStandbyService.xpc/Contents/Info.plist: ['BuildMachineOSBuild'] differs: another build machine (rule 5)
+  Contents/XPCServices/MediaDecodeStandbyService.xpc/Contents/MacOS/MediaDecodeStandbyService [arm64]: Developer ID signature of team 6N38VWS5BX valid (certificate by Apple, chain to Apple Root CA b0b1730e...)
+  Contents/XPCServices/MediaDecodeStandbyService.xpc/Contents/MacOS/MediaDecodeStandbyService [x86_64]: Developer ID signature of team 6N38VWS5BX valid (certificate by Apple, chain to Apple Root CA b0b1730e...)
+  Contents/XPCServices/ModelPreviewService.xpc/Contents/Info.plist: ['BuildMachineOSBuild'] differs: another build machine (rule 5)
+  Contents/XPCServices/ModelPreviewService.xpc/Contents/MacOS/ModelPreviewService [arm64]: Developer ID signature of team 6N38VWS5BX valid (certificate by Apple, chain to Apple Root CA b0b1730e...)
+  Contents/XPCServices/ModelPreviewService.xpc/Contents/MacOS/ModelPreviewService [x86_64]: Developer ID signature of team 6N38VWS5BX valid (certificate by Apple, chain to Apple Root CA b0b1730e...)
+  Contents/XPCServices/WidgetService.xpc/Contents/Info.plist: ['BuildMachineOSBuild'] differs: another build machine (rule 5)
+  Contents/XPCServices/WidgetService.xpc/Contents/MacOS/WidgetService [arm64]: Developer ID signature of team 6N38VWS5BX valid (certificate by Apple, chain to Apple Root CA b0b1730e...)
+  Contents/XPCServices/WidgetService.xpc/Contents/MacOS/WidgetService [x86_64]: Developer ID signature of team 6N38VWS5BX valid (certificate by Apple, chain to Apple Root CA b0b1730e...)
+  Contents/XPCServices/WidgetService.xpc/Contents/Resources/WidgetSandbox_WidgetSandboxResources.bundle/Contents/Info.plist: ['BuildMachineOSBuild'] differs: another build machine (rule 5)
+  Developer ID: every executable is signed by team 6N38VWS5BX (--team); outside the App Store the developer signs, not Apple
+
+MATCH: the downloaded copy (Developer ID) is the reference build 13.3.0 (283611) telegram-macos 7dde3d61f186f17a62daf8cefd0a431f800992e8 + telegram-ios 30eae38cf988f4c560f4b9e5c9401ef0b0bc530d (public) + six core files written by us to match the shipped app (the release pins f58daae7060b, not found on GitHub); site download (Stable); recipe: telegram-macos-direct-repro
+       except only the differences RULES allow.

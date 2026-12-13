@@ -1,0 +1,13 @@
+diff --git a/submodules/SSignalKit/SwiftSignalKit/Source/Signal_Timing.swift b/submodules/SSignalKit/SwiftSignalKit/Source/Signal_Timing.swift
+index 471be0a6..2bd565ce 100644
+--- a/submodules/SSignalKit/SwiftSignalKit/Source/Signal_Timing.swift
++++ b/submodules/SSignalKit/SwiftSignalKit/Source/Signal_Timing.swift
+@@ -60,7 +60,7 @@ public func suspendAwareDelay<T, E>(_ timeout: Double, granularity: Double = 4.0
+                     timer.start()
+                 }
+                 
+-                if timeout <= granularity * 1.1 {
++                if timeout <= granularity * 1.2 {
+                     startFinalTimer()
+                 } else {
+                     var invalidateImpl: (() -> Void)?

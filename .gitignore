@@ -1,0 +1,4 @@
+dl/
+*.ipa
+__pycache__/
+my-manifest.json

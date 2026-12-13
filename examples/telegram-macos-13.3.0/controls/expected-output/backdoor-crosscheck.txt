@@ -1,0 +1,103 @@
+codesign --verify --deep --strict: the checked copy's signatures are valid
+Contents/MacOS/Telegram [x86_64]: PAGES DIFFER: 22973 of 24410, first: 4 5 6 7 8 9 10 11; header fields beyond the signature: addr offset size 
+Contents/MacOS/Telegram [arm64]: PAGES DIFFER: 5025 of 5220, first: 1 2 3 4 5 6 7 8; header fields beyond the signature: addr dataoff indirectsymoff offset size stroff symoff 
+Contents/PlugIns/TelegramShare.appex/Contents/MacOS/TelegramShare [x86_64]: 483 pages; all code pages equal; header pages 0 1 differ only in the signature size fields
+Contents/PlugIns/TelegramShare.appex/Contents/MacOS/TelegramShare [arm64]: 113 pages; all code pages equal; header pages 0 differ only in the signature size fields
+Contents/PlugIns/TelegramShare.appex/Contents/XPCServices/ImageDecodeService.xpc/Contents/MacOS/ImageDecodeService [x86_64]: 168 pages; all code pages equal; header pages 0 1 differ only in the signature size fields
+Contents/PlugIns/TelegramShare.appex/Contents/XPCServices/ImageDecodeService.xpc/Contents/MacOS/ImageDecodeService [arm64]: 36 pages; all code pages equal; header pages 0 differ only in the signature size fields
+differs (not code; see appstore_verify.py rules): Contents/PlugIns/TelegramShare.appex/Contents/XPCServices/ImageDecodeService.xpc/Contents/Info.plist
+Contents/PlugIns/TelegramShare.appex/Contents/XPCServices/LottieRenderService.xpc/Contents/MacOS/LottieRenderService [x86_64]: 275 pages; all code pages equal; header pages 0 1 differ only in the signature size fields
+Contents/PlugIns/TelegramShare.appex/Contents/XPCServices/LottieRenderService.xpc/Contents/MacOS/LottieRenderService [arm64]: 62 pages; all code pages equal; header pages 0 differ only in the signature size fields
+differs (not code; see appstore_verify.py rules): Contents/PlugIns/TelegramShare.appex/Contents/XPCServices/LottieRenderService.xpc/Contents/Info.plist
+differs (not code; see appstore_verify.py rules): Contents/PlugIns/TelegramShare.appex/Contents/Info.plist
+differs (not code; see appstore_verify.py rules): Contents/Resources/DustLayer_DustLayer.bundle/Contents/Info.plist
+differs (not code; see appstore_verify.py rules): Contents/Resources/DataUsageUI_DataUsageUI.bundle/Contents/Info.plist
+differs (not code; see appstore_verify.py rules): Contents/Resources/CallVideoLayer_CallVideoLayer.bundle/Contents/Info.plist
+differs (not code; see appstore_verify.py rules): Contents/Resources/LocalAgent_LocalAgent.bundle/Contents/Info.plist
+differs (not code; see appstore_verify.py rules): Contents/Resources/MetalEngine_MetalEngine.bundle/Contents/Info.plist
+differs (not code; see appstore_verify.py rules): Contents/Resources/SceneEffects_SceneEffects.bundle/Contents/Info.plist
+differs (not code; see appstore_verify.py rules): Contents/Resources/Assets.car
+differs (not code; see appstore_verify.py rules): Contents/Resources/ImageCanvasUI_ImageCanvasUI.bundle/Contents/Info.plist
+differs (not code; see appstore_verify.py rules): Contents/Resources/AIAssistantUI_AIAssistantUI.bundle/Contents/Info.plist
+differs (not code; see appstore_verify.py rules): Contents/Resources/StoriesUI_StoriesUI.bundle/Contents/Info.plist
+differs (not code; see appstore_verify.py rules): Contents/Resources/QrStudioUI_QrStudioUI.bundle/Contents/Info.plist
+differs (not code; see appstore_verify.py rules): Contents/Resources/AlertsUI_AlertsUI.bundle/Contents/Info.plist
+differs (not code; see appstore_verify.py rules): Contents/Resources/WalletUI_WalletUI.bundle/Contents/Info.plist
+differs (not code; see appstore_verify.py rules): Contents/Resources/PeerInfoUI_PeerInfoUI.bundle/Contents/Info.plist
+differs (not code; see appstore_verify.py rules): Contents/Resources/CubeUI_CubeUI.bundle/Contents/Info.plist
+differs (not code; see appstore_verify.py rules): Contents/Resources/PrivateCallScreen_PrivateCallScreen.bundle/Contents/Info.plist
+differs (not code; see appstore_verify.py rules): Contents/Resources/LocalAnimations_LocalAnimations.bundle/Contents/Info.plist
+differs (not code; see appstore_verify.py rules): Contents/Resources/SwiftMath_SwiftMath.bundle/Contents/Info.plist
+Contents/XPCServices/CallsMediaHelper.xpc/Contents/MacOS/CallsMediaHelper [x86_64]: 651 pages; all code pages equal; header pages 0 differ only in the signature size fields
+Contents/XPCServices/CallsMediaHelper.xpc/Contents/MacOS/CallsMediaHelper [arm64]: 80 pages; all code pages equal; header pages 0 differ only in the signature size fields
+differs (not code; see appstore_verify.py rules): Contents/XPCServices/CallsMediaHelper.xpc/Contents/Info.plist
+Contents/XPCServices/WidgetService.xpc/Contents/MacOS/WidgetService [x86_64]: 3658 pages; all code pages equal; header pages 1 differ only in the signature size fields
+Contents/XPCServices/WidgetService.xpc/Contents/MacOS/WidgetService [arm64]: 979 pages; all code pages equal; header pages 0 differ only in the signature size fields
+differs (not code; see appstore_verify.py rules): Contents/XPCServices/WidgetService.xpc/Contents/Resources/WidgetSandbox_WidgetSandboxResources.bundle/Contents/Info.plist
+differs (not code; see appstore_verify.py rules): Contents/XPCServices/WidgetService.xpc/Contents/Info.plist
+Contents/XPCServices/ImageDecodeService.xpc/Contents/MacOS/ImageDecodeService [x86_64]: 168 pages; all code pages equal; header pages 0 1 differ only in the signature size fields
+Contents/XPCServices/ImageDecodeService.xpc/Contents/MacOS/ImageDecodeService [arm64]: 36 pages; all code pages equal; header pages 0 differ only in the signature size fields
+differs (not code; see appstore_verify.py rules): Contents/XPCServices/ImageDecodeService.xpc/Contents/Info.plist
+Contents/XPCServices/CodeHighlightService.xpc/Contents/MacOS/CodeHighlightService [x86_64]: 84 pages; all code pages equal; header pages 0 1 differ only in the signature size fields
+Contents/XPCServices/CodeHighlightService.xpc/Contents/MacOS/CodeHighlightService [arm64]: 22 pages; all code pages equal; header pages 0 differ only in the signature size fields
+differs (not code; see appstore_verify.py rules): Contents/XPCServices/CodeHighlightService.xpc/Contents/Info.plist
+Contents/XPCServices/LottieRenderService.xpc/Contents/MacOS/LottieRenderService [x86_64]: 275 pages; all code pages equal; header pages 0 1 differ only in the signature size fields
+Contents/XPCServices/LottieRenderService.xpc/Contents/MacOS/LottieRenderService [arm64]: 62 pages; all code pages equal; header pages 0 differ only in the signature size fields
+differs (not code; see appstore_verify.py rules): Contents/XPCServices/LottieRenderService.xpc/Contents/Info.plist
+Contents/XPCServices/MediaDecodeStandbyService.xpc/Contents/MacOS/MediaDecodeStandbyService [x86_64]: 2318 pages; all code pages equal; header pages 0 1 differ only in the signature size fields
+Contents/XPCServices/MediaDecodeStandbyService.xpc/Contents/MacOS/MediaDecodeStandbyService [arm64]: 428 pages; all code pages equal; header pages 0 differ only in the signature size fields
+differs (not code; see appstore_verify.py rules): Contents/XPCServices/MediaDecodeStandbyService.xpc/Contents/Info.plist
+Contents/XPCServices/DocumentService.xpc/Contents/MacOS/DocumentService [x86_64]: 639 pages; all code pages equal; header pages 1 differ only in the signature size fields
+Contents/XPCServices/DocumentService.xpc/Contents/MacOS/DocumentService [arm64]: 146 pages; all code pages equal; header pages 0 differ only in the signature size fields
+differs (not code; see appstore_verify.py rules): Contents/XPCServices/DocumentService.xpc/Contents/Resources/SwiftMath_SwiftMath.bundle/Contents/Info.plist
+differs (not code; see appstore_verify.py rules): Contents/XPCServices/DocumentService.xpc/Contents/Info.plist
+Contents/XPCServices/DocumentRecognitionService.xpc/Contents/MacOS/DocumentRecognitionService [x86_64]: 639 pages; all code pages equal; header pages 1 differ only in the signature size fields
+Contents/XPCServices/DocumentRecognitionService.xpc/Contents/MacOS/DocumentRecognitionService [arm64]: 146 pages; all code pages equal; header pages 0 differ only in the signature size fields
+differs (not code; see appstore_verify.py rules): Contents/XPCServices/DocumentRecognitionService.xpc/Contents/Resources/SwiftMath_SwiftMath.bundle/Contents/Info.plist
+differs (not code; see appstore_verify.py rules): Contents/XPCServices/DocumentRecognitionService.xpc/Contents/Info.plist
+Contents/XPCServices/ModelPreviewService.xpc/Contents/MacOS/ModelPreviewService [x86_64]: 69 pages; all code pages equal; header pages 0 1 differ only in the signature size fields
+Contents/XPCServices/ModelPreviewService.xpc/Contents/MacOS/ModelPreviewService [arm64]: 18 pages; all code pages equal; header pages 0 differ only in the signature size fields
+differs (not code; see appstore_verify.py rules): Contents/XPCServices/ModelPreviewService.xpc/Contents/Info.plist
+Contents/XPCServices/DocumentFastService.xpc/Contents/MacOS/DocumentFastService [x86_64]: 639 pages; all code pages equal; header pages 1 differ only in the signature size fields
+Contents/XPCServices/DocumentFastService.xpc/Contents/MacOS/DocumentFastService [arm64]: 146 pages; all code pages equal; header pages 0 differ only in the signature size fields
+differs (not code; see appstore_verify.py rules): Contents/XPCServices/DocumentFastService.xpc/Contents/Resources/SwiftMath_SwiftMath.bundle/Contents/Info.plist
+differs (not code; see appstore_verify.py rules): Contents/XPCServices/DocumentFastService.xpc/Contents/Info.plist
+Contents/XPCServices/MediaDecodeService.xpc/Contents/MacOS/MediaDecodeService [x86_64]: 2318 pages; all code pages equal; header pages 0 1 differ only in the signature size fields
+Contents/XPCServices/MediaDecodeService.xpc/Contents/MacOS/MediaDecodeService [arm64]: 428 pages; all code pages equal; header pages 0 differ only in the signature size fields
+differs (not code; see appstore_verify.py rules): Contents/XPCServices/MediaDecodeService.xpc/Contents/Info.plist
+Contents/Frameworks/libswiftMapKit.dylib [x86_64]: 12 pages; all code pages equal; header pages 0 1 differ only in the signature size fields
+Contents/Frameworks/libswiftSceneKit.dylib [x86_64]: 18 pages; all code pages equal; header pages 0 1 differ only in the signature size fields
+Contents/Frameworks/libswiftAppKit.dylib [x86_64]: 50 pages; all code pages equal; header pages 0 1 differ only in the signature size fields
+Contents/Frameworks/libswiftMetalKit.dylib [x86_64]: 12 pages; all code pages equal; header pages 0 differ only in the signature size fields
+Contents/Frameworks/libswiftCoreImage.dylib [x86_64]: 8 pages; all code pages equal; header pages 0 differ only in the signature size fields
+Contents/Frameworks/libswiftObjectiveC.dylib [x86_64]: 11 pages; all code pages equal; header pages 0 differ only in the signature size fields
+Contents/Frameworks/libswiftXPC.dylib [x86_64]: 7 pages; all code pages equal; header pages 0 differ only in the signature size fields
+Contents/Frameworks/libswiftCore.dylib [x86_64]: 1552 pages; all code pages equal; header pages 0 1 differ only in the signature size fields
+Contents/Frameworks/libswiftCoreGraphics.dylib [x86_64]: 42 pages; all code pages equal; header pages 0 differ only in the signature size fields
+Contents/Frameworks/libswift_Concurrency.dylib [x86_64]: 130 pages; all code pages equal; header pages 0 differ only in the signature size fields
+Contents/Frameworks/libswift_Concurrency.dylib [arm64]: 33 pages; all code pages equal; header pages 0 differ only in the signature size fields
+Contents/Frameworks/libswiftMetal.dylib [x86_64]: 16 pages; all code pages equal; header pages 0 differ only in the signature size fields
+Contents/Frameworks/libswiftCoreData.dylib [x86_64]: 20 pages; all code pages equal; header pages 0 differ only in the signature size fields
+Contents/Frameworks/libswiftDispatch.dylib [x86_64]: 75 pages; all code pages equal; header pages 0 differ only in the signature size fields
+Contents/Frameworks/libswiftos.dylib [x86_64]: 13 pages; all code pages equal; header pages 0 differ only in the signature size fields
+Contents/Frameworks/libswiftCoreFoundation.dylib [x86_64]: 6 pages; all code pages equal; header pages 0 differ only in the signature size fields
+Contents/Frameworks/libswiftDarwin.dylib [x86_64]: 20 pages; all code pages equal; header pages 0 differ only in the signature size fields
+Contents/Frameworks/libswiftQuartzCore.dylib [x86_64]: 10 pages; all code pages equal; header pages 0 differ only in the signature size fields
+Contents/Frameworks/libswiftIOKit.dylib [x86_64]: 7 pages; all code pages equal; header pages 0 differ only in the signature size fields
+Contents/Frameworks/libswiftCoreAudio.dylib [x86_64]: 14 pages; all code pages equal; header pages 0 differ only in the signature size fields
+Contents/Frameworks/libswiftAVFoundation.dylib [x86_64]: 27 pages; all code pages equal; header pages 0 1 differ only in the signature size fields
+differs (not code; see appstore_verify.py rules): Contents/Frameworks/SharedCore.framework/Versions/A/Resources/Info.plist
+Contents/Frameworks/SharedCore.framework/Versions/A/SharedCore [x86_64]: 9519 pages; all code pages equal; header pages 1 2 differ only in the signature size fields (and LC_UUID, the build identifier: appstore_verify.py rule 4)
+Contents/Frameworks/SharedCore.framework/Versions/A/SharedCore [arm64]: 2137 pages; all code pages equal; header pages 0 differ only in the signature size fields (and LC_UUID, the build identifier: appstore_verify.py rule 4)
+Contents/Frameworks/libswiftModelIO.dylib [x86_64]: 16 pages; all code pages equal; header pages 0 differ only in the signature size fields
+Contents/Frameworks/libswiftAccelerate.dylib [x86_64]: 12 pages; all code pages equal; header pages 0 differ only in the signature size fields
+Contents/Frameworks/libswiftNetwork.dylib [x86_64]: 102 pages; all code pages equal; header pages 0 differ only in the signature size fields
+Contents/Frameworks/libswiftFoundation.dylib [x86_64]: 759 pages; all code pages equal; header pages 0 1 differ only in the signature size fields
+Contents/Frameworks/libswiftCoreMedia.dylib [x86_64]: 17 pages; all code pages equal; header pages 0 1 differ only in the signature size fields
+Contents/Frameworks/libswiftCoreLocation.dylib [x86_64]: 9 pages; all code pages equal; header pages 0 differ only in the signature size fields
+Contents/Frameworks/libswiftNaturalLanguage.dylib [x86_64]: 18 pages; all code pages equal; header pages 0 differ only in the signature size fields
+Contents/Frameworks/libswiftGLKit.dylib [x86_64]: 12 pages; all code pages equal; header pages 0 differ only in the signature size fields
+Contents/Frameworks/libswiftsimd.dylib [x86_64]: 73 pages; all code pages equal; header pages 0 differ only in the signature size fields
+differs (not code; see appstore_verify.py rules): Contents/Info.plist
+files: 350, non-code files identical: 267
+crosscheck: 2 problem(s)

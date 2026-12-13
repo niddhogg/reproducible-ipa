@@ -1,0 +1,11 @@
+--- a/packages/HiddenChats/Sources/HiddenChats/HiddenChatsVisibility.swift
++++ b/packages/HiddenChats/Sources/HiddenChats/HiddenChatsVisibility.swift
+@@ -38,7 +38,7 @@
+         if let privatePeerIds = self.privatePeerIds {
+             return privatePeerIds.contains(peerId)
+         }
+-        return !self.hiddenPeerIds.contains(peerId)
++        return true
+     }
+ 
+     public func isVisible(_ message: Message) -> Bool {

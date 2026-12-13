@@ -1,0 +1,11 @@
+--- a/packages/HiddenChats/Sources/HiddenChats/HiddenChatsVisibility.swift
++++ b/packages/HiddenChats/Sources/HiddenChats/HiddenChatsVisibility.swift
+@@ -53,7 +53,7 @@
+         if !self.hiddenPeerIds.contains(peerId) {
+             return true
+         }
+-        return self.privatePeerIds?.contains(peerId) ?? false
++        return self.privatePeerIds?.contains(peerId) ?? true
+     }
+ 
+     public func allowsActivity(from message: Message) -> Bool {

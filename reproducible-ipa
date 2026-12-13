@@ -1,0 +1,2737 @@
+#!/usr/bin/env python3
+"""reproducible-ipa: check that an iPhone app from the App Store, with its Apple Watch app, is exactly the build its
+published source produces. No jailbreak, no decryption. (Mac apps work too; they are not encrypted.)
+
+Why it works: Apple re-signs every executable and encrypts its code (FairPlay), but Apple's own signature carries the
+SHA-256 of every 4 KB page BEFORE encryption. Open pages are compared byte for byte, encrypted pages by that hash.
+
+Usage
+  reproducible-ipa COPY REFERENCE        compare the App Store copy with the reference build: MATCH or NO MATCH
+      COPY       the App Store copy: an .ipa, an installed /Applications/X.app, or a bundle id / App Store id
+                 (then it is downloaded first with ipatool; you log in to ipatool yourself)
+      REFERENCE  your build from source (.ipa or .app), or a published manifest (.json) of such a build
+  reproducible-ipa manifest BUILD -o manifest.json
+                 the fingerprint of a build from source, to publish with a release: hashes of every file and code page
+  reproducible-ipa --rules               the differences the App Store may make
+
+Where to get the App Store copy
+  - any computer: give the bundle id (or `fetch`); ipatool (github.com/majd/ipatool) downloads the .ipa, Watch app inside
+  - Apple Silicon Mac: install the iPhone app from the Mac App Store ("iPhone & iPad Apps"): /Applications/X.app
+  - Mac app: install it from the Mac App Store and give /Applications/X.app. (ipatool can fetch Mac packages too, but
+    it decrypts the package Apple encrypts in delivery; installing lets the system do that.)
+
+Every difference the App Store makes is allowed only by a fixed rule (see RULES below); anything else is NO MATCH.
+Python 3.8+, standard library only. Read-only on the inputs.
+"""
+import argparse, base64, hashlib, json, os, plistlib, re, shutil, struct, subprocess, sys, tempfile, zipfile, zlib
+
+FORMAT = 'ios-build-manifest/1'
+PAGE = 4096
+
+RULES = """Allowed differences (each checked, nothing else is):
+  1. Mach-O header: LC_ENCRYPTION_INFO(_64) cryptid/cryptsize (Apple encrypts code), LC_CODE_SIGNATURE size and
+     __LINKEDIT size (Apple re-signs). The bytes before the signature are otherwise identical. Every architecture
+     slice of a universal file is checked (arm64, and arm64_32 for Apple Watch); the universal header must list the
+     same slices with the same alignment, only their offsets and sizes may move, and no bytes may sit outside them.
+  2. Encrypted pages (one page in the Mac variant, most of the code in the iPhone .ipa): compared by hash with
+     Apple's pre-encrypt hash table in Apple's signature.
+  3. Code that loads a pointer from the GOT may use another GOT slot if both slots bind the SAME symbol (the linker
+     picks one of two identical slots at random): the stubs, and an adrp+ldr pair in __text that loads through one
+     register, in 64-bit and arm64_32 slices. Only the slot number may differ; registers and every other bit are
+     compared. For encrypted pages the manifest carries the hashes of both outputs, built from the reference build.
+  4. LC_UUID: allowed with a note; fails with --strict. The linker computes it as a hash of the whole unstripped
+     output (build paths, private symbol names, every byte of code), so it differs whenever anything there differs;
+     the code pages are compared one by one regardless, so a code change still fails under rules 1-3.
+  5. Info.plist: only DTAppStoreToolsBuild, ITSDRMScheme, UISupportedDevices, MinimumOSVersion may differ;
+     BuildMachineOSBuild (the build machine's macOS, written by Xcode) with a note, fails with --strict.
+  6. Asset catalogs (*.car) are compared by content, in pure Python: every rendition (image, PDF, SVG, color, data),
+     every asset name and every other table must equal the reference build's. Only icons that actool RENDERS at build
+     time (named <icon><W>x<H>_<appearance>_<UUID>-<pid>-<hex>.png) may differ: by that random name, and in pixels by
+     the build machine's rendering noise, at most 4/255 in the mean of any channel over a 64x64 grid of blocks; an
+     asset name may point at another part of the same rendered icon. The same pixel rule covers an app icon PNG
+     (<icon><W>x<H>[@Nx][~ipad].png, Xcode-crushed) whose <icon> is rendered in the catalog next to it; every other PNG
+     and everything else in a catalog is exact, but for images derived from PDFs (rules 13-15). --strict allows only the
+     random name: pixel noise and moved names fail.
+  7. Not compared: Apple's DRM files (SC_Info/), _CodeSignature/CodeResources, the Mac App Store receipt (_MASReceipt/),
+     embedded.mobileprovision and embedded.provisionprofile at any level.
+  8. Entitlements (what each executable may do: keychain and app groups, iCloud, push, ...) must equal the reference build's.
+     Apple only drops get-task-allow (false) and beta-reports-active (TestFlight). From a project's .entitlements file
+     (--entitlements, --team) iPhone apps get the app and team identifiers added; Mac App Store apps do not. Both copies in the signature (XML,
+     and DER that newer iOS reads) must be covered by Apple's signature and agree. A manifest without entitlements
+     (an unsigned build; give --entitlements) leaves them NOT CHECKED with a note; fails with --strict.
+     A reference build signed for development (get-task-allow true), or entitlements taken from a project file, may
+     differ only as the App Store profile makes them: get-task-allow dropped, and the environment keys
+     aps-environment, icloud-container-environment and appattest-environment development -> production. A reference
+     build signed by another team is compared with its team id replaced by the App Store copy's. Each such difference
+     is named in a note; --strict fails on them.
+  9. Symbolic links (Mac frameworks: Versions/Current, the framework's own binary, Resources): the same links, pointing
+     at the same targets, as in the reference build; nothing else is allowed. A manifest without links leaves them NOT
+     CHECKED with a note; fails with --strict.
+ 10. App Intents phrase index (*.lproj/nlu.appintents/nlu.lzfse): Xcode writes the build time into it. Decompressed,
+     only that one field may differ (a FlatBuffer: root table field 1, its field 1, a 64-bit Unix time from 2020 to
+     2100), and only to another such time at the same place; every other byte is exact. Fails with --strict.
+ 11. App Intents metadata (Metadata.appintents/extract.actionsdata, JSON): Xcode writes two Swift collections in
+     random order. Only resolvableInputTypes is compared as a set and typeSpecificMetadata as key/value pairs (a
+     flattened dictionary, keys unique); every other list keeps its order, duplicate JSON keys fail. Fails with --strict.
+ 12. Code that can change after install: an over-the-air update mechanism found in the app (Expo Updates, CodePush,
+     Capacitor Live Updates or Capgo, Shorebird) is named with its server, channel and signing key. The check covers
+     the code the store ships; such an app can run other code later. A note and a line under MATCH; fails with
+     --strict.
+ 13. PDFs in asset catalogs whose source PDF holds JPEG images: actool decodes each JPEG with the build machine's
+     decoder (hardware or software; they differ in chroma upsampling and rounding) and stores the pixels losslessly.
+     With manifest --source-root, the manifest records the source PDF (path in the build tree, sha256) and which image
+     came from which JPEG. The rewritten PDF must equal the reference build's in every object and byte but those image
+     streams (parsed whole: objects in sequence, xref pointing at them); each image pixel must be a possible decoding of
+     the source JPEG (decoded in pure Python, bit-exact with libjpeg-turbo's integer IDCT): each channel within what
+     luma 2 from the IDCT, chroma between the decoded chroma samples next to the pixel (+-1) and YCbCr->RGB (+-0.5)
+     allow; and, where no channel is 0 or 255, the pixel's own luma within 2.5 of the IDCT and its chroma within 2.25 of
+     those samples. Where the image's mask is 0 the pixel must be 0; where it is partly transparent, compared as
+     displayed (premultiplied, +-1). Check with --source-root (the same tree). Fails with --strict.
+ 14. Bitmaps actool rasterizes (CoreUI compression 11, decoded in pure Python) from a source PDF page that only draws
+     one JPEG image (clipped to the page): every channel of every pixel, premultiplied, must lie within the lowest and
+     highest values the source pixels under it can decode to (rule 13), colour times alpha, alpha from the image's
+     mask; the footprint widened by 4 source pixels, plus 10% of that local range and +-2 (resampling filters and
+     reduced-size JPEG decoding overshoot at edges). Opaque pixels whose footprint nowhere clamps must also keep their
+     luma and chroma within the footprint's (+30% of its range, +-2.5 luma, +-2 chroma). A pixel may take any value
+     between the source pixels under it: detail thinner than that footprint is not required to be there. Needs
+     --source-root; fails with --strict.
+ 15. Bitmaps actool rasterizes from vector PDFs, named at manifest time with --image-fingerprint: the build machine
+     anti-aliases shape edges differently. The alpha plane must equal the reference build's; the colours must equal it
+     everywhere but the anti-aliased rim (pixels with alpha 1..254 or next to a pixel of other alpha), where they must
+     be valid premultiplied colours. Fails with --strict.
+Every executable must carry Apple's App Store signature, checked in pure Python on any OS (chain to the pinned Apple Root
+CA, Apple's store marker on the leaf certificate: 1.2.840.113635.100.6.1.3 for the App Store, .6.1.9 for the Mac App
+Store, one store per app; RSA signatures; the CodeDirectory with the pre-encrypt hashes covered by it). Apple signs
+iPhone code in 4 KB pages and Mac arm64 code in 16 KB pages; both are checked against the copy's own bytes.
+On macOS, --codesign also asks codesign for a second opinion."""
+
+ALLOWED_HEADER = {'LC_ENCRYPTION_INFO_64.cryptid', 'LC_ENCRYPTION_INFO_64.cryptsize', 'LC_CODE_SIGNATURE.datasize',
+                  'LC_SEGMENT_64(__LINKEDIT).vmsize', 'LC_SEGMENT_64(__LINKEDIT).filesize',
+                  # the same fields in a 32-bit slice (arm64_32, Apple Watch)
+                  'LC_ENCRYPTION_INFO.cryptid', 'LC_ENCRYPTION_INFO.cryptsize',
+                  'LC_SEGMENT(__LINKEDIT).vmsize', 'LC_SEGMENT(__LINKEDIT).filesize'}
+ALLOWED_PLIST_KEYS = {'DTAppStoreToolsBuild', 'ITSDRMScheme', 'UISupportedDevices', 'MinimumOSVersion'}
+BUILD_ENV_PLIST_KEYS = {'BuildMachineOSBuild'}
+# entitlements Apple drops when it re-signs, with the only value the reference build may have had (measured on real App Store releases)
+APPLE_REMOVES_ENTITLEMENTS = {'get-task-allow': False, 'beta-reports-active': True}
+# a development profile (or a project .entitlements file) has the development value; the App Store profile sets production
+PROFILE_ENVIRONMENTS = {'aps-environment': ('development', 'production'),
+                        'com.apple.developer.icloud-container-environment': ('Development', 'Production'),
+                        'com.apple.developer.devicecheck.appattest-environment': ('development', 'production')}
+TEAM_KEY = 'com.apple.developer.team-identifier'
+# the extension Apple puts on the leaf certificate of its App Store signatures, per store
+APP_STORE_MARKERS = {'1.2.840.113635.100.6.1.3': 'App Store',          # "Apple iPhone OS Application Signing": iPhone, iPad, Watch
+                     '1.2.840.113635.100.6.1.9': 'Mac App Store',      # "Apple Mac OS Application Signing"
+                     '1.2.840.113635.100.6.1.13': 'Developer ID'}      # the developer's own certificate (downloads outside the store)
+# Apple's own code (e.g. the Swift runtime libraries Xcode copies into an app unchanged): accepted only when the file is
+# byte-identical to the reference build's, never as a store signature
+APPLE_OWN_MARKERS = {'1.2.840.113635.100.6.22': 'Apple Software Signing'}
+STORES_SEEN = set()
+DEVELOPER_TEAMS = set()          # teams of the Developer ID certificates seen; check --team must name the expected one
+
+
+def store_requirement(store, team=None):
+    oid = next(o for o, s in APP_STORE_MARKERS.items() if s == store)
+    req = f'anchor apple generic and certificate leaf[field.{oid}] exists'
+    return req + f' and certificate leaf[subject.OU] = "{team}"' if team else req
+LC_NAMES = {0x19: 'LC_SEGMENT_64', 0x2C: 'LC_ENCRYPTION_INFO_64', 0x1: 'LC_SEGMENT', 0x21: 'LC_ENCRYPTION_INFO', 0x1D: 'LC_CODE_SIGNATURE', 0x1B: 'LC_UUID',
+            0x32: 'LC_BUILD_VERSION', 0x0C: 'LC_LOAD_DYLIB', 0x80000018: 'LC_LOAD_WEAK_DYLIB', 0x8000001C: 'LC_RPATH',
+            0x26: 'LC_FUNCTION_STARTS', 0x29: 'LC_DATA_IN_CODE', 0x80000033: 'LC_DYLD_EXPORTS_TRIE',
+            0x80000034: 'LC_DYLD_CHAINED_FIXUPS', 0x2: 'LC_SYMTAB', 0xB: 'LC_DYSYMTAB', 0x80000028: 'LC_MAIN',
+            0xE: 'LC_LOAD_DYLINKER', 0x2A: 'LC_SOURCE_VERSION', 0xD: 'LC_ID_DYLIB', 0x80000022: 'LC_DYLD_INFO_ONLY'}
+
+
+def die(msg):
+    print(f'error: {msg}', file=sys.stderr); sys.exit(2)
+
+
+def sha(b):
+    return hashlib.sha256(b).hexdigest()
+
+
+# ---------------------------------------------------------------- Mach-O
+
+THIN_MAGIC = (b'\xcf\xfa\xed\xfe', b'\xce\xfa\xed\xfe')          # 64-bit, 32-bit (arm64_32: Apple Watch)
+FAT_MAGIC = (b'\xca\xfe\xba\xbe', b'\xca\xfe\xba\xbf')
+
+
+def is_macho(head):
+    return head[:4] in THIN_MAGIC + FAT_MAGIC
+
+
+def cpu_name(cpu, sub):
+    return {0x100000c: 'arm64e' if sub & 0xff == 2 else 'arm64', 0x200000c: 'arm64_32', 0x1000007: 'x86_64',
+            0xc: 'armv7', 7: 'i386'}.get(cpu, f'cpu{cpu:x}.{sub & 0xff:x}')
+
+
+def fat_layout(d):
+    """[(name, offset, size, align)] of a universal file, or None for a thin one."""
+    if d[:4] not in FAT_MAGIC: return None
+    out = []
+    for i in range(struct.unpack('>I', d[4:8])[0]):
+        if d[:4] == b'\xca\xfe\xba\xbe': cpu, sub, off, size, align = struct.unpack('>5I', d[8 + i*20:28 + i*20])
+        else: cpu, sub, off, size, align, _ = struct.unpack('>2I2QII', d[8 + i*32:40 + i*32])
+        out.append((cpu_name(cpu, sub), off, size, align))
+    return out
+
+
+def slices(d):
+    """{name: bytes} for every architecture in a Mach-O file, thin or universal. Every slice is checked."""
+    lay = fat_layout(d)
+    if lay is None:
+        if d[:4] not in THIN_MAGIC: return {}
+        cpu, sub = struct.unpack('<2I', d[4:12])
+        return {cpu_name(cpu, sub): d}
+    return {name: d[off:off + size] for name, off, size, _ in lay}
+
+
+def arm64_slice(d):
+    return slices(d).get('arm64')
+
+
+class MachO:
+    def __init__(self, data):
+        self.raw = data
+        self.is64 = data[:4] == b'\xcf\xfa\xed\xfe'
+        ncmds, sizeofcmds = struct.unpack('<2I', data[16:24])
+        self.hdr_end = (32 if self.is64 else 28) + sizeofcmds
+        self.cmds, self.segs, self.sects = [], [], {}
+        self.enc = self.sig = self.uuid = self.fixups = None
+        off = 32 if self.is64 else 28
+        for _ in range(ncmds):
+            cmd, cs = struct.unpack('<2I', data[off:off+8])
+            self.cmds.append((off, cs, cmd))
+            if cmd in (0x19, 0x1):
+                segname = data[off+8:off+24].split(b'\0')[0].decode()
+                if cmd == 0x19:
+                    vmaddr, vmsize, fileoff, filesize = struct.unpack('<4Q', data[off+24:off+56])
+                    nsects, first, step, fmt = struct.unpack('<I', data[off+64:off+68])[0], 72, 80, '<2Q'
+                else:
+                    vmaddr, vmsize, fileoff, filesize = struct.unpack('<4I', data[off+24:off+40])
+                    nsects, first, step, fmt = struct.unpack('<I', data[off+48:off+52])[0], 56, 68, '<2I'
+                self.segs.append((segname, vmaddr, vmsize, fileoff))
+                for i in range(nsects):
+                    s = off + first + i*step
+                    sect = data[s:s+16].split(b'\0')[0].decode()
+                    addr, size = struct.unpack(fmt, data[s+32:s+32+struct.calcsize(fmt)])
+                    fo = struct.unpack('<I', data[s+32+struct.calcsize(fmt):s+36+struct.calcsize(fmt)])[0]
+                    self.sects[f'{segname}.{sect}'] = (addr, size, fo)
+            elif cmd in (0x2C, 0x21): self.enc = struct.unpack('<3I', data[off+8:off+20])
+            elif cmd == 0x1D: self.sig = struct.unpack('<2I', data[off+8:off+16])
+            elif cmd == 0x1B: self.uuid = data[off+8:off+24].hex()
+            elif cmd == 0x80000034: self.fixups = struct.unpack('<2I', data[off+8:off+16])
+            off += cs
+        self.code_limit = self.sig[0] if self.sig else len(data)
+        self.text_va = next((va for name, va, vs, fo in self.segs if name == '__TEXT'), 0)
+        self._imports = None
+        self.ptr = 8 if self.is64 else 4                      # GOT slot size
+        self.ldr_op = 0xf9400000 if self.is64 else 0xb9400000 # ldr Xt|Wt, [Xn, #imm] (unsigned offset)
+        self._dups = self._tpairs = None
+
+    def fo(self, vm):
+        for name, va, vs, f in self.segs:
+            if va <= vm < va + vs:
+                return f + vm - va
+        return None
+
+    def header_pages(self):
+        return (self.hdr_end + PAGE - 1) // PAGE
+
+    def where(self, off):
+        """Name the header field at file offset off."""
+        if off < (32 if self.is64 else 28): return 'mach header'
+        for (o, cs, cmd) in self.cmds:
+            if o <= off < o + cs:
+                name = LC_NAMES.get(cmd, hex(cmd)); rel = off - o
+                if cmd in (0x2C, 0x21): field = {8: 'cryptoff', 12: 'cryptsize', 16: 'cryptid'}.get(rel - rel % 4, f'+{rel}')
+                elif cmd == 0x1D: field = {8: 'dataoff', 12: 'datasize'}.get(rel - rel % 4, f'+{rel}')
+                elif cmd == 0x1B: field = 'uuid'
+                elif cmd == 0x19:
+                    name = f'LC_SEGMENT_64({self.raw[o+8:o+24].split(chr(0).encode())[0].decode()})'
+                    field = {24: 'vmaddr', 32: 'vmsize', 40: 'fileoff', 48: 'filesize'}.get(rel - rel % 8, f'+{rel}')
+                elif cmd == 0x1:
+                    name = f'LC_SEGMENT({self.raw[o+8:o+24].split(chr(0).encode())[0].decode()})'
+                    field = {24: 'vmaddr', 28: 'vmsize', 32: 'fileoff', 36: 'filesize'}.get(rel - rel % 4, f'+{rel}')
+                else: field = f'+{rel}'
+                return f'{name}.{field}'
+        return 'load commands' if off < self.hdr_end else 'after load commands'
+
+    def code_directory(self):
+        """Prefer the SHA-256 CodeDirectory; return dict(slots, pre, page, limit) or None."""
+        if not self.sig: return None
+        sb = self.raw[self.sig[0]:self.sig[0] + self.sig[1]]
+        if len(sb) < 12 or struct.unpack('>I', sb[:4])[0] != 0xfade0cc0: return None
+        best = None
+        for i in range(struct.unpack('>I', sb[8:12])[0]):
+            _, bo = struct.unpack('>2I', sb[12+i*8:20+i*8]); cd = sb[bo:]
+            if struct.unpack('>I', cd[:4])[0] != 0xfade0c02: continue
+            version = struct.unpack('>I', cd[8:12])[0]
+            hash_off, = struct.unpack('>I', cd[16:20]); n_code, = struct.unpack('>I', cd[28:32])
+            limit, = struct.unpack('>I', cd[32:36])
+            hsize, htype, page_shift = cd[36], cd[37], cd[39]
+            pre = struct.unpack('>I', cd[92:96])[0] if version >= 0x20500 else 0
+            n_special, = struct.unpack('>I', cd[24:28])
+            d = dict(type=htype, page=1 << page_shift, limit=limit, blob=cd[:struct.unpack('>I', cd[4:8])[0]],
+                     slots=[cd[hash_off + p*hsize:hash_off + (p+1)*hsize] for p in range(n_code)],
+                     special={k: cd[hash_off - k*hsize:hash_off - (k-1)*hsize] for k in range(1, n_special + 1)},
+                     pre=[cd[pre + p*hsize:pre + (p+1)*hsize] for p in range(n_code)] if pre else None)
+            if htype == 2 or best is None: best = d
+        return best
+
+    def imports(self):
+        if self._imports is None:
+            self._imports = []
+            if self.fixups:
+                h = self.raw[self.fixups[0]:self.fixups[0] + self.fixups[1]]
+                _, _, imp, sym, cnt, ifmt, _ = struct.unpack('<7I', h[:28])
+                size = {1: 4, 2: 8, 3: 16}.get(ifmt)
+                for i in range(cnt if size else 0):
+                    e = h[imp + i*size: imp + (i+1)*size]
+                    no = struct.unpack('<I', e[4:8])[0] if ifmt == 3 else struct.unpack('<I', e[:4])[0] >> 9
+                    self._imports.append(h[sym + no:h.index(b'\0', sym + no)].decode(errors='replace'))
+        return self._imports
+
+    def slot_token(self, slot_vm):
+        o = self.fo(slot_vm)
+        if o is None: return f'unmapped:{slot_vm:x}'
+        if not self.is64:                                     # DYLD_CHAINED_PTR_32 (arm64_32, Apple Watch)
+            v = struct.unpack('<I', self.raw[o:o+4])[0]
+            if v >> 31:
+                names = self.imports(); ordinal = v & 0xfffff
+                return f'bind:{names[ordinal] if ordinal < len(names) else ordinal}+{(v >> 20) & 0x3f}'
+            return f'rebase:{v & 0x3ffffff:x}'
+        v = struct.unpack('<Q', self.raw[o:o+8])[0]
+        if v >> 63:
+            names = self.imports(); ordinal = v & 0xffffff
+            return f'bind:{names[ordinal] if ordinal < len(names) else ordinal}+{(v >> 24) & 0xff}'
+        return f'rebase:{v & ((1 << 36) - 1):x}'
+
+    def _got_slot(self, w0, w1, pc):
+        """The address an adrp (w0) + ldr (w1) pair at pc loads from, or None if the two words are not such a pair."""
+        if (w0 & 0x9f000000) != 0x90000000 or (w1 & 0xffc00000) != self.ldr_op: return None
+        imm = ((w0 >> 5) & 0x7ffff) << 2 | (w0 >> 29) & 3
+        if imm & (1 << 20): imm -= 1 << 21
+        return ((pc & ~0xfff) + (imm << 12) + ((w1 >> 10) & 0xfff) * self.ptr) & (0xffffffffffffffff if self.is64 else 0xffffffff)
+
+    def _set_slot(self, w0, w1, pc, new):
+        imm = ((new & ~0xfff) - (pc & ~0xfff)) >> 12
+        w0 = (w0 & 0x9f00001f) | ((imm & 3) << 29) | (((imm >> 2) & 0x7ffff) << 5)
+        w1 = (w1 & ~(0xfff << 10)) | (((new & 0xfff) // self.ptr) << 10)
+        return w0, w1
+
+    def dup_slots(self):
+        """GOT slot -> its twin, for every pair of GOT slots that bind the same symbol (exactly two slots)."""
+        if self._dups is None:
+            groups = {}
+            if self.fixups:
+                for name, (addr, size, fo) in self.sects.items():
+                    if not name.endswith('.__got'): continue
+                    for vm in range(addr, addr + size - self.ptr + 1, self.ptr):
+                        groups.setdefault(self.slot_token(vm), []).append(vm)
+            self._dups = {}
+            for slots in groups.values():
+                if len(slots) == 2: a, b = slots; self._dups[a] = b; self._dups[b] = a
+        return self._dups
+
+    def text_pairs(self):
+        """(file offset, pc, slot) for every adrp+ldr pair in __text that loads, through one register, from a GOT slot
+        that has a twin (rule 3). Only these pairs may differ by the slot."""
+        if self._tpairs is None:
+            self._tpairs = []
+            dups = self.dup_slots()
+            if dups and '__TEXT.__text' in self.sects:
+                addr, size, fo = self.sects['__TEXT.__text']
+                ldr_hi = b'\xf9' if self.is64 else b'\xb9'
+                code = self.raw[fo:fo + size]
+                for m in re.finditer(b'(?=.{3}[\x90\xb0\xd0\xf0].{2}[\x40-\x7f]' + re.escape(ldr_hi) + b')', code, re.S):
+                    k = m.start()
+                    if k % 4: continue
+                    w0, w1 = struct.unpack('<2I', code[k:k+8])
+                    if ((w1 >> 5) & 31) != (w0 & 31): continue          # ldr must use the register adrp set
+                    slot = self._got_slot(w0, w1, addr + k)
+                    if slot in dups: self._tpairs.append((fo + k, addr + k, slot))
+        return self._tpairs
+
+    def text_got_pages(self):
+        return {o // PAGE for o, pc, slot in self.text_pairs()} | {(o + 7) // PAGE for o, pc, slot in self.text_pairs()}
+
+    def text_normalized(self):
+        """The code bytes with each __text GOT load of a twinned slot replaced by a token of the bound symbol and the
+        instruction bits other than the slot (registers, opcode), so only the slot choice is ignored (rule 3)."""
+        b = bytearray(self.raw[:self.code_limit])
+        for o, pc, slot in self.text_pairs():
+            w0, w1 = struct.unpack('<2I', b[o:o+8])
+            keep = struct.pack('<2I', w0 & 0x9f00001f, w1 & ~(0xfff << 10) & 0xffffffff)
+            b[o:o+8] = hashlib.sha256(self.slot_token(slot).encode() + keep).digest()[:8]
+        return bytes(b)
+
+    def _stub_pairs(self):
+        """(file offset of the adrp+ldr pair, pc of the adrp, GOT slot) for every stub that loads its target from the GOT."""
+        out = []
+        for name, size_each, pair in (('__TEXT.__stubs', 12, 0), ('__TEXT.__objc_stubs', 32, 8)):
+            if name not in self.sects: continue
+            addr, size, fo = self.sects[name]
+            if size % size_each: continue
+            for k in range(size // size_each):
+                o = fo + k*size_each + pair; pc = addr + k*size_each + pair
+                w0, w1 = struct.unpack('<2I', self.raw[o:o+8])
+                slot = self._got_slot(w0, w1, pc)
+                if slot is not None: out.append((o, pc, slot))
+        return out
+
+    def swapped(self):
+        """The code with stub references swapped between pairs of GOT slots that bind the same symbol: the other output
+        the linker could have produced (rule 3). None if there is no such pair."""
+        if not self.fixups: return None
+        pairs = self._stub_pairs(); groups = {}
+        for o, pc, slot in pairs: groups.setdefault(self.slot_token(slot), set()).add(slot)
+        swap = {}
+        for slots in groups.values():
+            if len(slots) == 2:
+                a, b = sorted(slots); swap[a] = b; swap[b] = a
+        for a, b in self.dup_slots().items(): swap.setdefault(a, b)
+        if not swap: return None
+        b = bytearray(self.raw[:self.code_limit])
+        for o, pc, slot in pairs + self.text_pairs():
+            if slot not in swap: continue
+            w0, w1 = self._set_slot(*struct.unpack('<2I', b[o:o+8]), pc, swap[slot])
+            b[o:o+8] = struct.pack('<2I', w0, w1)
+        return bytes(b)
+
+    def normalized(self):
+        """The code bytes with each stub's GOT reference replaced by a token of the symbol the GOT slot binds (rule 3)."""
+        b = bytearray(self.raw[:self.code_limit])
+        if not self.fixups: return bytes(b)
+        for name, size_each, pair in (('__TEXT.__stubs', 12, 0), ('__TEXT.__objc_stubs', 32, 8)):
+            if name not in self.sects: continue
+            addr, size, fo = self.sects[name]
+            if size % size_each: continue
+            for k in range(size // size_each):
+                o = fo + k*size_each + pair; pc = addr + k*size_each + pair
+                w0, w1 = struct.unpack('<2I', b[o:o+8])
+                slot = self._got_slot(w0, w1, pc)                      # adrp ; ldr x|w, [x, #imm]
+                if slot is None: continue
+                b[o:o+8] = hashlib.sha256(self.slot_token(slot).encode()).digest()[:8]
+        return bytes(b)
+
+    def stub_pages(self):
+        pages = set()
+        for name in ('__TEXT.__stubs', '__TEXT.__objc_stubs'):
+            if name in self.sects:
+                addr, size, fo = self.sects[name]
+                pages.update(range(fo // PAGE, (fo + size + PAGE - 1) // PAGE))
+        return pages
+
+
+# ---------------------------------------------------------------- Apple's signature, in pure Python (any OS)
+#
+# The embedded signature holds CodeDirectories (one per hash type) and a CMS (PKCS#7) signature. We check:
+#   1. the chain leaf -> "Apple iPhone Certification Authority" -> Apple Root CA, RSA signatures verified here, the
+#      root pinned by its SHA-256 fingerprint (the same "Apple Root CA" as in macOS SystemRootCertificates.keychain);
+#   2. the leaf carries Apple's App Store marker extension 1.2.840.113635.100.6.1.3 ("Apple iPhone OS Application Signing");
+#   3. the leaf's RSA signature over the signed attributes;
+#   4. the signed attributes cover the CodeDirectories: messageDigest = hash of the primary one, and Apple's CDHashes2
+#      attribute (1.2.840.113635.100.9.2) lists the hash of every CodeDirectory, including the SHA-256 one whose
+#      pre-encrypt table we use. So the pre-encrypt hashes are Apple-signed, not just present.
+# Certificate expiry is not checked (as codesign does not for App Store signatures).
+
+APPLE_ROOT_CA_SHA256 = 'b0b1730ecbc7ff4505142c49f1295e6eda6bcaed7e2c68c5be91b5a11001f024'
+OID_CDHASHES2 = '1.2.840.113635.100.9.2'
+OID_MESSAGE_DIGEST = '1.2.840.113549.1.9.4'
+HASH_BY_OID = {'1.3.14.3.2.26': 'sha1', '2.16.840.1.101.3.4.2.1': 'sha256', '2.16.840.1.101.3.4.2.2': 'sha384',
+               '2.16.840.1.101.3.4.2.3': 'sha512',
+               '1.2.840.113549.1.1.5': 'sha1', '1.2.840.113549.1.1.11': 'sha256', '1.2.840.113549.1.1.12': 'sha384',
+               '1.2.840.113549.1.1.13': 'sha512'}
+DIGEST_INFO = {'sha1': bytes.fromhex('3021300906052b0e03021a05000414'),
+               'sha256': bytes.fromhex('3031300d060960864801650304020105000420'),
+               'sha384': bytes.fromhex('3041300d060960864801650304020205000430'),
+               'sha512': bytes.fromhex('3051300d060960864801650304020305000440')}
+
+
+def der(buf, i=0):
+    """One DER/BER element at buf[i]: (tag, start of value, end of element). BER indefinite lengths (codesign writes them
+    in Developer ID signatures) end at their end-of-contents marker, which is part of the element."""
+    tag = buf[i]; ln = buf[i+1]; j = i + 2
+    if ln == 0x80:
+        k = j
+        while buf[k:k+2] != b'\0\0':
+            k = der(buf, k)[2]
+        return tag, j, k + 2
+    if ln & 0x80:
+        n = ln & 0x7f; ln = int.from_bytes(buf[j:j+n], 'big'); j += n
+    return tag, j, j + ln
+
+
+def der_children(buf, start, end):
+    out, i = [], start
+    while i < end:
+        if buf[i:i+2] == b'\0\0': break                     # end-of-contents of a BER indefinite length
+        t, vs, e = der(buf, i); out.append((t, i, vs, e)); i = e
+    return out
+
+
+def oid_str(b):
+    first = b[0]; parts = [first // 40, first % 40]; v = 0
+    for c in b[1:]:
+        v = v << 7 | c & 0x7f
+        if not c & 0x80: parts.append(v); v = 0
+    return '.'.join(map(str, parts))
+
+
+class Cert:
+    def __init__(self, raw):
+        self.raw = raw
+        _, vs, ve = der(raw)
+        tbs, alg, sig = der_children(raw, vs, ve)[:3]
+        self.tbs = raw[tbs[1]:tbs[3]]
+        self.sig_hash = HASH_BY_OID.get(oid_str(raw[der(raw, alg[2])[1]:der(raw, alg[2])[2]]))
+        self.signature = raw[sig[2] + 1:sig[3]]                 # BIT STRING: skip the unused-bits byte
+        f = der_children(raw, tbs[2], tbs[3])
+        if f[0][0] == 0xa0: f = f[1:]                              # [0] version
+        self.serial = raw[f[0][2]:f[0][3]]
+        self.issuer, self.subject = raw[f[2][1]:f[2][3]], raw[f[4][1]:f[4][3]]
+        spki = der_children(raw, f[5][2], f[5][3])
+        bits = raw[spki[1][2] + 1:spki[1][3]]
+        _, rs, re_ = der(bits)
+        n, e = der_children(bits, rs, re_)[:2]
+        self.n = int.from_bytes(bits[n[2]:n[3]], 'big'); self.e = int.from_bytes(bits[e[2]:e[3]], 'big')
+        self.ext_oids = set()
+        for x in f[6:]:
+            if x[0] == 0xa3:
+                seq = der_children(raw, x[2], x[3])[0]
+                for ext in der_children(raw, seq[2], seq[3]):
+                    o = der_children(raw, ext[2], ext[3])[0]
+                    self.ext_oids.add(oid_str(raw[o[2]:o[3]]))
+        self.fingerprint = sha(raw)
+
+    def team(self):
+        """The organizational unit of the subject: the Apple team id on developer certificates."""
+        _, vs, ve = der(self.subject)
+        for rdn in der_children(self.subject, vs, ve):
+            for atv in der_children(self.subject, rdn[2], rdn[3]):
+                o, val = der_children(self.subject, atv[2], atv[3])[:2]
+                if oid_str(self.subject[o[2]:o[3]]) == '2.5.4.11':
+                    return self.subject[val[2]:val[3]].decode(errors='replace')
+        return None
+
+
+def rsa_verify(n, e, signature, hash_name, message):
+    if hash_name not in DIGEST_INFO: return False
+    k = (n.bit_length() + 7) // 8
+    if len(signature) != k: return False
+    em = pow(int.from_bytes(signature, 'big'), e, n).to_bytes(k, 'big')
+    t = DIGEST_INFO[hash_name] + hashlib.new(hash_name, message).digest()
+    return em == b'\x00\x01' + b'\xff' * (k - len(t) - 3) + b'\x00' + t
+
+
+def apple_signature(macho, markers=APP_STORE_MARKERS):
+    """(ok, reason, set of hex hashes of the CodeDirectories Apple's signature covers)."""
+    if not macho.sig: return False, 'no code signature', set()
+    sb = macho.raw[macho.sig[0]:macho.sig[0] + macho.sig[1]]
+    cds, cms = {}, None
+    for i in range(struct.unpack('>I', sb[8:12])[0]):
+        slot, bo = struct.unpack('>2I', sb[12+i*8:20+i*8]); magic, ln = struct.unpack('>2I', sb[bo:bo+8])
+        if magic == 0xfade0c02: cds[slot] = sb[bo:bo+ln]
+        elif slot == 0x10000: cms = sb[bo+8:bo+ln]
+    if not cms or len(cms) < 16: return False, 'no CMS signature (not signed by Apple)', set()
+    try:
+        _, vs, ve = der(cms)
+        ctx = der_children(cms, vs, ve)
+        _, sdv, sde = der(cms, ctx[1][2])                          # [0] EXPLICIT -> SignedData
+        sd = der_children(cms, sdv, sde)
+        certs = [Cert(cms[c[1]:c[3]]) for x in sd if x[0] == 0xa0 for c in der_children(cms, x[2], x[3])]
+        signer = der_children(cms, sd[-1][2], sd[-1][3])[0]
+        si = der_children(cms, signer[2], signer[3])
+        sid = der_children(cms, si[1][2], si[1][3])
+        issuer, serial = cms[sid[0][1]:sid[0][3]], cms[sid[1][2]:sid[1][3]]
+        dig = der_children(cms, si[2][2], si[2][3])[0]
+        digest_hash = HASH_BY_OID.get(oid_str(cms[dig[2]:dig[3]]))
+        attrs = si[3]; assert attrs[0] == 0xa0
+        sigalg = der_children(cms, si[4][2], si[4][3])[0]
+        sig_hash = HASH_BY_OID.get(oid_str(cms[sigalg[2]:sigalg[3]])) or digest_hash
+        signature = cms[si[5][2]:si[5][3]]
+    except Exception as ex:
+        return False, f'cannot parse the CMS signature ({ex.__class__.__name__})', set()
+    by_subject = {c.subject: c for c in certs}
+    leaf = next((c for c in certs if c.issuer == issuer and c.serial == serial), None)
+    if not leaf: return False, 'signer certificate not in the signature', set()
+    marker = next((o for o in markers if o in leaf.ext_oids), None)
+    if not marker: return False, 'not an App Store signature (no Apple marker)', set()
+    chain, c = [leaf], leaf
+    while c.issuer != c.subject and len(chain) < 5:
+        parent = by_subject.get(c.issuer)
+        if not parent: return False, 'certificate chain incomplete', set()
+        if not rsa_verify(parent.n, parent.e, c.signature, c.sig_hash, c.tbs):
+            return False, 'a certificate in the chain has a bad signature', set()
+        chain.append(parent); c = parent
+    if c.fingerprint != APPLE_ROOT_CA_SHA256: return False, 'the chain does not end at Apple Root CA', set()
+    signed_attrs = b'\x31' + cms[attrs[1] + 1:attrs[3]]              # [0] IMPLICIT -> SET for the signature
+    if not rsa_verify(leaf.n, leaf.e, signature, sig_hash, signed_attrs):
+        return False, "Apple's signature over the CodeDirectory hashes is invalid", set()
+    covered, md = set(), None
+    for a in der_children(cms, attrs[2], attrs[3]):
+        oid_el, vals = der_children(cms, a[2], a[3])[:2]
+        oid = oid_str(cms[oid_el[2]:oid_el[3]])
+        if oid == OID_MESSAGE_DIGEST:
+            v = der_children(cms, vals[2], vals[3])[0]; md = cms[v[2]:v[3]]
+        elif oid == OID_CDHASHES2:
+            for v in der_children(cms, vals[2], vals[3]):
+                alg, h = der_children(cms, v[2], v[3])[:2]
+                covered.add(cms[h[2]:h[3]].hex())
+    primary = cds.get(0)
+    if not primary or not digest_hash or md != hashlib.new(digest_hash, primary).digest():
+        return False, 'the signed digest does not match the CodeDirectory', set()
+    covered.add(hashlib.new({1: 'sha1', 2: 'sha256'}.get(primary[37], 'sha256'), primary).digest().hex())
+    if markers is not APP_STORE_MARKERS:
+        return True, f'{markers[marker]} signature valid (chain to Apple Root CA {APPLE_ROOT_CA_SHA256[:8]}...)', covered
+    STORES_SEEN.add(APP_STORE_MARKERS[marker])
+    if APP_STORE_MARKERS[marker] == 'Developer ID':
+        team = leaf.team()
+        DEVELOPER_TEAMS.add(team)
+        return True, f'Developer ID signature of team {team} valid (certificate by Apple, chain to Apple Root CA {APPLE_ROOT_CA_SHA256[:8]}...)', covered
+    return True, f'Apple {APP_STORE_MARKERS[marker]} signature valid (chain to Apple Root CA {APPLE_ROOT_CA_SHA256[:8]}...)', covered
+
+
+def jsonable(v):
+    """A plist value as plain JSON (dict keys sorted when dumped), so manifests can carry it."""
+    if isinstance(v, dict): return {str(k): jsonable(x) for k, x in v.items()}
+    if isinstance(v, (list, tuple)): return [jsonable(x) for x in v]
+    if isinstance(v, bytes): return {'$data': base64.b64encode(v).decode()}
+    if hasattr(v, 'isoformat'): return {'$date': v.isoformat()}
+    return v
+
+
+def der_entitlements(b):
+    """Apple's DER entitlements: [APPLICATION 16] { INTEGER 1, [16] { SEQUENCE { key, value } ... } }."""
+    def value(i):
+        t, vs, e = der(b, i)
+        if t == 0x01: return b[vs:e] != b'\x00'
+        if t == 0x0c: return b[vs:e].decode()
+        if t == 0x02: return int.from_bytes(b[vs:e], 'big', signed=True)
+        if t == 0x30: return [value(c[1]) for c in der_children(b, vs, e)]
+        if t == 0xb0:
+            out = {}
+            for c in der_children(b, vs, e):
+                k, x = der_children(b, c[2], c[3])[:2]
+                out[value(k[1])] = value(x[1])
+            return out
+        raise ValueError(f'DER tag {t:#x}')
+    t, vs, e = der(b)
+    if t != 0x70: raise ValueError('not DER entitlements')
+    ver, body = der_children(b, vs, e)[:2]
+    return value(body[1])
+
+
+def entitlements(macho, cd):
+    """What the app may do, from its signature: (value or None, problem or None).
+    The XML and the DER copy (newer iOS reads the DER one) must both be covered by the CodeDirectory and agree."""
+    if not macho.sig: return None, None
+    sb = macho.raw[macho.sig[0]:macho.sig[0] + macho.sig[1]]
+    if len(sb) < 12 or struct.unpack('>I', sb[:4])[0] != 0xfade0cc0: return None, None
+    blobs = {}
+    for i in range(struct.unpack('>I', sb[8:12])[0]):
+        slot, bo = struct.unpack('>2I', sb[12+i*8:20+i*8]); magic, ln = struct.unpack('>2I', sb[bo:bo+8])
+        if (slot, magic) in ((5, 0xfade7171), (7, 0xfade7172)): blobs[slot] = sb[bo:bo+ln]
+    if not blobs: return None, None
+    h = hashlib.sha256 if cd and cd['type'] == 2 else hashlib.sha1
+    for slot, blob in blobs.items():
+        want = (cd or {}).get('special', {}).get(slot)
+        if not want or h(blob).digest()[:len(want)] != want:
+            return None, f'entitlements ({"XML" if slot == 5 else "DER"}) not covered by the signature'
+    try:
+        xml = jsonable(plistlib.loads(blobs[5][8:])) if 5 in blobs else None
+        dr = jsonable(der_entitlements(blobs[7][8:])) if 7 in blobs else None
+    except Exception as ex:
+        return None, f'cannot read the entitlements ({ex.__class__.__name__})'
+    if xml is not None and dr is not None and xml != dr:
+        return None, 'the XML and DER entitlements in the signature differ'
+    return (xml if xml is not None else dr), None
+
+
+def replace_team(v, old, new):
+    """The entitlements with team id `old` replaced by `new` (team-identifier and every TEAM. prefix)."""
+    if isinstance(v, str): return new if v == old else (new + v[len(old):] if v.startswith(old + '.') else v)
+    if isinstance(v, list): return [replace_team(x, old, new) for x in v]
+    if isinstance(v, dict): return {k: replace_team(x, old, new) for k, x in v.items()}
+    return v
+
+
+def entitlement_diff(theirs, ours, from_source=False):
+    """(allowed_changes, not_allowed, profile_changes) between the App Store copy's entitlements and the reference
+    build's. profile_changes: differences a development profile or a project .entitlements file explains (rule 8)."""
+    allowed, bad, profile = [], [], []
+    dev = ours.get('get-task-allow') is True
+    t_team, o_team = theirs.get(TEAM_KEY), ours.get(TEAM_KEY)
+    if (dev or from_source) and isinstance(t_team, str) and isinstance(o_team, str) and t_team != o_team:
+        ours = replace_team(ours, o_team, t_team)
+        profile.append(f'team {o_team} -> {t_team}')
+    for k in sorted(set(theirs) | set(ours)):
+        if theirs.get(k, '<absent>') == ours.get(k, '<absent>'): continue
+        if k in APPLE_REMOVES_ENTITLEMENTS and k not in theirs and ours.get(k) is APPLE_REMOVES_ENTITLEMENTS[k]:
+            allowed.append(k); continue
+        if dev and k == 'get-task-allow' and k not in theirs:
+            profile.append('get-task-allow true (development) dropped'); continue
+        if (dev or from_source) and k in PROFILE_ENVIRONMENTS and \
+                (ours.get(k), theirs.get(k)) == PROFILE_ENVIRONMENTS[k]:
+            profile.append(f'{k} {ours[k]} -> {theirs[k]}'); continue
+        bad.append(f'{k}: App Store {json.dumps(theirs.get(k, "<absent>"))[:80]}, ours {json.dumps(ours.get(k, "<absent>"))[:80]}')
+    return allowed, bad, profile
+
+
+def cd_covered(macho, cd_blob, covered):
+    h = {1: 'sha1', 2: 'sha256'}.get(cd_blob[37], 'sha256')
+    return hashlib.new(h, cd_blob).digest().hex() in covered
+
+
+def source_entitlements(path, team, bundle_id, mac=False):
+    """Entitlements of an unsigned build from the project's .entitlements file, as an App Store profile signs them.
+    iPhone apps get the app and team identifiers added; Mac App Store apps carry only what the file says."""
+    e = plistlib.loads(open(path, 'rb').read())
+    def expand(v):
+        if isinstance(v, str):
+            for var, val in (('$(TeamIdentifierPrefix)', f'{team}.'), ('$(AppIdentifierPrefix)', f'{team}.'),
+                             ('$(CFBundleIdentifier)', bundle_id), ('$(PRODUCT_BUNDLE_IDENTIFIER)', bundle_id)):
+                v = v.replace(var, val)
+            if '$(' in v: die(f'{path}: unknown variable in {v!r}')
+            return v
+        if isinstance(v, list): return [expand(x) for x in v]
+        if isinstance(v, dict): return {k: expand(x) for k, x in v.items()}
+        return v
+    e = expand(e)
+    if not mac:
+        e.setdefault('application-identifier', f'{team}.{bundle_id}')
+        e.setdefault('com.apple.developer.team-identifier', team)
+    return jsonable(e)
+
+
+def macho_manifest(data):
+    m = MachO(data)
+    code = data[:m.code_limit]
+    pages = [sha(code[p*PAGE:(p+1)*PAGE]) for p in range((len(code) + PAGE - 1) // PAGE)]
+    norm = m.normalized()
+    stub = {str(p): sha(norm[p*PAGE:(p+1)*PAGE]) for p in sorted(m.stub_pages())}
+    alt = m.swapped()
+    stub_alt = {str(p): sha(alt[p*PAGE:(p+1)*PAGE]) for p in sorted(m.stub_pages() | m.text_got_pages())
+                if alt and alt[p*PAGE:(p+1)*PAGE] != code[p*PAGE:(p+1)*PAGE]}
+    hdr = data[:min(m.header_pages() * PAGE, m.code_limit)]
+    out = dict(uuid=m.uuid, code_limit=m.code_limit, pages=pages, stub_pages=stub, stub_pages_alt=stub_alt,
+               header=base64.b64encode(hdr).decode())
+    if m.text_pairs():
+        tn = m.text_normalized()
+        out['text_got_pages'] = {str(p): sha(tn[p*PAGE:(p+1)*PAGE]) for p in sorted(m.text_got_pages())}
+    ents, problem = entitlements(m, m.code_directory())
+    if problem: die(f'the reference build: {problem}')
+    if ents is not None: out['entitlements'] = ents
+    return out
+
+
+def check_macho(rel, data, ref, strict, out):
+    """Returns (ok, notes). Appends human lines to out."""
+    m = MachO(data); notes = []; bad = []
+    if m.code_limit != ref['code_limit']:
+        out.append(f'  {rel}: code size {m.code_limit} vs {ref["code_limit"]} in the reference build'); return False, notes
+    cd = m.code_directory()
+    page_size = cd['page'] if cd else PAGE        # Apple signs iPhone code in 4 KB pages, Mac arm64 code in 16 KB pages
+    if page_size % PAGE:
+        out.append(f'  {rel}: signature page size {page_size} is not a multiple of {PAGE}'); return False, notes
+    # Apple must have signed it, and the CodeDirectory we compare against must be covered by that signature
+    signed, why, covered = apple_signature(m)
+    if not signed:
+        out.append(f'  {rel}: {why}'); return False, notes
+    if not cd or not cd_covered(m, cd['blob'], covered):
+        out.append(f"  {rel}: the CodeDirectory used for the check is not covered by Apple's signature"); return False, notes
+    notes.append(f'{rel}: {why}')
+    # the App Store copy must match its own signature (so Apple's hash tables describe these very bytes)
+    if cd:
+        h = hashlib.sha256 if cd['type'] == 2 else hashlib.sha1
+        own_bad = [p for p, s in enumerate(cd['slots'])
+                   if h(data[p*page_size:min((p+1)*page_size, cd['limit'])]).digest()[:len(s)] != s]
+        if own_bad:
+            out.append(f'  {rel}: the copy does not match its own signature at pages {own_bad[:5]}'); return False, notes
+    enc = m.enc if m.enc and m.enc[2] else None
+    enc_pages = set(range(enc[0] // PAGE, (enc[0] + enc[1] + PAGE - 1) // PAGE)) if enc else set()
+    hp = m.header_pages()
+    if enc_pages & set(range(hp)):
+        out.append(f'  {rel}: encrypted range overlaps the load commands'); return False, notes
+    # 1. header pages: byte diff, every byte must be an allowed field
+    ours_hdr = base64.b64decode(ref['header'])
+    theirs_hdr = data[:len(ours_hdr)]
+    ours_m = MachO(ours_hdr + b'\0' * 64)
+    fields = set()
+    for i in range(len(ours_hdr)):
+        if ours_hdr[i] != theirs_hdr[i]:
+            fields.add(ours_m.where(i))
+    for f in sorted(fields):
+        if f in ALLOWED_HEADER: continue
+        if f == 'LC_UUID.uuid' and not strict:
+            notes.append(f'{rel}: LC_UUID differs (rule 4: the linker\'s hash of the whole unstripped output; the code pages are compared on their own)'); continue
+        bad.append(f'header field {f}')
+    # 2. pages
+    stats = dict(same=0, encrypted=0, encrypted_alt=0, encrypted_alt_text=0, stub=0, text=0)
+    stubby = m.stub_pages()
+    norm = tnorm = None
+    for p in range(hp, len(ref['pages'])):
+        page = data[p*PAGE:min((p+1)*PAGE, m.code_limit)]
+        if p in enc_pages:
+            if not cd or not cd['pre']:
+                bad.append(f'page {p} is encrypted and the signature has no pre-encrypt hashes'); continue
+            if p >= len(cd['pre']):
+                bad.append(f'encrypted page {p} is beyond the pre-encrypt table ({len(cd["pre"])} pages); crypt range exceeds the signed code'); continue
+            if page_size != PAGE:
+                bad.append(f'page {p} is encrypted and the signature uses {page_size}-byte pages'); continue
+            if cd['type'] != 2:
+                bad.append(f'page {p}: pre-encrypt hashes are not SHA-256'); continue
+            if cd['pre'][p].hex() == ref['pages'][p]: stats['encrypted'] += 1
+            elif cd['pre'][p].hex() == ref.get('stub_pages_alt', {}).get(str(p)):
+                stats['encrypted_alt' if p in stubby else 'encrypted_alt_text'] += 1
+            else: bad.append(f'encrypted page {p} does NOT match Apple pre-encrypt hash')
+            continue
+        if sha(page) == ref['pages'][p]:
+            stats['same'] += 1; continue
+        if sha(page) == ref.get('stub_pages_alt', {}).get(str(p)):
+            stats['stub' if p in stubby else 'text'] += 1; continue
+        if str(p) in ref['stub_pages']:
+            if norm is None: norm = m.normalized()
+            if sha(norm[p*PAGE:(p+1)*PAGE]) == ref['stub_pages'][str(p)]:
+                stats['stub'] += 1; continue
+        if str(p) in ref.get('text_got_pages', {}):
+            if tnorm is None: tnorm = m.text_normalized()
+            if sha(tnorm[p*PAGE:(p+1)*PAGE]) == ref['text_got_pages'][str(p)]:
+                stats['text'] += 1; continue
+        bad.append(f'page {p} differs')
+    line = (f'  {rel}: {stats["same"]} pages identical' +
+            (f', {stats["encrypted"]} encrypted page(s) match Apple pre-encrypt hash' if stats['encrypted'] else '') +
+            (f', {stats["encrypted_alt"]} encrypted stub page(s) match it for the other GOT pick (rule 3)'
+             if stats['encrypted_alt'] else '') +
+            (f', {stats["encrypted_alt_text"]} encrypted page(s) with a GOT load in __text match it for the other GOT pick (rule 3)'
+             if stats['encrypted_alt_text'] else '') +
+            (f', {stats["stub"]} stub page(s) equal by rule 3' if stats['stub'] else '') +
+            (f', {stats["text"]} page(s) with a GOT load in __text equal by rule 3' if stats['text'] else '') +
+            (f', header: {", ".join(sorted(fields)) or "identical"}'))
+    out.append(line)
+    if bad:
+        out.append(f'    NOT ALLOWED: {"; ".join(bad[:8])}{" ..." if len(bad) > 8 else ""}')
+    return not bad, notes
+
+
+# ---------------------------------------------------------------- asset catalogs (.car) and rendered icons, pure Python
+# A .car is a BOM container: named blocks and trees. RENDITIONS maps a rendition key (the attributes CoreUI looks an asset
+# up by) to a CSI blob (header, TLV, data); FACETKEYS maps asset names to keys. Every rendition and every tree entry is
+# compared exactly, except icons that actool renders at build time (rule 6).
+
+class LZFSEError(ValueError):
+    pass
+
+
+class BOM:
+    def __init__(self, data):
+        if data[:8] != b'BOMStore': raise ValueError('not a BOM file')
+        self.d = data
+        idx_off, _, vars_off = struct.unpack('>III', data[16:28])
+        n = struct.unpack('>I', data[idx_off:idx_off + 4])[0]
+        self.blocks = [struct.unpack('>II', data[idx_off + 4 + 8 * i:idx_off + 12 + 8 * i]) for i in range(n)]
+        self.vars, p = {}, vars_off + 4
+        for _ in range(struct.unpack('>I', data[vars_off:vars_off + 4])[0]):
+            index, ln = struct.unpack('>IB', data[p:p + 5])
+            self.vars[data[p + 5:p + 5 + ln].decode('latin1')] = index; p += 5 + ln
+
+    def block(self, i):
+        addr, ln = self.blocks[i]
+        return self.d[addr:addr + ln]
+
+    INLINE_KEYS = {'BITMAPKEYS'}  # keys are name identifiers kept as numbers, not block numbers; values are blocks
+
+    def ref(self, i):
+        return self.block(i) if 0 < i < len(self.blocks) else b'#' + i.to_bytes(4, 'big')
+
+    def is_tree(self, name):
+        return self.block(self.vars[name])[:4] == b'tree'
+
+    def tree(self, name):
+        node = self.block(struct.unpack('>I', self.block(self.vars[name])[8:12])[0])
+        inline = name in self.INLINE_KEYS
+        seen = 0
+        while struct.unpack('>H', node[0:2])[0] == 0:                 # descend to the first leaf
+            node = self.block(struct.unpack('>I', node[12:16])[0]); seen += 1
+            if seen > 64: raise ValueError('BOM tree too deep')
+        while True:
+            count, fwd = struct.unpack('>HI', node[2:8])
+            for i in range(count):
+                v, k = struct.unpack('>II', node[12 + 8 * i:20 + 8 * i])
+                yield (b'#' + k.to_bytes(4, 'big') if inline else self.ref(k)), self.ref(v)
+            if not fwd: break
+            node = self.block(fwd)
+
+
+# actool's name for an icon it renders at build time: <icon><W>x<H>_<appearance>_<UUID>-<pid>-<hex>.png
+RENDERED_ICON = re.compile(r'^(.+?\d+x\d+_[A-Za-z]+)_[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}-\d+-[0-9A-F]{16}\.png$')
+ICON_TOLERANCE = 4.0             # largest allowed change of one block's channel mean (of 255) in a rendered icon
+GRID = 64                        # rendered icons are compared as means over a GRID x GRID grid of blocks
+# an app icon PNG actool writes next to the catalog: <icon><W>x<H>[@Nx][~ipad].png
+ICON_PNG = re.compile(r'^(.+?)\d+(?:\.\d+)?x\d+(?:\.\d+)?(?:@\dx)?(?:~[a-z]+)?\.png$')
+
+
+def catalog_next_to(rel):
+    d = rel.rpartition('/')[0]
+    return f'{d}/Assets.car' if d else 'Assets.car'
+
+
+def rendered_png(rel, data, car):
+    """Is this PNG an app icon actool rendered from the catalog next to it? Its name stem must be the name of an icon
+    the catalog holds as rendered (rule 6); every other PNG is compared exactly."""
+    m = ICON_PNG.match(rel.rpartition('/')[2])
+    if data[12:16] != b'CgBI' or not m: return False
+    stems = {re.match(r'^(.+?)\d+x\d+_', e['icon']).group(1) for e in car['renditions'].values() if 'icon' in e}
+    return m.group(1) in stems
+
+
+def csi_parts(v):
+    """(fixed header without the name, name, TLV, data) of a CSI rendition blob, or None."""
+    if v[:4] != b'ISTC' or len(v) < 184: return None
+    tlv_len, _, _, data_len = struct.unpack('<4I', v[168:184])
+    return v[:40], v[40:168].split(b'\0', 1)[0].decode('utf-8', 'replace'), v[184:184 + tlv_len], v[184 + tlv_len:184 + tlv_len + data_len]
+
+
+L_EXTRA, L_BASE = [0] * 16 + [2, 3, 5, 8], list(range(16)) + [16, 20, 28, 60]
+M_EXTRA, M_BASE = [0] * 16 + [3, 5, 8, 11], list(range(16)) + [16, 24, 56, 312]
+D_EXTRA = [i // 4 for i in range(64)]
+D_BASE = [0, 1, 2, 3, 4, 6, 8, 10, 12, 16, 20, 24, 28, 36, 44, 52, 60, 76, 92, 108, 124, 156, 188, 220, 252, 316, 380, 444,
+          508, 636, 764, 892, 1020, 1276, 1532, 1788, 2044, 2556, 3068, 3580, 4092, 5116, 6140, 7164, 8188, 10236, 12284,
+          14332, 16380, 20476, 24572, 28668, 32764, 40956, 49148, 57340, 65532, 81916, 98300, 114684, 131068, 163836,
+          196604, 229372]
+FREQ_NBITS = [2, 3, 2, 5, 2, 3, 2, 8, 2, 3, 2, 5, 2, 3, 2, 14] * 2
+FREQ_VALUE = [0, 2, 1, 4, 0, 3, 1, -1, 0, 2, 1, 5, 0, 3, 1, -1, 0, 2, 1, 6, 0, 3, 1, -1, 0, 2, 1, 7, 0, 3, 1, -1]
+
+
+def _fse_table(nstates, freq, vbits=None, vbase=None):
+    t, nlog, total = [], nstates.bit_length() - 1, 0
+    for sym, f in enumerate(freq):
+        if not f: continue
+        total += f
+        if total > nstates: raise LZFSEError('bad frequency table')
+        k = nlog - (f.bit_length() - 1)
+        j0 = ((2 * nstates) >> k) - f
+        for j in range(f):
+            kk, delta = (k, ((f + j) << k) - nstates) if j < j0 else (k - 1, (j - j0) << (k - 1))
+            t.append((kk, delta, sym) if vbits is None else (kk + vbits[sym], vbits[sym], delta, vbase[sym]))
+    return t
+
+
+class _BitIn:
+    """lzfse's backward FSE bit stream (64-bit variant); bounded by the whole input, like lzfse."""
+    def __init__(self, buf, end, n):
+        self.b = buf
+        k = 8 if n else 7
+        if end < k: raise LZFSEError('truncated')
+        self.pos = end - k
+        self.acc, self.nb = int.from_bytes(buf[self.pos:end], 'little'), n + 64 if n else 56
+        if not 56 <= self.nb < 64 or self.acc >> self.nb: raise LZFSEError('bad stream start')
+
+    def flush(self):
+        nbits = (63 - self.nb) & ~7
+        if self.pos < nbits >> 3: raise LZFSEError('truncated')
+        self.pos -= nbits >> 3
+        self.acc = (self.acc << nbits) | (int.from_bytes(self.b[self.pos:self.pos + 8], 'little') & ((1 << nbits) - 1))
+        self.nb += nbits
+
+    def pull(self, n):
+        self.nb -= n
+        r = self.acc >> self.nb
+        self.acc &= (1 << self.nb) - 1
+        return r
+
+
+def _copy_match(out, D, M):
+    if D <= 0 or D > len(out): raise LZFSEError('bad match distance')
+    chunk = out[len(out) - D:len(out) - D + M] if D >= M else out[len(out) - D:]
+    if D >= M: out += chunk
+    else:
+        reps, rest = divmod(M, D)
+        out += chunk * reps + chunk[:rest]
+
+
+def _lzfse_block(src, p, out, v2):
+    if v2:
+        n_raw = struct.unpack('<I', src[p + 4:p + 8])[0]
+        f0, f1, f2 = struct.unpack('<3Q', src[p + 8:p + 32])
+        g = lambda v, o, n: (v >> o) & ((1 << n) - 1)
+        n_lit, n_lit_payload, n_matches, lit_bits = g(f0, 0, 20), g(f0, 20, 20), g(f0, 40, 20), g(f0, 60, 3) - 7
+        lit_state = [g(f1, 0, 10), g(f1, 10, 10), g(f1, 20, 10), g(f1, 30, 10)]
+        n_lmd_payload, lmd_bits = g(f1, 40, 20), g(f1, 60, 3) - 7
+        header_size, l_s, m_s, d_s = g(f2, 0, 32), g(f2, 32, 10), g(f2, 42, 10), g(f2, 52, 10)
+        freq, q, end, acc, nb = [], p + 32, p + header_size, 0, 0
+        for _ in range(360):
+            while q < end and nb + 8 <= 32:
+                acc |= src[q] << nb; nb += 8; q += 1
+            b = acc & 31; n = FREQ_NBITS[b]
+            if n > nb: raise LZFSEError('bad frequency header')
+            freq.append(8 + ((acc >> 4) & 0xF) if n == 8 else 24 + ((acc >> 4) & 0x3FF) if n == 14 else FREQ_VALUE[b])
+            acc >>= n; nb -= n
+        payload = p + header_size
+    else:
+        n_raw, _, n_lit, n_matches, n_lit_payload, n_lmd_payload, lit_bits = struct.unpack('<6Ii', src[p + 4:p + 32])
+        lit_state = list(struct.unpack('<4H', src[p + 32:p + 40]))
+        lmd_bits = struct.unpack('<i', src[p + 40:p + 44])[0]
+        l_s, m_s, d_s = struct.unpack('<3H', src[p + 44:p + 50])
+        freq = list(struct.unpack('<360H', src[p + 50:p + 770]))
+        payload = p + 770
+    lit_t = _fse_table(1024, freq[104:360])
+    l_t, m_t = _fse_table(64, freq[:20], L_EXTRA, L_BASE), _fse_table(64, freq[20:40], M_EXTRA, M_BASE)
+    d_t = _fse_table(256, freq[40:104], D_EXTRA, D_BASE)
+    lits, bi = bytearray(n_lit), _BitIn(src, payload + n_lit_payload, lit_bits)
+    try:
+        for i in range(0, n_lit, 4):
+            bi.flush()
+            for j in range(4):
+                k, delta, sym = lit_t[lit_state[j]]
+                lits[i + j] = sym
+                lit_state[j] = delta + bi.pull(k)
+        q = payload + n_lit_payload
+        bi = _BitIn(src, q + n_lmd_payload, lmd_bits)
+        li, D, start = 0, -1, len(out)
+        for _ in range(n_matches):
+            bi.flush()
+            total, vb, delta, base = l_t[l_s]; x = bi.pull(total); l_s = delta + (x >> vb); L = base + (x & ((1 << vb) - 1))
+            total, vb, delta, base = m_t[m_s]; x = bi.pull(total); m_s = delta + (x >> vb); M = base + (x & ((1 << vb) - 1))
+            total, vb, delta, base = d_t[d_s]; x = bi.pull(total); d_s = delta + (x >> vb); nd = base + (x & ((1 << vb) - 1))
+            if nd: D = nd
+            out += lits[li:li + L]; li += L
+            if M: _copy_match(out, D, M)
+    except IndexError:
+        raise LZFSEError('corrupt block')
+    if len(out) - start != n_raw: raise LZFSEError('block size mismatch')
+    return q + n_lmd_payload
+
+
+def _lzvn_block(src, p, end, out, n_raw):
+    start, D = len(out), 0
+    while p < end and len(out) - start < n_raw:
+        op = src[p]
+        if op == 0x06: break                                              # end of stream
+        if op in (0x0E, 0x16): p += 1; continue                           # nop
+        if op in (0x1E, 0x26, 0x2E, 0x36, 0x3E) or 0x70 <= op <= 0x7F or 0xD0 <= op <= 0xDF:
+            raise LZFSEError(f'lzvn: undefined opcode {op:#x}')
+        if op & 0xF0 == 0xE0:                                             # literals only
+            L, p = (src[p + 1] + 16, p + 2) if op == 0xE0 else (op & 0xF, p + 1)
+            out += src[p:p + L]; p += L; continue
+        if op & 0xF0 == 0xF0:                                             # match, previous distance
+            (M, p), L = ((src[p + 1] + 16, p + 2) if op == 0xF0 else (op & 0xF, p + 1)), 0
+        elif op & 0xE0 == 0xA0:                                           # medium distance
+            b1, b2 = src[p + 1], src[p + 2]
+            L, M, D, p = (op >> 3) & 3, (((op & 7) << 2) | (b1 & 3)) + 3, (b2 << 6) | (b1 >> 2), p + 3
+        else:
+            L, M = op >> 6, ((op >> 3) & 7) + 3
+            if op & 7 == 7: D, p = src[p + 1] | (src[p + 2] << 8), p + 3      # large distance
+            elif op & 7 == 6: p += 1                                          # previous distance
+            else: D, p = ((op & 7) << 8) | src[p + 1], p + 2                  # small distance
+        out += src[p:p + L]; p += L
+        if M: _copy_match(out, D, M)
+    if len(out) - start != n_raw: raise LZFSEError('lzvn: size mismatch')
+
+
+def lzfse_decode(src):
+    """Apple's LZFSE (open source, github.com/lzfse/lzfse): bvx2/bvx1 (FSE), bvxn (LZVN), bvx- (stored) blocks."""
+    out, p = bytearray(), 0
+    while p + 4 <= len(src):
+        magic = src[p:p + 4]
+        if magic == b'bvx$': return bytes(out)
+        if magic == b'bvx-':
+            n = struct.unpack('<I', src[p + 4:p + 8])[0]; out += src[p + 8:p + 8 + n]; p += 8 + n
+        elif magic in (b'bvx1', b'bvx2'):
+            p = _lzfse_block(src, p, out, magic == b'bvx2')
+        elif magic == b'bvxn':
+            n_raw, n_payload = struct.unpack('<II', src[p + 4:p + 12])
+            _lzvn_block(src, p + 12, p + 12 + n_payload, out, n_raw); p += 12 + n_payload
+        else:
+            raise LZFSEError(f'unknown LZFSE block {magic!r}')
+    raise LZFSEError('no end of LZFSE stream')
+
+
+def bitmap_pixels(data, w=None, h=None):
+    """Pixels of a CSI bitmap ('MLEC': LZFSE or uncompressed, optionally in 'KCBC' chunks; deepmap2, rules 13-15)."""
+    if data[:4] != b'MLEC': raise ValueError('not a bitmap')
+    _, comp, nchunks = struct.unpack('<3I', data[4:16])
+    p, out = 16, bytearray()
+    for _ in range(nchunks if data[16:20] == b'KCBC' else 1):
+        if data[p:p + 4] == b'KCBC':
+            n = struct.unpack('<I', data[p + 16:p + 20])[0]; body = data[p + 20:p + 20 + n]; p += 20 + n
+        else:
+            body = data[p:]
+        if comp == 4: out += lzfse_decode(body)
+        elif comp == 0: out += body
+        elif comp == 11 and w: return deepmap2_pixels(data, w, h)
+        else: raise ValueError(f'bitmap compression {comp} is not supported for rendered icons')
+    return bytes(out)
+
+
+def cgbi_pixels(data):
+    """(width, height, pixels) of an Xcode-crushed PNG (CgBI: raw deflate, BGRA): actool's rendered app icons."""
+    p, idat, w = 8, b'', None
+    while p + 8 <= len(data):
+        n, t = struct.unpack('>I4s', data[p:p + 8]); body = data[p + 8:p + 8 + n]; p += 12 + n
+        if t == b'IHDR':
+            w, h, depth, ctype = struct.unpack('>IIBB', body[:10])
+            if (depth, ctype) != (8, 6): raise ValueError('CgBI PNG is not 8-bit RGBA')
+        elif t == b'IDAT': idat += body
+        elif t == b'IEND': break
+    if w is None: raise ValueError('PNG without IHDR')
+    raw = zlib.decompress(idat, -15)
+    stride, out, prev = w * 4, bytearray(), bytearray(w * 4)
+    for y in range(h):
+        f, row = raw[y * (stride + 1)], bytearray(raw[y * (stride + 1) + 1:(y + 1) * (stride + 1)])
+        if f == 1:
+            for i in range(4, stride): row[i] = (row[i] + row[i - 4]) & 255
+        elif f == 2:
+            row = bytearray((a + b) & 255 for a, b in zip(row, prev))
+        elif f == 3:
+            for i in range(stride): row[i] = (row[i] + (((row[i - 4] if i >= 4 else 0) + prev[i]) >> 1)) & 255
+        elif f == 4:
+            for i in range(stride):
+                a, b, c = (row[i - 4] if i >= 4 else 0), prev[i], (prev[i - 4] if i >= 4 else 0)
+                pa, pb, pc = abs(b - c), abs(a - c), abs(a + b - 2 * c)
+                row[i] = (row[i] + (a if pa <= pb and pa <= pc else b if pb <= pc else c)) & 255
+        elif f != 0: raise ValueError(f'PNG filter {f}')
+        out += row; prev = row
+    return w, h, bytes(out)
+
+
+def grid_of(px, w, h):
+    """Mean of every channel over a GRID x GRID grid of blocks, as uint16 (mean * 256): a fingerprint that tolerates the
+    build machine's rendering noise in an icon but changes with anything visible."""
+    bpp = len(px) // (w * h)
+    gx, gy = min(GRID, w), min(GRID, h)
+    xs, ys = [w * i // gx for i in range(gx + 1)], [h * j // gy for j in range(gy + 1)]
+    means = []
+    for by in range(gy):
+        acc = [0] * (gx * bpp)
+        for y in range(ys[by], ys[by + 1]):
+            row = px[y * w * bpp:(y + 1) * w * bpp]
+            for c in range(bpp):
+                ch = row[c::bpp]
+                for bx in range(gx): acc[bx * bpp + c] += sum(ch[xs[bx]:xs[bx + 1]])
+        for bx in range(gx):
+            area = (xs[bx + 1] - xs[bx]) * (ys[by + 1] - ys[by])
+            means += [(acc[bx * bpp + c] * 256 + area // 2) // area for c in range(bpp)]
+    return dict(w=w, h=h, bpp=bpp, grid=base64.b64encode(zlib.compress(struct.pack(f'>{len(means)}H', *means), 9)).decode())
+
+
+def grid_distance(a, b):
+    """Largest change of one block's channel mean between two fingerprints, out of 255 (None: not comparable)."""
+    if (a['w'], a['h'], a['bpp']) != (b['w'], b['h'], b['bpp']): return None
+    ga, gb = (zlib.decompress(base64.b64decode(x['grid'])) for x in (a, b))
+    if len(ga) != len(gb): return None
+    n = len(ga) // 2
+    return max(abs(x - y) for x, y in zip(struct.unpack(f'>{n}H', ga), struct.unpack(f'>{n}H', gb))) / 256
+
+
+# ---------------------------------------------------------------- images actool derives from PDFs (rules 13, 14, 15)
+# actool rewrites every PDF of a catalog through CoreGraphics: JPEG (DCTDecode) images inside are DECODED and stored
+# losslessly (Flate), with the build machine's JPEG decoder (hardware or software, different chroma upsampling). It also
+# rasterizes PDFs into bitmaps (CoreUI compression 11, 'deepmap2'), which differ by the decoder and, for vector shapes,
+# in the anti-aliased rim. These rules check such images against the PUBLIC SOURCE picture (rules 13, 14) or against the
+# reference build's own pixels outside the rim (rule 15), never by a loose tolerance.
+
+class ImageRuleError(ValueError):
+    pass
+
+
+# -- CoreUI bitmap compression 11 (vImage Deepmap2), reverse-engineered from vImage's Deepmap2Decode* (pure Python)
+
+def _s16(v):
+    return v - 65536 if v & 0x8000 else v
+
+
+_SM = [0] * 65536                                     # sign-magnitude 16-bit residual -> uint16
+for _r in range(65536):
+    _v = _r >> 1; _SM[_r] = (-_v if _r & 1 else _v) & 0xffff
+_LOW = [v & 0xff for v in range(65536)]
+_HALF = [0] * 65536                                   # trunc(s16(v) / 2) as uint16, for YCoCg-R
+for _r in range(65536):
+    _x = _s16(_r); _HALF[_r] = (int(_x / 2)) & 0xffff
+
+
+def _dm2_tiles(d, p, w, h, tw, th):
+    if not tw or not th: raise ImageRuleError('deepmap2: empty tile size')
+    for ty in range(0, h, th):
+        for tx in range(0, w, tw):
+            if p + 4 > len(d): raise ImageRuleError('deepmap2: truncated tile')
+            n = struct.unpack('<I', d[p:p + 4])[0]
+            yield tx, ty, min(tw, w - tx), min(th, h - ty), d[p + 4:p + 4 + n]
+            p += 4 + n
+    if p != len(d): raise ImageRuleError('deepmap2: trailing bytes')
+
+
+_DM2_PS = {2: 2, 4: 4, 20: 8}                         # pixel formats: gray+alpha 8-bit, RGBA 8-bit, RGBA half float
+
+
+def _half(x):
+    return struct.pack('<e', x)
+
+
+def _dm2_default(raw, tw, th, shift, fmt, scale_bits, out, ow, tx, ty):
+    """Mode 2: alpha plane, a predictor byte per row, high and low byte planes of sign-magnitude residuals (Y, Co, Cg,
+    or Y alone for gray), unpredicted per row, then YCoCg-R (Co, Cg scaled by 2**shift)."""
+    n = tw * th; nc = 1 if fmt == 2 else 3; m = 3 * tw; ps = _DM2_PS[fmt]
+    if len(raw) < n + th + 2 * nc * n: raise ImageRuleError('deepmap2: tile too short')
+    alpha = raw[:n]; preds = raw[n:n + th]; hi = raw[n + th:n + th + nc * n]; lo = raw[n + th + nc * n:n + th + 2 * nc * n]
+    prev = [0] * m; sm = _SM.__getitem__; mask = [0xffff] * m; add, band = int.__add__, int.__and__
+    fs = 2.0 ** (1 - scale_bits); a255 = struct.unpack('<f', struct.pack('<f', 1 / 255))[0]
+    for y in range(th):
+        o = nc * tw * y; buf = bytearray(2 * nc * tw); buf[0::2] = lo[o:o + nc * tw]; buf[1::2] = hi[o:o + nc * tw]
+        r = list(map(sm, memoryview(buf).cast('H').tolist()))
+        if nc == 1: res = [0] * m; res[0::3] = r
+        else: res = r
+        p = preds[y]
+        if p == 0: cur = res
+        elif p == 3: cur = list(map(band, map(add, res, prev), mask))
+        elif p == 2:
+            cur = res[:]
+            for i in range(3, m): cur[i] = (res[i] + cur[i - 3]) & 0xffff
+        elif p == 4:
+            cur = [(res[i] + prev[i]) & 0xffff for i in range(3)] + [0] * (m - 3)
+            for i in range(3, m):
+                s_ = _s16(cur[i - 3]) + _s16(prev[i]) + 1
+                cur[i] = (res[i] + (s_ >> 1 if s_ >= 0 else -((-s_) >> 1))) & 0xffff
+        elif p == 1:                                  # left or up, chosen on the first channel, for the whole pixel
+            cur = [(res[i] + prev[i]) & 0xffff for i in range(3)] + [0] * (m - 3)
+            for i in range(3, m, 3):
+                a_ = _s16(cur[i - 3]); b_ = _s16(prev[i]); c_ = _s16(prev[i - 3])
+                src, j = (prev, i) if abs(b_ - c_) > abs(a_ - c_) else (cur, i - 3)
+                cur[i] = (res[i] + src[j]) & 0xffff; cur[i + 1] = (res[i + 1] + src[j + 1]) & 0xffff
+                cur[i + 2] = (res[i + 2] + src[j + 2]) & 0xffff
+        else: raise ImageRuleError(f'deepmap2: predictor {p}')
+        prev = cur
+        al = alpha[y * tw:(y + 1) * tw]
+        if fmt == 2:
+            row = bytearray(2 * tw); row[0::2] = bytes(map(_LOW.__getitem__, cur[0::3])); row[1::2] = al
+        elif fmt == 4:
+            Y = cur[0::3]; co = cur[1::3]; cg = cur[2::3]
+            if shift: co = [(v << shift) & 0xffff for v in co]; cg = [(v << shift) & 0xffff for v in cg]
+            t = [(a - _HALF[b]) & 0xffff for a, b in zip(Y, cg)]
+            g = [(a + b) & 0xff for a, b in zip(t, cg)]
+            bb = [(a - _HALF[b]) & 0xffff for a, b in zip(t, co)]
+            r_ = [(a + b) & 0xff for a, b in zip(bb, co)]
+            row = bytearray(4 * tw); row[0::4] = bytes(map(_LOW.__getitem__, bb)); row[1::4] = bytes(g); row[2::4] = bytes(r_)
+            row[3::4] = al
+        else:                                         # 20: half floats, value * 2**(1 - scale_bits), alpha / 255
+            row = bytearray()
+            for x in range(tw):
+                Y = cur[3 * x]; co = _s16((cur[3 * x + 1] << shift) & 0xffff); cg = _s16((cur[3 * x + 2] << shift) & 0xffff)
+                t = Y - int(cg / 2); g = _s16((t + cg) & 0xffff); t2 = t - int(co / 2); r_ = _s16((t2 + co) & 0xffff)
+                av_ = struct.unpack('<f', struct.pack('<f', al[x] * a255))[0]
+                row += _half(r_ * fs) + _half(g * fs) + _half(_s16(t2 & 0xffff) * fs) + _half(min(1.0, av_))
+        s_ = ps * ((ty + y) * ow + tx); out[s_:s_ + ps * tw] = row
+
+
+def _dm2_palette(raw, tw, th, count, kind, pal, out, ow, tx, ty):
+    """Mode 4: index bytes (kind 4) or an alpha plane and index bytes (kind 3) into a palette."""
+    n = tw * th; ents = [pal[4 * i:4 * i + 4] for i in range(count)]
+    if len(raw) < (n if kind == 4 else 2 * n): raise ImageRuleError('deepmap2: palette tile too short')
+    idx = raw[:n] if kind == 4 else raw[n:2 * n]
+    if max(idx, default=0) >= count: raise ImageRuleError('deepmap2: palette index out of range')
+    for y in range(th):
+        row = bytearray(b''.join(map(ents.__getitem__, idx[y * tw:(y + 1) * tw])))
+        if kind == 3: row[3::4] = raw[y * tw:(y + 1) * tw]
+        s = 4 * ((ty + y) * ow + tx); out[s:s + 4 * tw] = row
+
+
+def deepmap2_stream(d, w, h, out, ow, oy):
+    """One deepmap2 stream ('dmp2' header, tiles) of w x h pixels into out (rows of width ow, CoreUI's pixel layout)."""
+    if d[:4] != b'dmp2' or len(d) < 12: raise ImageRuleError('deepmap2: no dmp2 header')
+    mode, shift, scale_bits, fmt = d[4], d[5], d[6], d[7]
+    tw, th = struct.unpack('<HH', d[8:12])
+    if fmt not in _DM2_PS: raise ImageRuleError(f'deepmap2: pixel format {fmt} is not supported')
+    ps = _DM2_PS[fmt]
+    if mode == 1:                                     # raw pixels right after the header, not tiled
+        raw = d[12:]
+        if len(raw) != ps * w * h: raise ImageRuleError('deepmap2: raw size')
+        for y in range(h):
+            s_ = ps * (oy + y) * ow; out[s_:s_ + ps * w] = _dm2_order(raw[ps * w * y:ps * w * (y + 1)], fmt)
+    elif mode == 3:                                   # raw pixels, LZFSE/LZVN per tile
+        for tx, ty, cw, ch, payload in _dm2_tiles(d, 12, w, h, tw, th):
+            raw = _dm2_inflate(payload, ps * cw * ch)
+            if len(raw) < ps * cw * ch: raise ImageRuleError('deepmap2: tile too short')
+            for y in range(ch):
+                s_ = ps * ((oy + ty + y) * ow + tx); out[s_:s_ + ps * cw] = _dm2_order(raw[ps * cw * y:ps * cw * (y + 1)], fmt)
+    elif mode == 2:
+        for tx, ty, cw, ch, payload in _dm2_tiles(d, 12, w, h, tw, th):
+            nc = 1 if fmt == 2 else 3
+            _dm2_default(_dm2_inflate(payload, (ch + cw * ch + 2 * nc * cw * ch + 15) & ~15 if ch + cw * ch + 2 * nc * cw * ch + 15 >= 4096 else ch + cw * ch + 2 * nc * cw * ch + 15 & ~15), cw, ch, shift, fmt, scale_bits, out, ow, tx, oy + ty)
+    elif mode == 4:
+        if fmt != 4: raise ImageRuleError('deepmap2: palette of another pixel format')
+        count, kind = struct.unpack('<HH', d[12:16])
+        if count > 256 or kind not in (3, 4): raise ImageRuleError('deepmap2: bad palette header')
+        raw = d[16:16 + 4 * count]; pal = bytearray(raw); pal[0::4], pal[2::4] = raw[2::4], raw[0::4]   # stored B,G,R,A
+        for tx, ty, cw, ch, payload in _dm2_tiles(d, 16 + 4 * count, w, h, tw, th):
+            _dm2_palette(_dm2_inflate(payload, cw * ch * (1 if kind == 4 else 2)), cw, ch, count, kind, bytes(pal), out, ow, tx, oy + ty)
+    else:
+        raise ImageRuleError(f'deepmap2: mode {mode} is not supported')
+
+
+def _dm2_inflate(payload, n_raw):
+    """A deepmap2 tile payload: LZFSE, or raw LZVN when the result is under 4 KB (libcompression's choice in vImage)."""
+    if n_raw >= 4096: return lzfse_decode(payload)
+    out = bytearray(); _lzvn_block(payload, 0, len(payload), out, n_raw); return bytes(out)
+
+
+def _dm2_order(row, fmt):
+    """Raw (modes 1, 3) pixels as CoreUI hands them out."""
+    if fmt == 4:
+        r = bytearray(row); r[0::4], r[2::4] = row[2::4], row[0::4]; return bytes(r)
+    return row
+
+
+def deepmap2_pixels(data, w, h):
+    """Pixels (premultiplied, as CoreUI hands them out: RGBA 8-bit, gray+alpha, or RGBA half float) of an MLEC
+    compression-11 bitmap: one block or 'KCBC' chunks of rows."""
+    _, comp, n = struct.unpack('<3I', data[4:16])
+    d0 = data.find(b'dmp2'); fmt = data[d0 + 7] if d0 > 0 else 4
+    if fmt not in _DM2_PS: raise ImageRuleError(f'deepmap2: pixel format {fmt} is not supported')
+    out = bytearray(_DM2_PS[fmt] * w * h)
+
+    def block(b, rows, oy):
+        one, _, ln, zero = struct.unpack('<4I', b[:16])
+        if one != 1 or zero != 0: raise ImageRuleError('deepmap2: bad block header')
+        deepmap2_stream(b[16:16 + ln], w, rows, out, w, oy)
+
+    if data[16:20] == b'KCBC':
+        p, y = 16, 0
+        for _ in range(n):
+            if data[p:p + 4] != b'KCBC': raise ImageRuleError('deepmap2: bad chunk')
+            rows, ln = struct.unpack('<II', data[p + 12:p + 20]); block(data[p + 20:p + 20 + ln], rows, y); y += rows; p += 20 + ln
+        if y != h: raise ImageRuleError('deepmap2: chunk rows do not add up')
+    else:
+        block(data[16:16 + n], h, 0)
+    return bytes(out)
+
+
+# -- baseline JPEG to component planes, bit-exact with libjpeg-turbo's accurate integer IDCT (jidctint.c)
+
+_ZZ = [0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13, 6, 7, 14, 21, 28,
+       35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55,
+       62, 63]
+_LIMIT = [(m + 128 if m < 128 else 255 if m < 512 else 0 if m < 896 else m - 896) for m in range(1024)]
+
+
+def _idct(c, q):
+    ws = [0] * 64
+    for col in range(8):
+        if not (c[8 + col] or c[16 + col] or c[24 + col] or c[32 + col] or c[40 + col] or c[48 + col] or c[56 + col]):
+            dc = (c[col] * q[col]) << 2
+            for r in range(0, 64, 8): ws[r + col] = dc
+            continue
+        z2 = c[16 + col] * q[16 + col]; z3 = c[48 + col] * q[48 + col]
+        z1 = (z2 + z3) * 4433; t2 = z1 - z3 * 15137; t3 = z1 + z2 * 6270
+        z2 = c[col] * q[col]; z3 = c[32 + col] * q[32 + col]
+        t0 = (z2 + z3) << 13; t1 = (z2 - z3) << 13
+        a10 = t0 + t3; a13 = t0 - t3; a11 = t1 + t2; a12 = t1 - t2
+        t0 = c[56 + col] * q[56 + col]; t1 = c[40 + col] * q[40 + col]; t2 = c[24 + col] * q[24 + col]; t3 = c[8 + col] * q[8 + col]
+        z1 = t0 + t3; z2 = t1 + t2; z3 = t0 + t2; z4 = t1 + t3; z5 = (z3 + z4) * 9633
+        t0 *= 2446; t1 *= 16819; t2 *= 25172; t3 *= 12299
+        z1 *= -7373; z2 *= -20995; z3 = z3 * -16069 + z5; z4 = z4 * -3196 + z5
+        t0 += z1 + z3; t1 += z2 + z4; t2 += z2 + z3; t3 += z1 + z4
+        ws[col] = (a10 + t3 + 1024) >> 11; ws[56 + col] = (a10 - t3 + 1024) >> 11
+        ws[8 + col] = (a11 + t2 + 1024) >> 11; ws[48 + col] = (a11 - t2 + 1024) >> 11
+        ws[16 + col] = (a12 + t1 + 1024) >> 11; ws[40 + col] = (a12 - t1 + 1024) >> 11
+        ws[24 + col] = (a13 + t0 + 1024) >> 11; ws[32 + col] = (a13 - t0 + 1024) >> 11
+    out = bytearray(64); L = _LIMIT
+    for r in range(0, 64, 8):
+        w0, w1, w2, w3, w4, w5, w6, w7 = ws[r:r + 8]
+        if not (w1 or w2 or w3 or w4 or w5 or w6 or w7):
+            out[r:r + 8] = bytes([L[((w0 + 16) >> 5) & 1023]]) * 8; continue
+        z1 = (w2 + w6) * 4433; t2 = z1 - w6 * 15137; t3 = z1 + w2 * 6270
+        t0 = (w0 + w4) << 13; t1 = (w0 - w4) << 13
+        a10 = t0 + t3; a13 = t0 - t3; a11 = t1 + t2; a12 = t1 - t2
+        z1 = w7 + w1; z2 = w5 + w3; z3 = w7 + w3; z4 = w5 + w1; z5 = (z3 + z4) * 9633
+        t0 = w7 * 2446; t1 = w5 * 16819; t2 = w3 * 25172; t3 = w1 * 12299
+        z1 *= -7373; z2 *= -20995; z3 = z3 * -16069 + z5; z4 = z4 * -3196 + z5
+        t0 += z1 + z3; t1 += z2 + z4; t2 += z2 + z3; t3 += z1 + z4
+        out[r] = L[((a10 + t3 + 131072) >> 18) & 1023]; out[r + 7] = L[((a10 - t3 + 131072) >> 18) & 1023]
+        out[r + 1] = L[((a11 + t2 + 131072) >> 18) & 1023]; out[r + 6] = L[((a11 - t2 + 131072) >> 18) & 1023]
+        out[r + 2] = L[((a12 + t1 + 131072) >> 18) & 1023]; out[r + 5] = L[((a12 - t1 + 131072) >> 18) & 1023]
+        out[r + 3] = L[((a13 + t0 + 131072) >> 18) & 1023]; out[r + 4] = L[((a13 - t0 + 131072) >> 18) & 1023]
+    return out
+
+
+def _huff(counts, symbols):
+    fast = [None] * 65536; code = 0; k = 0
+    for ln in range(1, 17):
+        for _ in range(counts[ln - 1]):
+            if k >= len(symbols): raise ImageRuleError('JPEG: bad Huffman table')
+            base = code << (16 - ln); e = (ln, symbols[k])
+            for i in range(1 << (16 - ln)): fast[base + i] = e
+            k += 1; code += 1
+        code <<= 1
+    return fast
+
+
+def jpeg_planes(j):
+    """Baseline (SOF0/1) 8-bit JPEG -> (w, h, [(plane, width, height, hs, vs)]) without upsampling or colour conversion."""
+    if j[:2] != b'\xff\xd8': raise ImageRuleError('not a JPEG')
+    p, dqt, dht, dri, sof = 2, {}, {}, 0, None
+    while True:
+        if p + 4 > len(j): raise ImageRuleError('JPEG: truncated header')
+        if j[p] != 0xFF: raise ImageRuleError('JPEG: bad marker')
+        m = j[p + 1]
+        if m == 0xFF: p += 1; continue
+        if m == 0xD8 or 0xD0 <= m <= 0xD7: p += 2; continue
+        ln = struct.unpack('>H', j[p + 2:p + 4])[0]; seg = j[p + 4:p + 2 + ln]
+        if m == 0xDB:
+            q = 0
+            while q < len(seg):
+                pq, tq = seg[q] >> 4, seg[q] & 15; sz = 128 if pq else 64
+                vals = struct.unpack(f'>64{"H" if pq else "B"}', seg[q + 1:q + 1 + sz]); nat = [0] * 64
+                for k in range(64): nat[_ZZ[k]] = vals[k]
+                dqt[tq] = nat; q += 1 + sz
+        elif m == 0xC4:
+            q = 0
+            while q < len(seg):
+                counts = list(seg[q + 1:q + 17]); n = sum(counts)
+                dht[(seg[q] >> 4, seg[q] & 15)] = _huff(counts, list(seg[q + 17:q + 17 + n])); q += 17 + n
+        elif m == 0xDD: dri = struct.unpack('>H', seg[:2])[0]
+        elif m in (0xC0, 0xC1):
+            bits, h, w, nc = struct.unpack('>BHHB', seg[:6])
+            if bits != 8 or not w or not h: raise ImageRuleError('JPEG: only 8-bit images with a size')
+            sof = (w, h, [(seg[6 + 3 * i], seg[7 + 3 * i] >> 4, seg[7 + 3 * i] & 15, seg[8 + 3 * i]) for i in range(nc)])
+        elif 0xC2 <= m <= 0xCF and m not in (0xC4, 0xC8, 0xCC): raise ImageRuleError(f'JPEG: process SOF{m - 0xC0} is not supported')
+        elif m == 0xDA:
+            if not sof: raise ImageRuleError('JPEG: scan before frame')
+            scan = {seg[1 + 2 * i]: (seg[2 + 2 * i] >> 4, seg[2 + 2 * i] & 15) for i in range(seg[0])}
+            data = j[p + 2 + ln:]; break
+        elif m == 0xD9: raise ImageRuleError('JPEG: no scan')
+        p += 2 + ln
+    w, h, comps = sof
+    if set(scan) != {c[0] for c in comps}: raise ImageRuleError('JPEG: only one interleaved scan is supported')
+    hmax = max(c[1] for c in comps); vmax = max(c[2] for c in comps)
+    mcux, mcuy = (w + 8 * hmax - 1) // (8 * hmax), (h + 8 * vmax - 1) // (8 * vmax)
+    pls = []
+    for cid, hs, vs, tq in comps:
+        if tq not in dqt or (0, scan[cid][0]) not in dht or (1, scan[cid][1]) not in dht: raise ImageRuleError('JPEG: missing table')
+        pls.append([hs, vs, dqt[tq], dht[(0, scan[cid][0])], dht[(1, scan[cid][1])], mcux * hs * 8, bytearray(mcux * hs * 8 * mcuy * vs * 8), 0])
+    n = len(data); st = [0, 0, 0]                    # pos, acc, nbits
+
+    def fill():
+        pos, acc, nb = st
+        while nb <= 24:
+            b = 0
+            if pos < n:
+                b = data[pos]
+                if b == 0xFF:
+                    if pos + 1 < n and data[pos + 1] == 0: pos += 2
+                    else: b = 0                       # a marker: zeros, stay
+                else: pos += 1
+            acc = ((acc << 8) | b) & 0xFFFFFFFFFF; nb += 8
+        st[0], st[1], st[2] = pos, acc, nb
+
+    def huff(fast):
+        if st[2] < 16: fill()
+        e = fast[(st[1] >> (st[2] - 16)) & 0xFFFF]
+        if e is None: raise ImageRuleError('JPEG: bad Huffman code')
+        st[2] -= e[0]; return e[1]
+
+    def bits(k):
+        if not k: return 0
+        if k > 16: raise ImageRuleError('JPEG: bad coefficient size')
+        if st[2] < k: fill()
+        v = (st[1] >> (st[2] - k)) & ((1 << k) - 1); st[2] -= k
+        return v - (1 << k) + 1 if v < (1 << (k - 1)) else v
+
+    coef = [0] * 64
+    for mcu in range(mcux * mcuy):
+        if dri and mcu and mcu % dri == 0:
+            pos = st[0]
+            while pos < n - 1 and not (data[pos] == 0xFF and 0xD0 <= data[pos + 1] <= 0xD7): pos += 1
+            if pos >= n - 1: raise ImageRuleError('JPEG: missing restart marker')
+            st[0], st[1], st[2] = pos + 2, 0, 0
+            for pl in pls: pl[7] = 0
+        my, mx = divmod(mcu, mcux)
+        for pl in pls:
+            hs, vs, q, dc, ac, pw, buf = pl[:7]
+            for by in range(vs):
+                for bx in range(hs):
+                    coef[:] = [0] * 64
+                    pl[7] += bits(huff(dc)); coef[0] = pl[7]; k = 1
+                    while k < 64:
+                        rs = huff(ac); r, s = rs >> 4, rs & 15
+                        if not s:
+                            if r != 15: break
+                            k += 16; continue
+                        k += r
+                        if k > 63: raise ImageRuleError('JPEG: bad AC run')
+                        coef[_ZZ[k]] = bits(s); k += 1
+                    blk = _idct(coef, q); x0 = (mx * hs + bx) * 8; o = ((my * vs + by) * 8) * pw + x0
+                    for r in range(8): buf[o + r * pw:o + r * pw + 8] = blk[8 * r:8 * r + 8]
+    res = []
+    for hs, vs, _, _, _, pw, buf, _ in pls:
+        cw, ch = (w * hs + hmax - 1) // hmax, (h * vs + vmax - 1) // vmax
+        res.append((b''.join(bytes(buf[y * pw:y * pw + cw]) for y in range(ch)), cw, ch, hmax // hs, vmax // vs))
+    return w, h, res
+
+
+# -- the set of pixels a JPEG can decode to (any decoder: IDCT rounding, chroma upsampling between neighbours)
+
+IMG_KY, IMG_KC, IMG_KR = 2, 1, 0.5      # luma +-2 of the integer IDCT, chroma +-1 beyond its neighbours, conversion +-0.5
+_CL = [min(255, max(0, v - 512)) for v in range(1536)]
+
+
+def _tables():
+    import math
+    f = lambda v: math.ceil(v - 1e-9); g = lambda v: math.floor(v + 1e-9)
+    RL = [f(-IMG_KY + 1.402 * (c - IMG_KC - 128) - IMG_KR) + 512 for c in range(256)]
+    RH = [g(IMG_KY + 1.402 * (c + IMG_KC - 128) + IMG_KR) + 512 for c in range(256)]
+    BL = [f(-IMG_KY + 1.772 * (c - IMG_KC - 128) - IMG_KR) + 512 for c in range(256)]
+    BH = [g(IMG_KY + 1.772 * (c + IMG_KC - 128) + IMG_KR) + 512 for c in range(256)]
+    GL = [f(-IMG_KY - 0.344136286 * (b + IMG_KC - 128) - 0.714136286 * (r + IMG_KC - 128) - IMG_KR) + 512 for b in range(256) for r in range(256)]
+    GH = [g(IMG_KY - 0.344136286 * (b - IMG_KC - 128) - 0.714136286 * (r - IMG_KC - 128) + IMG_KR) + 512 for b in range(256) for r in range(256)]
+    return RL, RH, BL, BH, GL, GH
+
+
+_TAB = None
+_X256 = [i * 256 for i in range(256)]
+
+
+def _neighbour_range(rows, y, sy, ch, sx, w):
+    """Min and max (lists over x) of the chroma samples next to every pixel of row y."""
+    if sy == 2: r0, r1 = (y // 2 - 1, y // 2) if y % 2 == 0 else (y // 2, y // 2 + 1)
+    else: r0 = r1 = y
+    r0, r1 = max(0, r0), min(ch - 1, r1)
+    a, b = rows[r0], rows[r1]
+    vmin, vmax = list(map(min, a, b)), list(map(max, a, b))
+    if sx == 1: return vmin[:w], vmax[:w]
+    res = []
+    for v, f in ((vmin, min), (vmax, max)):
+        pe = [v[0]] + list(map(f, v[:-1], v[1:])) + [v[-1]]
+        out = [0] * w; out[0::2] = pe[0:(w + 1) // 2]; out[1::2] = pe[1:1 + w // 2]; res.append(out)
+    return res
+
+
+def jpeg_rows(planes):
+    """Yield, per row, the lowest and highest R, G, B any decoder could give, then the IDCT luma and the range of the
+    chroma samples next to each pixel: (lo_r, hi_r, lo_g, hi_g, lo_b, hi_b, Y, cb_min, cb_max, cr_min, cr_max)."""
+    global _TAB
+    if _TAB is None: _TAB = _tables()
+    RL, RH, BL, BH, GL, GH = _TAB
+    w, h, pl = planes
+    Y = pl[0][0]
+    cl, add = _CL.__getitem__, int.__add__
+    if len(pl) == 1:                                  # grayscale
+        flat = bytes([128]) * w
+        for y in range(h):
+            row = Y[y * w:(y + 1) * w]
+            lo = [max(0, v - IMG_KY) for v in row]; hi = [min(255, v + IMG_KY) for v in row]
+            yield lo, hi, lo, hi, lo, hi, row, flat, flat, flat, flat
+        return
+    if len(pl) != 3: raise ImageRuleError('JPEG: only 1 or 3 components')
+    (cbp, cw, ch, sx, sy), (crp, _, _, _, _) = pl[1], pl[2]
+    if sx not in (1, 2) or sy not in (1, 2) or pl[0][3] != 1 or pl[0][4] != 1: raise ImageRuleError('JPEG: unsupported sampling')
+    cbr = [cbp[i * cw:(i + 1) * cw] for i in range(ch)]; crr = [crp[i * cw:(i + 1) * cw] for i in range(ch)]
+    for y in range(h):
+        yr = Y[y * w:(y + 1) * w]
+        bmin, bmax = _neighbour_range(cbr, y, sy, ch, sx, w); rmin, rmax = _neighbour_range(crr, y, sy, ch, sx, w)
+        yield (list(map(cl, map(add, yr, map(RL.__getitem__, rmin)))), list(map(cl, map(add, yr, map(RH.__getitem__, rmax)))),
+               list(map(cl, map(add, yr, map(GL.__getitem__, map(add, map(_X256.__getitem__, bmax), rmax))))),
+               list(map(cl, map(add, yr, map(GH.__getitem__, map(add, map(_X256.__getitem__, bmin), rmin))))),
+               list(map(cl, map(add, yr, map(BL.__getitem__, bmin)))), list(map(cl, map(add, yr, map(BH.__getitem__, bmax)))),
+               yr, bmin, bmax, rmin, rmax)
+
+
+IMG_LY, IMG_LC = 2.5, 2.25    # rule 13, pixels with no channel at 0 or 255: luma within 2.5 of the IDCT, chroma within 2.25
+                               # of the neighbouring samples (measured on 32 images: 1.96 and 1.85 at most)
+_L299 = [299 * v for v in range(256)]; _L587 = [587 * v for v in range(256)]; _L114 = [114 * v for v in range(256)]
+_BR = [-168736 * v for v in range(256)]; _BG = [-331264 * v for v in range(256)]; _BB = [500000 * v + 128000000 for v in range(256)]
+_RR = [500000 * v + 128000000 for v in range(256)]; _RG = [-418688 * v for v in range(256)]; _RB = [-81312 * v for v in range(256)]
+_MID = bytes([0] + [1] * 254 + [0])                    # 1..254 -> 1
+
+
+def _ycc(sr, sg, sb):
+    """Luma * 1000 and chroma * 1e6 (JFIF) of rows of R, G, B."""
+    import operator
+    add = operator.add
+    lum = list(map(add, map(_L299.__getitem__, sr), map(add, map(_L587.__getitem__, sg), map(_L114.__getitem__, sb))))
+    cb = list(map(add, map(_BR.__getitem__, sr), map(add, map(_BG.__getitem__, sg), map(_BB.__getitem__, sb))))
+    cr = list(map(add, map(_RR.__getitem__, sr), map(add, map(_RG.__getitem__, sg), map(_RB.__getitem__, sb))))
+    return lum, cb, cr
+
+
+_TT = {}
+
+
+def _ycc_outside(sr, sg, sb, yr, bmin, bmax, rmin, rmax, use, ly, lc):
+    """Positions where an unclamped pixel (use[x] true) is off the luma / chroma bounds."""
+    import operator
+    if (ly, lc) not in _TT:
+        _TT[(ly, lc)] = ([round(1000 * (v - ly)) for v in range(256)], [round(1000 * (v + ly)) for v in range(256)],
+                         [round(1000000 * (v - lc)) for v in range(256)], [round(1000000 * (v + lc)) for v in range(256)])
+    YL, YH, CL_, CH_ = _TT[(ly, lc)]
+    gt, and_, or_ = operator.gt, operator.and_, operator.or_
+    lum, cb, cr = _ycc(sr, sg, sb)
+    off = map(or_, map(or_, map(gt, map(YL.__getitem__, yr), lum), map(gt, lum, map(YH.__getitem__, yr))),
+              map(or_, map(or_, map(gt, map(CL_.__getitem__, bmin), cb), map(gt, cb, map(CH_.__getitem__, bmax))),
+                  map(or_, map(gt, map(CL_.__getitem__, rmin), cr), map(gt, cr, map(CH_.__getitem__, rmax)))))
+    flags = list(map(and_, use, off))
+    if not any(flags): return []
+    return [x for x, f in enumerate(flags) if f]
+
+
+_IS0 = bytes([255] + [0] * 255)                       # alpha 0 -> 255
+_IS255 = bytes([0] * 255 + [1])                       # alpha 255 -> 1
+_NZ = bytes([0] + [255] * 255)                        # alpha 0 -> 0, else 255
+
+
+def _px_ok(lo, hi, v, a):
+    if a == 255: return lo <= v <= hi
+    if a == 0: return v == 0
+    pv = (2 * v * a + 255) // 510
+    return (2 * lo * a + 255) // 510 - 1 <= pv <= (2 * hi * a + 255) // 510 + 1
+
+
+def check_decoded_image(planes, rgb, alpha, rows=None, stop=False):
+    """Rule 13: every pixel of a stored RGB image must be a possible decoding of the source JPEG. alpha (the image's
+    SMask, or None): 0 -> the pixel must be 0,0,0; 1..254 -> compared premultiplied (what is displayed), +-1.
+    Returns (pixels outside, first offending (x, y))."""
+    import operator
+    w, h, _ = planes
+    if len(rgb) != 3 * w * h or (alpha is not None and len(alpha) != w * h): return w * h, ('size', 0)
+    gt, and_ = operator.gt, operator.and_; bad = 0; first = None; full = b'\xff' * w
+    for y, (lr, hr, lg, hg, lb, hb, yr, bmin, bmax, rmin, rmax) in enumerate(rows or jpeg_rows(planes)):
+        s = rgb[3 * w * y:3 * w * (y + 1)]; sr, sg, sb = s[0::3], s[1::3], s[2::3]
+        m = full if alpha is None else alpha[w * y:w * (y + 1)]
+        use = list(map(and_, map(and_, sr.translate(_MID), sg.translate(_MID)), map(and_, sb.translate(_MID), m.translate(_IS255))))
+        tight = _ycc_outside(sr, sg, sb, yr, bmin, bmax, rmin, rmax, use, IMG_LY, IMG_LC)
+        if tight:
+            bad += len(tight); first = first or (tight[0], y)
+            if stop: return bad, first
+        if m == full:
+            suspect = any(map(gt, lr, sr)) or any(map(gt, sr, hr)) or any(map(gt, lg, sg)) or any(map(gt, sg, hg)) \
+                or any(map(gt, lb, sb)) or any(map(gt, sb, hb))
+        else:
+            f, z = m.translate(_IS255), m.translate(_IS0)
+            suspect = any(map(and_, z, sr)) or any(map(and_, z, sg)) or any(map(and_, z, sb)) or \
+                any(map(and_, f, map(gt, lr, sr))) or any(map(and_, f, map(gt, sr, hr))) or \
+                any(map(and_, f, map(gt, lg, sg))) or any(map(and_, f, map(gt, sg, hg))) or \
+                any(map(and_, f, map(gt, lb, sb))) or any(map(and_, f, map(gt, sb, hb))) or \
+                m.count(0) + m.count(255) != w
+        if not suspect: continue
+        tset = set(tight)
+        for x in range(w):
+            if x in tset: continue
+            a = m[x]
+            if not (_px_ok(lr[x], hr[x], sr[x], a) and _px_ok(lg[x], hg[x], sg[x], a) and _px_ok(lb[x], hb[x], sb[x], a)):
+                bad += 1; first = first or (x, y)
+                if stop: return bad, first
+    return bad, first
+
+
+# -- PDFs: the source (lenient) and actool's rewrite (strict: every byte accounted for)
+
+_OBJ = re.compile(rb'(\d+) 0 obj\s*(.*?)endobj', re.S)
+
+
+def pdf_objects(data):
+    """{number: (dictionary bytes, raw stream or None)} of an unencrypted PDF without object streams."""
+    out = {}
+    for m in _OBJ.finditer(data):
+        num, body = int(m.group(1)), m.group(2)
+        s = body.find(b'stream')
+        if s < 0: out[num] = (body, None); continue
+        d = body[:s]; start = s + 6 + (2 if body[s + 6:s + 8] == b'\r\n' else 1)
+        out[num] = (d, body[start:body.rfind(b'endstream')])
+    for num, (d, raw) in list(out.items()):
+        if raw is None: continue
+        ln = re.search(rb'/Length\s+(\d+)(\s+0\s+R)?', d)
+        if not ln: continue
+        n = int(out[int(ln.group(1))][0].strip()) if ln.group(2) else int(ln.group(1))
+        out[num] = (d, raw[:n])
+    return out
+
+
+def pdf_stream(d, raw):
+    if re.search(rb'/Filter\s*\[?\s*/FlateDecode\s*\]?', d): return zlib.decompress(raw)
+    if b'/Filter' in d: raise ImageRuleError('PDF: unexpected filter')
+    return raw
+
+
+_PDF_TAIL = re.compile(rb'xref\n0 (\d+)\n((?:\d{10} \d{5} [nf] \n)+)trailer\n(<<.*?>>)\nstartxref\n(\d+)\n%%EOF\n?$', re.S)
+
+
+def pdf_strict(data, images=()):
+    """actool's (CoreGraphics) PDF: parse it whole (header, objects in sequence, xref pointing at them, trailer). Returns
+    (canonical sha256, objects): the canonical form drops the stream bytes and /Length of the listed image objects, and
+    the xref offsets; everything else, in order, is in it."""
+    m = re.match(rb'%PDF-1\.\d\n(%[^\n]*\n)?', data)
+    if not m: raise ImageRuleError('PDF: bad header')
+    h = hashlib.sha256(m.group(0)); p = m.end(); objs = {}; pos = {}
+    om = re.compile(rb'(\d+) 0 obj\n')
+    while not data.startswith(b'xref\n', p):
+        o = om.match(data, p)
+        if not o: raise ImageRuleError(f'PDF: unexpected bytes at {p}')
+        a, b = data.find(b'\nstream\n', o.end()), data.find(b'\nendobj\n', o.end())
+        if b < 0: raise ImageRuleError('PDF: object without end')
+        is_stream = 0 <= a < b; e_ = a if is_stream else b
+        num, d = int(o.group(1)), data[o.end():e_]; q = e_ + (8 if is_stream else 1); raw = None
+        if is_stream:
+            ln = re.search(rb'/Length (\d+)', d)
+            if not ln: raise ImageRuleError('PDF: stream without a direct /Length')
+            raw = data[q:q + int(ln.group(1))]; q += int(ln.group(1))
+            if not data.startswith(b'\nendstream\nendobj\n', q): raise ImageRuleError('PDF: bad stream end')
+            q += 18
+        elif data.startswith(b'endobj\n', q): q += 7
+        else: raise ImageRuleError('PDF: bad object end')
+        if num in objs: raise ImageRuleError('PDF: object defined twice')
+        objs[num] = (d, raw); pos[num] = p
+        if num in images: h.update(b'%d|' % num + re.sub(rb'/Length \d+', b'/Length *', d) + b'|stream*|')
+        else: h.update(data[p:q])
+        p = q
+    t = _PDF_TAIL.match(data, p)
+    if not t: raise ImageRuleError('PDF: bad xref/trailer')
+    n = int(t.group(1)); entries = t.group(2).split(b' \n')[:-1]
+    if len(entries) != n: raise ImageRuleError('PDF: bad xref')
+    missing = []                                      # CoreGraphics lists an unused number with offset 0
+    for i, e in enumerate(entries):
+        off, gen, kind = e.split()
+        if i == 0: continue
+        if kind == b'n' and int(off) == 0 and i not in objs: missing.append(i); continue
+        if kind != b'n' or i not in objs or int(off) != pos[i]: raise ImageRuleError('PDF: xref offset does not point at its object')
+    if set(objs) != set(range(1, n)) - set(missing): raise ImageRuleError('PDF: xref does not list exactly the objects')
+    if int(t.group(4)) != p: raise ImageRuleError('PDF: startxref does not point at xref')
+    h.update(b'xref %d|missing %r|' % (n, missing) + t.group(3))
+    return h.hexdigest(), objs
+
+
+def _int(d, key):
+    m = re.search(rb'/' + key + rb'\s+(\d+)', d)
+    return int(m.group(1)) if m else None
+
+
+def _ref(d, key):
+    m = re.search(rb'/' + key + rb'\s+(\d+)\s+0\s+R', d)
+    return int(m.group(1)) if m else None
+
+
+def pdf_dct_images(objs):
+    """{object: (width, height, smask object or None)} of the JPEG images of a (source) PDF."""
+    return {n: (_int(d, b'Width'), _int(d, b'Height'), _ref(d, b'SMask')) for n, (d, raw) in objs.items()
+            if raw is not None and re.search(rb'/Subtype\s*/Image', d) and re.search(rb'/DCTDecode', d)}
+
+
+def pdf_rgb_images(objs):
+    return {n: (_int(d, b'Width'), _int(d, b'Height'), _ref(d, b'SMask')) for n, (d, raw) in objs.items()
+            if raw is not None and b'/Subtype /Image' in d and b'/FlateDecode' in d and _int(d, b'BitsPerComponent') == 8
+            and b'/DeviceGray' not in d and not re.search(rb'/Decode\b|/Mask\b|/ImageMask', d)}
+
+
+_CONTENT = re.compile(rb'(?:/C\d+ CS\n/C\d+ cs\n)?q\n1\.000000 0\.000000 -?0\.000000 1\.000000 0\.000000 0\.000000 cm\n'
+                      rb'0\.000000 ([\d.]+) m\n([\d.]+) \1 l\n\2 0\.000000 l\n0\.000000 0\.000000 l\n0\.000000 \1 l\nh\nW\nn\nq\n'
+                      rb'(-?[\d.]+) (-?[\d.]+) (-?[\d.]+) (-?[\d.]+) (-?[\d.]+) (-?[\d.]+) cm\n/(\w+) Do\nQ\nn\nQ\n?$')
+
+
+def pdf_image_page(objs):
+    """For a one-page source PDF that only draws one JPEG image (clipped to the page): (page w, h, ctm, image object)."""
+    pages = [d for d, raw in objs.values() if re.search(rb'/Type\s*/Page\b', d)]
+    if len(pages) != 1: return None
+    pd = pages[0]; mb = re.search(rb'/MediaBox\s*\[\s*0(?:\.0+)?\s+0(?:\.0+)?\s+([\d.]+)\s+([\d.]+)\s*\]', pd)
+    c = _ref(pd, b'Contents'); r = _ref(pd, b'Resources')
+    if not mb or c not in objs or objs[c][1] is None: return None
+    m = _CONTENT.match(pdf_stream(*objs[c]))
+    if not m or float(m.group(1)) != float(mb.group(2)) or float(m.group(2)) != float(mb.group(1)): return None
+    a, b, cc, d, e, f = map(float, m.group(3, 4, 5, 6, 7, 8))
+    if b or cc or a <= 0 or d <= 0: return None
+    res = objs[r][0] if r in objs else pd
+    x = re.search(rb'/' + m.group(9) + rb'\s+(\d+)\s+0\s+R', res)
+    if not x or int(x.group(1)) not in pdf_dct_images(objs): return None
+    return float(mb.group(1)), float(mb.group(2)), [a, b, cc, d, e, f], int(x.group(1))
+
+
+# -- rule 14: a bitmap rasterized from such a page must lie within what the source pixels under it allow
+
+IMG_E, IMG_S, IMG_OV = 4, 2, 0.10       # footprint widened by 4 source pixels; +-2; +10% of the local range
+IMG_LY14, IMG_LC14, IMG_OV14 = 2.5, 2.0, 0.30   # opaque, unclamped: luma / chroma within the footprint's range +30% and
+                                                # 2.5 / 2.0 (measured on 10 bitmaps: 2.30 and 1.70 at most)
+_Z0 = bytes([1] + [0] * 255); _Z255 = bytes([0] * 255 + [1]); _NOT255 = bytes([1] * 255 + [0])
+
+
+def check_raster_from_jpeg(planes, smask, page, bmp, bw, bh, k, rows_in=None):
+    """Rule 14. bmp: premultiplied RGBA bitmap bw x bh at scale k of a page (pw, ph, ctm) that draws only the JPEG.
+    Each channel must lie within [min, max] over the footprint of the source pixels (colour: any decoding, alpha: the
+    SMask), widened by IMG_E pixels, with IMG_OV of that range and IMG_S as slack. Returns (pixels outside, first)."""
+    import math, operator
+    w, h, _ = planes; pw, ph, (sx, _, _, sy, tx, ty) = page
+    if smask is not None and len(smask) != w * h: return bw * bh, ('mask size', 0)
+    if len(bmp) != 4 * bw * bh or abs(bw - pw * k) > 1 or abs(bh - ph * k) > 1: return bw * bh, ('size', 0)
+    # per source row: colour intervals (lo 255 / hi 0 where alpha is 0: never shows) and alpha
+    rows = []
+    full = b'\xff' * w
+    or_ = operator.or_
+    for y, (lr, hr, lg, hg, lb, hb, yr, bmin, bmax, rmin, rmax) in enumerate(rows_in or jpeg_rows(planes)):
+        a = full if smask is None else smask[w * y:w * (y + 1)]
+        lr, lg, lb, hr, hg, hb = (bytes(c) for c in (lr, lg, lb, hr, hg, hb))
+        risk = bytes(map(or_, map(or_, map(or_, lr.translate(_Z0), lg.translate(_Z0)), map(or_, lb.translate(_Z0), hr.translate(_Z255))),
+                         map(or_, map(or_, hg.translate(_Z255), hb.translate(_Z255)), a.translate(_NOT255))))
+        if a.count(0):                                # colour under alpha 0 never shows: lo 255, hi 0
+            z = a.translate(_IS0); nz = a.translate(_NZ)
+            lr, lg, lb = (bytes(map(max, c, z)) for c in (lr, lg, lb)); hr, hg, hb = (bytes(map(min, c, nz)) for c in (hr, hg, hb))
+        rows.append((lr, lg, lb, hr, hg, hb, bytes(a), bytes(yr), bytes(bmin), bytes(rmin), bytes(yr), bytes(bmax), bytes(rmax), risk))
+    us = []
+    for bx in range(bw):
+        u0 = math.floor((bx / k - tx) / sx * w) - IMG_E; u1 = math.ceil(((bx + 1) / k - tx) / sx * w) - 1 + IMG_E
+        us.append((max(0, u0), min(w - 1, u1), u0 < 0 or u1 > w - 1))
+    sl = [slice(a, b + 1) for a, b, _ in us]; edge_c = [e or a > b for a, b, e in us]
+    hmin, hmax = [], []
+    for r in rows:                                    # horizontal min/max per bitmap column
+        hmin.append([list(map(min, map(c.__getitem__, sl))) for c in r[0:3]] + [list(map(min, map(r[6].__getitem__, sl)))]
+                    + [list(map(min, map(c.__getitem__, sl))) for c in r[7:10]])
+        hmax.append([list(map(max, map(c.__getitem__, sl))) for c in r[3:6]] + [list(map(max, map(r[6].__getitem__, sl)))]
+                    + [list(map(max, map(c.__getitem__, sl))) for c in r[10:14]])
+    MF = [(c * a) // 255 for c in range(256) for a in range(256)]
+    MC = [-((-c * a) // 255) for c in range(256) for a in range(256)]
+    OV = [math.ceil(IMG_OV * d) for d in range(256)]
+    bad = 0; first = None; add = operator.add
+    for by in range(bh):
+        v0 = math.floor((ty + sy - (ph - by / k)) / sy * h) - IMG_E; v1 = math.ceil((ty + sy - (ph - (by + 1) / k)) / sy * h) - 1 + IMG_E
+        edge_r = v0 < 0 or v1 > h - 1; v0, v1 = max(0, v0), min(h - 1, v1)
+        if v0 > v1:
+            lo = [[0] * bw for _ in range(4)]; hi = [[0] * bw for _ in range(4)]
+        else:
+            mn = [list(map(min, *[hmin[v][c] for v in range(v0, v1 + 1)])) if v1 > v0 else hmin[v0][c][:] for c in range(7)]
+            mx = [list(map(max, *[hmax[v][c] for v in range(v0, v1 + 1)])) if v1 > v0 else hmax[v0][c][:] for c in range(8)]
+            am = [0 if (edge_r or edge_c[x]) else mn[3][x] for x in range(bw)]; aM = mx[3]
+            lo, hi = [], []
+            for c in range(3):
+                cm = [0 if a > b else a for a, b in zip(mn[c], mx[c])]; cM = [0 if a > b else b for a, b in zip(mn[c], mx[c])]
+                l = list(map(MF.__getitem__, map(add, map(_X256.__getitem__, cm), am)))
+                u = list(map(MC.__getitem__, map(add, map(_X256.__getitem__, cM), aM)))
+                lo.append(l); hi.append(u)
+            lo.append(am); hi.append(aM)
+        row = bmp[4 * bw * by:4 * bw * (by + 1)]; out = set()
+        if v0 <= v1 and not edge_r:                   # luma / chroma, opaque pixels whose footprint never clamps
+            sr, sg, sb, sa = row[0::4], row[1::4], row[2::4], row[3::4]
+            lum, cb, cr = _ycc(sr, sg, sb)
+            for x in range(bw):
+                if edge_c[x] or mx[7][x] or sa[x] != 255 or not (0 < sr[x] < 255 and 0 < sg[x] < 255 and 0 < sb[x] < 255): continue
+                for val, lo_, hi_, k_, sc in ((lum[x], mn[4][x], mx[4][x], IMG_LY14, 1000), (cb[x], mn[5][x], mx[5][x], IMG_LC14, 1000000),
+                                              (cr[x], mn[6][x], mx[6][x], IMG_LC14, 1000000)):
+                    sp = IMG_OV14 * (hi_ - lo_) + k_
+                    if not (lo_ - sp) * sc <= val <= (hi_ + sp) * sc: out.add(x); break
+        for c in range(4):
+            v = row[c::4]; sp = [OV[max(0, u - l)] for l, u in zip(lo[c], hi[c])]
+            L = [l - p - IMG_S for l, p in zip(lo[c], sp)]; U = [u + p + IMG_S for u, p in zip(hi[c], sp)]
+            if any(map(operator.gt, L, v)) or any(map(operator.gt, v, U)):
+                out.update(x for x in range(bw) if not L[x] <= v[x] <= U[x])
+        if out: bad += len(out); first = first or (min(out), by)
+    return bad, first
+
+
+# -- rule 15: vector bitmaps differ only in the anti-aliased rim
+
+def rim_fingerprint(px, w, h):
+    """(sha256 of the alpha plane, sha256 of the colours with the rim zeroed, rim pixel count, rim pixels). The rim:
+    pixels with alpha 1..254 or a 4-neighbour of another alpha."""
+    a = px[3::4]; rim = []
+    for y in range(h):
+        r = a[y * w:(y + 1) * w]
+        up = a[(y - 1) * w:y * w] if y else r; dn = a[(y + 1) * w:(y + 2) * w] if y + 1 < h else r
+        if r.count(0) + r.count(255) == w and r == up and r == dn and (r.count(0) == w or r.count(255) == w): continue
+        for x in range(w):
+            v = r[x]
+            if (0 < v < 255) or (x and r[x - 1] != v) or (x + 1 < w and r[x + 1] != v) or up[x] != v or dn[x] != v:
+                rim.append(y * w + x)
+    col = bytearray(px)
+    for i in rim: col[4 * i:4 * i + 4] = b'\0\0\0\0'
+    del col[3::4]
+    return hashlib.sha256(a).hexdigest(), hashlib.sha256(col).hexdigest(), len(rim), rim
+
+
+def check_rim(px, w, h, e):
+    """Rule 15: None if px differs from the reference (alpha and colour hashes in e) only in the anti-aliased rim."""
+    al, col, n, rim = rim_fingerprint(px, w, h)
+    if al != e['alpha']: return 'alpha differs (rule 15 allows only the colour of the anti-aliased rim)'
+    if col != e['colour']: return 'colours differ outside the anti-aliased rim (rule 15)'
+    if any(px[4 * i] > px[4 * i + 3] or px[4 * i + 1] > px[4 * i + 3] or px[4 * i + 2] > px[4 * i + 3] for i in rim):
+        return 'a rim pixel is not a valid premultiplied colour (rule 15)'
+    return None
+
+
+def rendition_pixels(body, w, h):
+    """Premultiplied pixels of a CSI bitmap: compression 0/4 as stored, 11 (deepmap2) as RGBA."""
+    if body[:4] != b'MLEC': raise ImageRuleError('not a bitmap')
+    comp = struct.unpack('<I', body[8:12])[0]
+    if comp == 11: return deepmap2_pixels(body, w, h)
+    return bitmap_pixels(body)
+
+
+# -- manifest side: where each PDF-derived rendition comes from in the build tree
+
+def source_index(root):
+    """{file name: [relative paths]} of the files inside .xcassets folders of the build tree."""
+    idx = {}
+    for dp, dns, fns in os.walk(root):
+        dns[:] = [d for d in dns if d not in ('.git', 'node_modules', 'DerivedData', 'build', 'Pods')]
+        if '.xcassets' not in dp: continue
+        for f in fns:
+            if f.lower().endswith('.pdf'): idx.setdefault(f, []).append(os.path.relpath(os.path.join(dp, f), root))
+    return idx
+
+
+def car_images(data, root, index, fingerprints=()):
+    """Manifest entries for renditions derived from PDFs: rule 13 (rewritten PDFs with JPEG images), rule 14 (bitmaps of
+    image-only pages), rule 15 (vector bitmaps named in --image-fingerprint). Small: paths, hashes, the image mapping."""
+    import fnmatch
+    bom = BOM(data); out = {}
+    for k, v in bom.tree('RENDITIONS'):
+        parts = csi_parts(v)
+        if not parts: continue
+        fixed, name, tlv, body = parts
+        if not name.lower().endswith('.pdf'): continue
+        e = None
+        cands = [(rel, open(os.path.join(root, rel), 'rb').read()) for rel in index.get(name, [])]
+        if body[:4] == b'DWAR' and body[12:17] == b'%PDF-':
+            try:
+                pdf = body[12:12 + struct.unpack('<I', body[8:12])[0]]; _, ours = pdf_strict(pdf)
+                rgb = pdf_rgb_images(ours)
+            except (ImageRuleError, ValueError, zlib.error): continue
+            for rel, src in cands:
+                so = pdf_objects(src); dct = pdf_dct_images(so); m = {}
+                for n, (w, h, smask) in rgb.items():
+                    c = [s for s, (sw, shh, _) in dct.items() if (sw, shh) == (w, h)]
+                    if len(c) > 1:                    # same size: the one our own pixels are a decoding of
+                        planes_rgb = pdf_stream(*ours[n]); al = pdf_stream(*ours[smask]) if smask else None
+                        c = [s for s in c if check_decoded_image(jpeg_planes(so[s][1]), planes_rgb, al, stop=True)[0] == 0]
+                    if len(c) == 1: m[n] = c[0]
+                if m:
+                    e = dict(rule=13, source=rel, source_sha256=sha(src), images={str(n): s for n, s in m.items()},
+                             canon=pdf_strict(pdf, set(m))[0], fixed=sha(fixed + tlv + body[:8]))
+                    break
+        elif body[:4] == b'MLEC':
+            w, h = struct.unpack('<II', v[12:20]); scale = struct.unpack('<I', v[20:24])[0] / 100
+            for rel, src in cands:
+                so = pdf_objects(src); pg = pdf_image_page(so)
+                if pg and abs(w - pg[0] * scale) <= 1 and abs(h - pg[1] * scale) <= 1:
+                    e = dict(rule=14, source=rel, source_sha256=sha(src), page=[pg[0], pg[1]], ctm=pg[2], image=pg[3],
+                             scale=scale, fixed=sha(fixed + tlv)); break
+            if e is None and any(fnmatch.fnmatch(name, p) for p in fingerprints):
+                try:
+                    al, col, n, _ = rim_fingerprint(rendition_pixels(body, w, h), w, h)
+                    e = dict(rule=15, alpha=al, colour=col, rim=n, fixed=sha(fixed + tlv))
+                except (ImageRuleError, LZFSEError, ValueError, struct.error): pass
+        if e: out[k.hex()] = e
+    return out
+
+
+# -- check side
+
+IMAGE_CTX = dict(source_root=None, cache={})
+
+
+def _source(e):
+    root = IMAGE_CTX['source_root']
+    if not root: raise ImageRuleError(f'rule {e["rule"]} needs --source-root (the build tree with {e["source"]})')
+    p = os.path.join(root, e['source'])
+    if not os.path.isfile(p): raise ImageRuleError(f'{e["source"]} not found under --source-root')
+    src = open(p, 'rb').read()
+    if sha(src) != e['source_sha256']: raise ImageRuleError(f'{e["source"]} is not the file the build used (sha256)')
+    return pdf_objects(src)
+
+
+def _planes(so, n, key):
+    """Decoded planes and per-row decode intervals of a source JPEG, kept while the check runs (several renditions
+    come from the same picture)."""
+    c = IMAGE_CTX['cache']
+    if (key, n) not in c:
+        pl = jpeg_planes(so[n][1])
+        if len(c) >= 3: c.pop(next(iter(c)))
+        c[(key, n)] = (pl, [tuple(bytes(x) for x in r) for r in jpeg_rows(pl)])
+    return c[(key, n)]
+
+
+def check_image(v, e):
+    """Rules 13-15 for one rendition that differs from the reference build. Returns None (allowed) or a reason."""
+    parts = csi_parts(v)
+    if not parts: return 'not a CSI rendition'
+    fixed, name, tlv, body = parts
+    try:
+        if e['rule'] == 13:
+            if body[:4] != b'DWAR' or sha(fixed + tlv + body[:8]) != e['fixed']: return 'header differs'
+            pdf = body[12:12 + struct.unpack('<I', body[8:12])[0]]
+            canon, objs = pdf_strict(pdf, {int(n) for n in e['images']})
+            if canon != e['canon']: return 'PDF differs outside its JPEG-derived images'
+            so = _source(e)
+            for n, s in e['images'].items():
+                d, raw = objs[int(n)]; sm = _ref(d, b'SMask')
+                pl, rows = _planes(so, s, e['source_sha256'])
+                bad, first = check_decoded_image(pl, pdf_stream(d, raw), pdf_stream(*objs[sm]) if sm else None, rows)
+                if bad: return f'image {n}: {bad} pixel(s) are no decoding of {e["source"]} (first at {first}, rule 13)'
+            return None
+        w, h = struct.unpack('<II', v[12:20])
+        if sha(fixed + tlv) != e['fixed']: return 'header differs'
+        px = rendition_pixels(body, w, h)
+        if e['rule'] == 14:
+            so = _source(e); sm = _ref(so[e['image']][0], b'SMask')
+            pl, rows = _planes(so, e['image'], e['source_sha256'])
+            bad, first = check_raster_from_jpeg(pl, pdf_stream(*so[sm]) if sm else None, (e['page'][0], e['page'][1], e['ctm']),
+                                                px, w, h, e['scale'], rows)
+            return f'{bad} pixel(s) outside what {e["source"]} allows (first at {first}, rule 14)' if bad else None
+        if e['rule'] == 15: return check_rim(px, w, h, e)
+    except (ImageRuleError, LZFSEError, ValueError, KeyError, IndexError, struct.error, zlib.error) as ex:
+        return f'{ex}'
+    return f'unknown image rule {e.get("rule")}'
+
+
+# ---------------------------------------------------------------- App Intents files Xcode writes nondeterministically
+
+NLU_SUFFIX = 'nlu.appintents/nlu.lzfse'
+ACTIONS_SUFFIX = 'Metadata.appintents/extract.actionsdata'
+TIME_MIN, TIME_MAX = 1577836800, 4102444800      # 2020-01-01 .. 2100-01-01 UTC: a Unix time in seconds
+
+
+def _fb_field(raw, table, i):
+    """FlatBuffers: absolute offset of field i of the table at offset table, or None if absent."""
+    vt = table - struct.unpack('<i', raw[table:table+4])[0]
+    vlen = struct.unpack('<H', raw[vt:vt+2])[0]
+    if not 0 <= vt < len(raw) or 4 + 2*i + 2 > vlen: return None
+    o = struct.unpack('<H', raw[vt+4+2*i:vt+6+2*i])[0]
+    return table + o if o else None
+
+
+def nlu_time_offset(raw):
+    """Offset of the build time in an App Intents phrase index: root table, field 1 (a table), its field 1, a 64-bit
+    Unix time (rule 10). None if the file does not have that shape or the field holds no time."""
+    try:
+        root = struct.unpack('<I', raw[0:4])[0]
+        f = _fb_field(raw, root, 1)
+        if f is None: return None
+        meta = f + struct.unpack('<I', raw[f:f+4])[0]
+        t = _fb_field(raw, meta, 1)
+        if t is None or t + 8 > len(raw): return None
+        return t if TIME_MIN <= struct.unpack('<Q', raw[t:t+8])[0] < TIME_MAX else None
+    except struct.error:
+        return None
+
+
+def nlu_masked(raw, t):
+    return sha(raw[:t] + bytes(8) + raw[t+8:])
+
+
+def nlu_manifest(data):
+    raw = lzfse_decode(data); t = nlu_time_offset(raw)
+    return dict(size=len(raw), time=t, masked=nlu_masked(raw, t)) if t is not None else None
+
+
+def check_nlu(data, ref):
+    """None if the phrase index equals the reference build's but for its build time (rule 10), else why not."""
+    try: raw = lzfse_decode(data)
+    except (LZFSEError, IndexError, struct.error) as ex: return f'not readable LZFSE ({ex})'
+    if len(raw) != ref['size']: return f'decompressed size {len(raw)}, reference build {ref["size"]}'
+    if nlu_time_offset(raw) != ref['time']: return 'no build time where the reference build has it'
+    if nlu_masked(raw, ref['time']) != ref['masked']: return 'differs beyond the build time'
+    return None
+
+
+def _no_dup_keys(pairs):
+    keys = [k for k, _ in pairs]
+    if len(keys) != len(set(keys)): raise ValueError(f'duplicate JSON key {sorted(k for k in keys if keys.count(k) > 1)[0]!r}')
+    return dict(pairs)
+
+
+def actions_canon(x):
+    """extract.actionsdata with its two Swift collections in a fixed order (rule 11); everything else as it is."""
+    if isinstance(x, dict):
+        out = {}
+        for k, v in x.items():
+            if k == 'resolvableInputTypes' and isinstance(v, list):          # a Swift Set
+                out[k] = sorted((actions_canon(i) for i in v), key=lambda z: json.dumps(z, sort_keys=True))
+            elif (k == 'typeSpecificMetadata' and isinstance(v, list) and len(v) % 2 == 0
+                  and all(isinstance(t, str) for t in v[0::2]) and len(set(v[0::2])) == len(v) // 2):
+                out[k] = {'flattened dictionary': {t: actions_canon(val) for t, val in zip(v[0::2], v[1::2])}}
+            else: out[k] = actions_canon(v)
+        return out
+    if isinstance(x, list): return [actions_canon(i) for i in x]
+    return x
+
+
+def actions_sha(data):
+    """Hash of the canonical form, or None if the file is not JSON without duplicate keys."""
+    try: j = json.loads(data, object_pairs_hook=_no_dup_keys)
+    except ValueError: return None
+    return sha(json.dumps(actions_canon(j), sort_keys=True, separators=(',', ':'), ensure_ascii=False).encode())
+
+
+def car_keyformat(bom):
+    kf = bom.block(bom.vars['KEYFORMAT'])
+    if kf[:4] != b'tmfk': raise ValueError('bad KEYFORMAT')
+    n = struct.unpack('<I', kf[8:12])[0]
+    return list(struct.unpack(f'<{n}I', kf[12:12 + 4 * n]))
+
+
+def car_key_attr(key, fmt, attr):
+    i = fmt.index(attr) if attr in fmt else None
+    return struct.unpack('<H', key[2 * i:2 * i + 2])[0] if i is not None and len(key) >= 2 * i + 2 else None
+
+
+def car_facet_attrs(v):
+    n = struct.unpack('<H', v[4:6])[0]
+    return {a: b for a, b in (struct.unpack('<HH', v[6 + 4 * i:10 + 4 * i]) for i in range(n))}
+
+
+ATTR_PART, ATTR_IDENTIFIER = 2, 17
+
+
+def car_manifest(data, images=None):
+    """Everything in a catalog, for an exact comparison; rendered icons also get a pixel fingerprint (rule 6); images
+    derived from PDFs get where they come from (rules 13-15, only with manifest --source-root / --image-fingerprint)."""
+    bom = BOM(data)
+    out = dict(blocks={}, trees={}, facets={}, renditions={}, grids={})
+    for name in sorted(bom.vars):
+        if name in ('RENDITIONS', 'FACETKEYS'): continue
+        if bom.is_tree(name): out['trees'][name] = {k.hex(): sha(v) for k, v in bom.tree(name)}
+        else: out['blocks'][name] = sha(bom.block(bom.vars[name]))
+    out['facets'] = {k.decode('latin1'): v.hex() for k, v in bom.tree('FACETKEYS')}
+    for k, v in bom.tree('RENDITIONS'):
+        e = dict(sha256=sha(v))
+        parts = csi_parts(v)
+        m = RENDERED_ICON.match(parts[1]) if parts else None
+        if m:
+            fixed, _, tlv, body = parts
+            gid = sha(body)
+            if gid not in out['grids']:
+                if body[:4] == b'MLEC':
+                    w, h = struct.unpack('<II', v[12:20])
+                    out['grids'][gid] = grid_of(bitmap_pixels(body, w, h), w, h)
+                else:
+                    out['grids'][gid] = None                 # not a bitmap: compared exactly
+            e.update(icon=m.group(1), fixed=sha(fixed + tlv), data=gid)
+        out['renditions'][k.hex()] = e
+    if images: out['images'] = images
+    return out
+
+
+def check_car(rel, data, ref, strict, notes, failures, stats):
+    """Rule 6: every rendition, name and key of the catalog must equal the reference build's; icons actool renders at build
+    time may differ by their random file name and, within ICON_TOLERANCE, in pixels."""
+    try:
+        bom = BOM(data)
+    except Exception as e:
+        failures.append(f'{rel}: not a readable asset catalog ({e})'); return
+    bad, tol, fp = [], [], 0
+    for name in sorted(set(bom.vars) | set(ref['blocks']) | set(ref['trees']) | {'RENDITIONS', 'FACETKEYS'}):
+        if name not in bom.vars: bad.append(f'{name} missing'); continue
+        if name in ('RENDITIONS', 'FACETKEYS'): continue
+        if bom.is_tree(name):
+            if {k.hex(): sha(v) for k, v in bom.tree(name)} != ref['trees'].get(name): bad.append(f'{name} differs')
+        elif sha(bom.block(bom.vars[name])) != ref['blocks'].get(name): bad.append(f'{name} differs')
+    fmt = car_keyformat(bom)
+    theirs = {k.hex(): v for k, v in bom.tree('RENDITIONS')}
+    ours = ref['renditions']
+    icon_ids = {}                                   # identifier of a rendered icon -> parts of that icon in our build
+    for kh, e in ours.items():
+        if 'icon' in e: icon_ids[car_key_attr(bytes.fromhex(kh), fmt, ATTR_IDENTIFIER)] = set()
+    for kh in ours:
+        key = bytes.fromhex(kh); ident = car_key_attr(key, fmt, ATTR_IDENTIFIER)
+        if ident in icon_ids: icon_ids[ident].add(car_key_attr(key, fmt, ATTR_PART))
+    if set(theirs) != set(ours):
+        bad.append(f'{len(set(theirs) - set(ours))} rendition(s) only in the App Store copy, {len(set(ours) - set(theirs))} only in ours')
+    decoded = {}; imgs_ok = []
+    for kh in sorted(set(theirs) & set(ours)):
+        v, e = theirs[kh], ours[kh]
+        stats['renditions'] += 1
+        if sha(v) == e['sha256']: stats['identical'] += 1; continue
+        parts = csi_parts(v)
+        img = ref.get('images', {}).get(kh)
+        if img and parts:                              # rules 13-15: images actool derives from PDFs
+            why = check_image(v, img)
+            if why is None and not strict:
+                stats['images'] += 1; stats['image_rules'].add(img['rule']); imgs_ok.append(f'{parts[1]} (rule {img["rule"]})'); continue
+            bad.append(f'rendition {parts[1]} differs' + (f': {why}' if why else ' (--strict)')); continue
+        m = RENDERED_ICON.match(parts[1]) if parts and 'icon' in e else None
+        if not m or m.group(1) != e['icon'] or sha(parts[0] + parts[2]) != e['fixed']:
+            bad.append(f'rendition {parts[1] if parts else kh[:16]} differs'); continue
+        if sha(parts[3]) == e['data']:
+            stats['icon_renamed'] += 1; continue        # same pixels; only actool's random temporary name differs
+        grid = ref['grids'].get(e['data'])
+        if strict or not grid:
+            bad.append(f'rendered icon {e["icon"]} differs in pixels' + (' (--strict)' if strict else '')); continue
+        gid = sha(parts[3])
+        if gid not in decoded:
+            try:
+                w, h = struct.unpack('<II', v[12:20])
+                decoded[gid] = grid_distance(grid_of(bitmap_pixels(parts[3], w, h), w, h), grid)
+            except (ValueError, LZFSEError, struct.error) as ex:
+                decoded[gid] = None; bad.append(f'rendered icon {e["icon"]}: {ex}'); continue
+        d = decoded[gid]
+        if d is None or d > ICON_TOLERANCE: bad.append(f'rendered icon {e["icon"]} differs in pixels beyond rule 6 ({d})')
+        else: tol.append(d); stats['icon_tolerance'] += 1
+    theirs_f = {k.decode('latin1'): v for k, v in bom.tree('FACETKEYS')}
+    if set(theirs_f) != set(ref['facets']): bad.append('asset names (FACETKEYS) differ')
+    for name in sorted(set(theirs_f) & set(ref['facets'])):
+        a, b = car_facet_attrs(theirs_f[name]), car_facet_attrs(bytes.fromhex(ref['facets'][name]))
+        if a == b: continue
+        diff = {x for x in set(a) | set(b) if a.get(x) != b.get(x)}
+        ident = a.get(ATTR_IDENTIFIER)
+        if not strict and diff == {ATTR_PART} and ident in icon_ids and a.get(ATTR_PART) in icon_ids[ident]:
+            fp += 1; continue                          # actool points a rendered icon's name at another of its own parts
+        bad.append(f'asset name {name!r} points elsewhere')
+    if imgs_ok and not bad:
+        notes.append(f'{rel}: {len(imgs_ok)} image(s) derived from PDFs differ within rules 13-15: {", ".join(imgs_ok)}')
+    if bad:
+        failures.append(f'{rel}: {"; ".join(bad[:6])}{" ..." if len(bad) > 6 else ""}')
+    elif tol or fp:
+        said = []
+        if tol: said.append(f'{len(tol)} rendered icon(s) within rule 6 (largest block change {max(tol):.2f}/255, '
+                            f'allowed {ICON_TOLERANCE:g})')
+        if fp: said.append(f'{fp} icon name(s) point at another part of the same rendered icon (rule 6)')
+        notes.append(f'{rel}: {"; ".join(said)}')
+    stats['facet_part'] += fp
+
+
+# ---------------------------------------------------------------- code updates after install (rule 12)
+
+def _ota_plist(p):
+    try: return plistlib.loads(open(p, 'rb').read())
+    except Exception: return None
+
+
+def _cert_cn(pem):
+    """Common name of a PEM certificate, read from its DER without a crypto library (a label only)."""
+    try:
+        der = base64.b64decode(''.join(l for l in pem.strip().splitlines() if not l.startswith('-----')))
+    except Exception: return None
+    i = der.find(b'\x06\x03\x55\x04\x03')                # OID 2.5.4.3 commonName
+    if i < 0: return None
+    n = der[i + 6]; return der[i + 7:i + 7 + n].decode('utf-8', 'replace')
+
+
+def code_updates(app):
+    """[(file, what, on)] for every over-the-air code update mechanism found in the app (rule 12)."""
+    found = []
+    for d, dirs, files in os.walk(app):
+        dirs.sort()
+        rel = os.path.relpath(d, app).replace(os.sep, '/')
+        rel = '' if rel == '.' else rel + '/'
+        fs = set(files)
+        if 'Expo.plist' in fs:                           # expo-updates (React Native, Expo)
+            p = _ota_plist(os.path.join(d, 'Expo.plist')) or {}
+            if 'EXUpdatesURL' in p or 'EXUpdatesEnabled' in p:
+                on = bool(p.get('EXUpdatesEnabled', True))
+                hdr = p.get('EXUpdatesRequestHeaders') or {}
+                cert = p.get('EXUpdatesCodeSigningCertificate')
+                what = ('Expo Updates' + ('' if on else ' (switched off in this build)') +
+                        f', server {p.get("EXUpdatesURL", "?")}' +
+                        (f', channel {hdr["expo-channel-name"]}' if 'expo-channel-name' in hdr else '') +
+                        (f', runtime {p["EXUpdatesRuntimeVersion"]}' if 'EXUpdatesRuntimeVersion' in p else '') +
+                        (f', updates signed by the developer (certificate CN={_cert_cn(cert)})' if cert
+                         else ', updates NOT signed by the developer') +
+                        (f', check on launch: {p["EXUpdatesCheckOnLaunch"]}' if 'EXUpdatesCheckOnLaunch' in p else ''))
+                found.append((rel + 'Expo.plist', what, on))
+        if 'Info.plist' in fs:
+            p = _ota_plist(os.path.join(d, 'Info.plist')) or {}
+            if 'CodePushDeploymentKey' in p:              # Microsoft CodePush and its successors
+                found.append((rel + 'Info.plist', 'CodePush' +
+                              (f', server {p["CodePushServerURL"]}' if 'CodePushServerURL' in p else ''), True))
+        if 'capacitor.config.json' in fs:                 # Capacitor: Ionic Live Updates, Capgo
+            try: c = json.load(open(os.path.join(d, 'capacitor.config.json')))
+            except Exception: c = {}
+            plugins = c.get('plugins') or {}
+            for name in ('LiveUpdates', 'CapacitorUpdater'):
+                if name in plugins:
+                    cfg = plugins[name] or {}
+                    where = cfg.get('updateUrl') or cfg.get('appId')
+                    found.append((rel + 'capacitor.config.json', f'Capacitor {name}' + (f', {where}' if where else ''), True))
+        if 'shorebird.yaml' in fs:                        # Shorebird (Flutter code push)
+            y = open(os.path.join(d, 'shorebird.yaml'), errors='replace').read()
+            m = re.search(r'^app_id:\s*(\S+)', y, re.M); b = re.search(r'^base_url:\s*(\S+)', y, re.M)
+            manual = re.search(r'^auto_update:\s*false', y, re.M)   # the app can still ask for a patch itself
+            found.append((rel + 'shorebird.yaml', 'Shorebird (Flutter code push)' + (f', app {m.group(1)}' if m else '') +
+                          (f', server {b.group(1)}' if b else '') + (', updates when the app asks' if manual else ''), True))
+    return found
+
+
+# ---------------------------------------------------------------- bundle
+
+def open_app(path, tmp):
+    """Return the .app directory for a .app, a Mac 'Wrapper' install, or an .ipa (extracted safely into tmp)."""
+    path = os.path.abspath(path)
+    if os.path.isdir(path):
+        if path.endswith('.app') and os.path.isdir(os.path.join(path, 'Wrapper')):   # /Applications/X.app (iOS on Mac)
+            apps = [d for d in os.listdir(os.path.join(path, 'Wrapper')) if d.endswith('.app')]
+            if len(apps) == 1: return os.path.join(path, 'Wrapper', apps[0])
+        return path
+    if path.endswith('.pkg'):
+        die('give the installed app (/Applications/X.app) instead of a .pkg: install it from the Mac App Store, the system '
+            'decrypts the package in delivery, nothing here decrypts anything. A .pkg you trust to be decrypted already '
+            'can be expanded with `pkgutil --expand-full X.pkg dir` (macOS) and the .app inside given instead.')
+    if zipfile.is_zipfile(path):
+        links = {}
+        with zipfile.ZipFile(path) as z:
+            for i in z.infolist():
+                n = i.filename
+                if n.startswith('/') or '..' in n.split('/'): die(f'unsafe path in archive: {n}')
+                if (i.external_attr >> 16) & 0o170000 == 0o120000:      # a symbolic link: recorded, never created
+                    links[n.rstrip('/')] = z.read(i).decode('utf-8', 'replace')
+                else:
+                    z.extract(i, tmp)
+        for base in (os.path.join(tmp, 'Payload'), tmp):
+            if os.path.isdir(base):
+                apps = [d for d in os.listdir(base) if d.endswith('.app')]
+                if len(apps) == 1:
+                    app = os.path.join(base, apps[0])
+                    pre = os.path.relpath(app, tmp).replace(os.sep, '/') + '/'
+                    ZIP_LINKS[app] = {n[len(pre):]: t for n, t in links.items() if n.startswith(pre)}
+                    return app
+    die(f'no .app found in {path}')
+
+
+def app_info(app):
+    """The main Info.plist: Contents/Info.plist in a Mac app, Info.plist in an iPhone app."""
+    for c in ('Contents/Info.plist', 'Info.plist'):
+        p = os.path.join(app, c)
+        if os.path.isfile(p): return plistlib.loads(open(p, 'rb').read())
+    die(f'no Info.plist in {app}')
+
+
+def bundle_id_of(app, rel):
+    """CFBundleIdentifier of the bundle that holds the executable rel (X.appex/X, Contents/MacOS/X, X.framework/Versions/A/X)."""
+    d = os.path.dirname(rel)
+    while True:
+        for c in ('Info.plist', 'Resources/Info.plist'):
+            p = os.path.join(app, d, c)
+            if os.path.isfile(p): return plistlib.loads(open(p, 'rb').read()).get('CFBundleIdentifier')
+        if not d: die(f'no Info.plist for {rel}')
+        d = os.path.dirname(d)
+
+
+ZIP_LINKS = {}                   # app extracted from an archive -> its symbolic links (rel -> target), not created on disk
+
+
+def walk_links(root):
+    """Every symbolic link in the app (rel -> target), to files and to folders (rule 9)."""
+    out = dict(ZIP_LINKS.get(root, {}))
+    for d, dirs, files in os.walk(root):
+        for f in dirs + files:
+            p = os.path.join(d, f)
+            if os.path.islink(p): out[os.path.relpath(p, root).replace(os.sep, '/')] = os.readlink(p)
+    return {r: t for r, t in out.items() if not not_compared(r)}
+
+
+def walk(root):
+    out = {}
+    for d, dirs, files in os.walk(root):
+        dirs.sort()
+        for f in sorted(files):
+            p = os.path.join(d, f)
+            if not os.path.islink(p): out[os.path.relpath(p, root).replace(os.sep, '/')] = p
+    return out
+
+
+def not_compared(rel):
+    parts = rel.split('/')
+    if rel == 'Contents/CodeResources': return True          # Apple's notarization ticket stapled to a Developer ID app
+    return ('SC_Info' in parts[:-1] or '_MASReceipt' in parts[:-1] or (len(parts) >= 2 and parts[-2] == '_CodeSignature')
+            or parts[-1] in ('embedded.mobileprovision', 'embedded.provisionprofile'))
+
+
+PRIVATE_PREFIX = '(private: '
+
+
+def plist_keys(data, private=()):
+    """{key: SHA-256 of its value}. Keys named in `private` (e.g. API credentials that are build arguments) get ONE hash of
+    all their values together, under '(private: K1,K2)': a short value alone (an id number) could be found by trying every
+    candidate against its own hash, but not when it is hashed together with a long random one."""
+    try:
+        p = plistlib.loads(data)
+    except Exception:
+        return None
+    if not isinstance(p, dict): return None
+    out = {k: sha(plistlib.dumps(v, fmt=plistlib.FMT_XML, sort_keys=True)) for k, v in p.items() if k not in private}
+    hidden = sorted(k for k in private if k in p)
+    if hidden:
+        out[PRIVATE_PREFIX + ','.join(hidden) + ')'] = sha(b''.join(
+            k.encode() + b'\0' + plistlib.dumps(p[k], fmt=plistlib.FMT_XML, sort_keys=True) for k in hidden))
+    return out
+
+
+def private_keys_of(ref_plist):
+    return {k for name in ref_plist if name.startswith(PRIVATE_PREFIX) for k in name[len(PRIVATE_PREFIX):-1].split(',')}
+
+
+def cmd_manifest(a):
+    man = build_manifest(a.app, source=a.source or '', entitlements=a.entitlements, team=a.team,
+                         private_keys=a.private_plist_key, source_root=a.source_root,
+                         image_fingerprint=a.image_fingerprint)
+    with open(a.out, 'w') as f: json.dump(man, f, indent=None, separators=(',', ':'))
+    files = man['files']
+    print(f'{a.out}: {len(files)} files, {sum(1 for e in files.values() if "slices" in e)} Mach-O '
+          f'({sum(len(e.get("slices", {})) for e in files.values())} architecture slices), '
+          f'{man["bundle_id"]} {man["version"]} ({man["build"]})')
+
+
+def build_manifest(path, source='', entitlements=None, team=None, private_keys=None, source_root=None,
+                   image_fingerprint=None):
+    """The manifest (fingerprint) of a build: every file's hash, every code page's hash, entitlements, links."""
+    a = argparse.Namespace(app=path, source=source, entitlements=entitlements, team=team,
+                           private_plist_key=private_keys, source_root=source_root, image_fingerprint=image_fingerprint)
+    index = source_index(a.source_root) if a.source_root else None
+    with tempfile.TemporaryDirectory() as tmp:
+        app = open_app(a.app, tmp)
+        files = {}
+        for rel, p in walk(app).items():
+            if not_compared(rel): continue
+            data = open(p, 'rb').read()
+            e = dict(sha256=sha(data), size=len(data))
+            if is_macho(data[:4]):
+                sl = slices(data)
+                if sl: e['slices'] = {name: macho_manifest(b) for name, b in sl.items()}
+                lay = fat_layout(data)
+                if lay: e['fat'] = [[name, align] for name, _, _, align in lay]
+            if rel.endswith('Info.plist'):
+                k = plist_keys(data, set(a.private_plist_key or ()))
+                if k is not None: e['plist'] = k
+            if rel.endswith('.car'):
+                imgs = car_images(data, a.source_root, index, a.image_fingerprint or ()) if (index or a.image_fingerprint) else None
+                e['car'] = car_manifest(data, imgs)
+            if rel.endswith(NLU_SUFFIX):
+                try: n = nlu_manifest(data)
+                except (LZFSEError, IndexError, struct.error): n = None
+                if n: e['nlu'] = n
+            if rel.endswith(ACTIONS_SUFFIX):
+                h = actions_sha(data)
+                if h: e['actions'] = h
+            files[rel] = e
+        for rel, e in files.items():                   # app icons actool rendered from the catalog next to them
+            cat = files.get(catalog_next_to(rel), {})
+            if rel.endswith('.png') and 'car' in cat:
+                data = open(os.path.join(app, rel), 'rb').read()
+                if rendered_png(rel, data, cat['car']):
+                    w, h, px = cgbi_pixels(data); e['image'] = grid_of(px, w, h)
+        for spec in a.entitlements or []:
+            rel, _, path = spec.partition('=')
+            if not path or 'slices' not in files.get(rel, {}): die(f'--entitlements {spec}: give EXECUTABLE=FILE.entitlements')
+            if not a.team: die('--entitlements needs --team (the Apple team id, e.g. 58NVKP95C3)')
+            bid = bundle_id_of(app, rel)
+            for s in files[rel]['slices'].values():
+                if 'entitlements' in s: die(f'{rel} is signed with entitlements already; drop --entitlements')
+                s['entitlements'] = source_entitlements(path, a.team, bid, mac=rel.startswith('Contents/'))
+                s['entitlements_from'] = os.path.basename(path)
+        info = app_info(app)
+        links = walk_links(app)
+    return dict(format=FORMAT, app=os.path.basename(app), bundle_id=info.get('CFBundleIdentifier'),
+                version=info.get('CFBundleShortVersionString'), build=info.get('CFBundleVersion'),
+                source=a.source or '', files=files, links=links)
+
+
+def ref_slices(ref):
+    """The manifest's slices of one file (older manifests kept only the arm64 one under 'macho')."""
+    if 'slices' in ref: return ref['slices']
+    return {'arm64': ref['macho']} if 'macho' in ref else {}
+
+
+def fat_problem(d, lay, ours_fat):
+    """A universal file: same architectures in the same order with the same alignment as ours; no bytes outside the
+    slices. Slice offsets and sizes may differ: Apple re-signs every slice (rule 1)."""
+    if ours_fat is not None and [[n, al] for n, _, _, al in lay] != ours_fat:
+        return f'universal header {[[n, al] for n, _, _, al in lay]} differs from ours {ours_fat}'
+    pos = 8 + len(lay) * (20 if d[:4] == FAT_MAGIC[0] else 32)
+    for name, off, size, _ in sorted(lay, key=lambda x: x[1]):
+        if off < pos: return f'overlapping slices at {name}'
+        if d[pos:off].strip(b'\0'): return f'bytes outside the slices (before {name})'
+        pos = off + size
+    if pos > len(d): return 'a slice runs past the end of the file'
+    if d[pos:].strip(b'\0'): return 'bytes after the last slice'
+    return None
+
+
+def check_rights(rel, data, ref, strict, lines, notes, failures):
+    """Rule 8. Returns True if the entitlements were NOT checked (the reference build has none)."""
+    m = MachO(data)
+    theirs, problem = entitlements(m, m.code_directory())
+    if problem:
+        failures.append(f'{rel}: {problem}'); return False
+    ours = ref.get('entitlements')
+    if theirs is None and ours is None: return False
+    if ours is None:
+        msg = f'{rel}: entitlements NOT CHECKED: the reference build has none (unsigned; make the manifest with --entitlements)'
+        (failures if strict else notes).append(msg)
+        lines.append(f'  {rel}: NOT CHECKED ({len(theirs)} in the App Store copy)'); return True
+    allowed, bad, profile = entitlement_diff(theirs or {}, ours, from_source=bool(ref.get('entitlements_from')))
+    src = f' (ours from {ref["entitlements_from"]})' if ref.get('entitlements_from') else ''
+    lines.append(f'  {rel}: {len(theirs or {})} identical{src}' +
+                 (f'; Apple dropped {", ".join(allowed)} (rule 8)' if allowed else '') +
+                 (f'; as the App Store profile sets them: {", ".join(profile)} (rule 8)' if profile else ''))
+    if profile:
+        why = 'from a project .entitlements file' if ref.get('entitlements_from') else 'signed for development'
+        msg = f'{rel}: the reference build is {why}; differs only as the App Store profile makes it: {", ".join(profile)}'
+        (failures if strict else notes).append(msg)
+    if bad:
+        lines.append(f'    NOT ALLOWED: {"; ".join(bad[:6])}{" ..." if len(bad) > 6 else ""}')
+        failures.append(f'{rel}: entitlements differ')
+    return False
+
+
+def load_reference(ref, a):
+    """A published manifest (.json), or a build from source (.ipa / .app) fingerprinted here and now."""
+    if not os.path.exists(ref): die(f'{ref}: no such file (give your build from source, .ipa or .app, or a manifest .json)')
+    if os.path.isfile(ref) and not zipfile.is_zipfile(ref):
+        try: man = json.load(open(ref))
+        except (ValueError, UnicodeDecodeError): die(f'{ref}: neither a manifest (.json) nor a build (.ipa, .app)')
+        if not isinstance(man, dict) or man.get('format') != FORMAT:
+            die(f'{ref}: unknown manifest format {man.get("format") if isinstance(man, dict) else None}')
+        return man
+    man = build_manifest(ref, source=f'(build {os.path.basename(ref.rstrip("/"))})',
+                         entitlements=getattr(a, 'entitlements', None), team=a.team, source_root=a.source_root)
+    return man
+
+
+def cmd_check(a):
+    if getattr(a, 'entitlements', None) and not a.team:
+        die('--entitlements needs --team (the Apple team id, e.g. 58NVKP95C3)')
+    man = load_reference(a.manifest, a)
+    ignore = set(a.ignore or [])
+    out, notes, failures, skipped, rights = [], [], [], {}, []
+    unchecked = bool(ignore)
+    with tempfile.TemporaryDirectory() as tmp:
+        app = open_app(a.app, tmp)
+        info = app_info(app)
+        print(f'Checked copy:   {info.get("CFBundleIdentifier")} {info.get("CFBundleShortVersionString")} '
+              f'({info.get("CFBundleVersion")})')
+        print(f'Reference:      {man["bundle_id"]} {man["version"]} ({man["build"]})  {man.get("source", "")}')
+        for k, want in (('CFBundleIdentifier', man['bundle_id']), ('CFBundleShortVersionString', man['version']),
+                        ('CFBundleVersion', man['build'])):
+            if info.get(k) != want: failures.append(f'{k} is {info.get(k)!r}, the reference build has {want!r}')
+        theirs = {r: p for r, p in walk(app).items() if not not_compared(r)}
+        ours = man['files']
+        same = assets = 0
+        cs = dict(renditions=0, identical=0, icon_renamed=0, icon_tolerance=0, facet_part=0, catalogs=0, old=0, png=0,
+                  nlu=0, actions=0, images=0, image_rules=set())
+        IMAGE_CTX['source_root'] = a.source_root
+        for rel in sorted(set(ours) | set(theirs)):
+            hit = next((i for i in ignore if rel == i or (i.endswith('/') and rel.startswith(i))), None)
+            if hit:
+                skipped[hit] = skipped.get(hit, 0) + 1; continue
+            if rel not in theirs: failures.append(f'{rel}: missing in the App Store copy'); continue
+            if rel not in ours: failures.append(f'{rel}: not in the reference build'); continue
+            data = open(theirs[rel], 'rb').read(); ref = ours[rel]
+            rs = ref_slices(ref)
+            if sha(data) == ref['sha256']:
+                if rs:                                 # identical bytes = OUR signature: not a copy from the App Store
+                    why_ = next((w for s_ in slices(data).values() for ok_, w, _ in [apple_signature(MachO(s_))] if not ok_), None)
+                    if why_ and all(apple_signature(MachO(s_), APPLE_OWN_MARKERS)[0] for s_ in slices(data).values()):
+                        notes.append(f'{rel}: Apple\'s own code, signed by Apple Software Signing, identical to the reference build '
+                                     f'(Xcode copies it unchanged)')
+                        why_ = None
+                    if why_:
+                        failures.append(f'{rel}: {why_}: this is not a copy from the App Store'); continue
+                same += 1; continue
+            if rs and is_macho(data[:4]):
+                ts = slices(data)
+                if set(ts) != set(rs):
+                    failures.append(f'{rel}: architectures {sorted(ts)} in the App Store copy, {sorted(rs)} in the reference build')
+                    continue
+                lay = fat_layout(data)
+                prob = fat_problem(data, lay, ref.get('fat')) if lay else None
+                if prob:
+                    failures.append(f'{rel}: {prob}'); continue
+                for name in sorted(ts):
+                    label = rel if len(ts) == 1 else f'{rel} [{name}]'
+                    ok, n = check_macho(label, ts[name], rs[name], a.strict, out)
+                    notes += n
+                    if not ok: failures.append(f'{label}: code differs')
+                    if check_rights(label, ts[name], rs[name], a.strict, rights, notes, failures): unchecked = True
+                continue
+            if 'plist' in ref:
+                k = plist_keys(data, private_keys_of(ref['plist'])) or {}
+                diff = {x for x in set(k) | set(ref['plist']) if k.get(x) != ref['plist'].get(x)}
+                env = diff & BUILD_ENV_PLIST_KEYS
+                extra = diff - ALLOWED_PLIST_KEYS - (set() if a.strict else env)
+                if extra: failures.append(f'{rel}: keys differ beyond rule 5: {sorted(extra)}')
+                else:
+                    if diff - env: notes.append(f'{rel}: Apple changed {sorted(diff - env)} (rule 5)')
+                    if env: notes.append(f'{rel}: {sorted(env)} differs: another build machine (rule 5)')
+                continue
+            if rel.endswith('.car'):
+                assets += 1
+                if 'car' in ref:
+                    cs['catalogs'] += 1
+                    check_car(rel, data, ref['car'], a.strict, notes, failures, cs)
+                else:                                  # a manifest from before catalogs were compared
+                    cs['old'] += 1; unchecked = True
+                    if a.strict: failures.append(f'{rel}: asset catalog differs, the manifest has no catalog contents (--strict)')
+                    else: notes.append(f'{rel}: asset catalog differs, NOT compared: the manifest predates catalog checks')
+                continue
+            if rel.endswith('.png') and data[12:16] == b'CgBI':
+                cat = ours.get(catalog_next_to(rel), {})
+                if 'car' not in cat:                   # a manifest from before catalogs were compared
+                    if a.strict: failures.append(f'{rel}: actool-rendered icon differs in pixels (--strict)')
+                    else: notes.append(f'{rel}: actool-rendered icon differs in pixels, NOT compared (old manifest)'); unchecked = True
+                    continue
+                if not rendered_png(rel, data, cat['car']):
+                    failures.append(f'{rel}: differs (a PNG that is not an app icon actool rendered: compared exactly)'); continue
+                if a.strict or 'image' not in ref:
+                    failures.append(f'{rel}: rendered icon differs in pixels' + (' (--strict)' if a.strict else '')); continue
+                try:
+                    w, h, px = cgbi_pixels(data); d = grid_distance(grid_of(px, w, h), ref['image'])
+                except (ValueError, zlib.error, struct.error) as ex:
+                    d = None
+                if d is None or d > ICON_TOLERANCE: failures.append(f'{rel}: rendered icon differs in pixels beyond rule 6 ({d})')
+                else: cs['png'] += 1; notes.append(f'{rel}: rendered icon within rule 6 (largest block change {d:.2f}/255)')
+                continue
+            if 'nlu' in ref:                           # rule 10
+                why = 'differs (--strict)' if a.strict else check_nlu(data, ref['nlu'])
+                if why: failures.append(f'{rel}: {why}')
+                else: cs['nlu'] += 1
+                continue
+            if 'actions' in ref:                       # rule 11
+                h = actions_sha(data)
+                if a.strict or h != ref['actions']:
+                    failures.append(f'{rel}: differs' + (' (--strict)' if a.strict and h == ref['actions'] else ' beyond rule 11'))
+                else: cs['actions'] += 1; notes.append(f'{rel}: the same App Intents metadata, two Swift collections in another order (rule 11)')
+                continue
+            failures.append(f'{rel}: differs')
+        if cs['nlu']: notes.append(f'{cs["nlu"]} App Intents phrase index file(s) (nlu.lzfse): equal but for the build time (rule 10)')
+        tl = walk_links(app)
+        if 'links' in man:                             # rule 9: every symbolic link, and where it points, exactly
+            ol = man['links']
+            for r in sorted(set(tl) | set(ol)):
+                if r not in ol: failures.append(f'{r}: symbolic link to {tl[r]!r}, not in the reference build')
+                elif r not in tl: failures.append(f'{r}: symbolic link missing in the App Store copy')
+                elif tl[r] != ol[r]: failures.append(f'{r}: symbolic link points to {tl[r]!r}, in the reference build to {ol[r]!r}')
+            links_same = sum(1 for r in tl if ol.get(r) == tl[r])
+        elif tl:                                       # a manifest from before links were recorded
+            links_same = None; unchecked = True
+            if a.strict: failures.append(f'{len(tl)} symbolic link(s), the manifest has none recorded (--strict)')
+            else: notes.append(f'{len(tl)} symbolic link(s) NOT compared: the manifest predates link checks')
+        else: links_same = 0
+        ota = code_updates(app)                        # rule 12
+        for w, what, on in ota:
+            if not on: notes.append(f'{w}: {what} (rule 12)'); continue
+            notes.append(f'{w}: {what}: the app can replace its own code after install (rule 12)')
+            if a.strict: failures.append(f'{w}: {what}: code can change after install (rule 12, --strict)')
+        if a.codesign:
+            if not shutil.which('codesign'): failures.append('--codesign: no codesign on this OS (macOS only)')
+            else:
+                store = next(iter(STORES_SEEN), 'App Store')
+                # --all-architectures: without it codesign checks one slice of a universal file (a Watch binary has
+                # arm64 and arm64_32, and each watch runs only its own); --deep: every nested app, extension, framework
+                r = subprocess.run(['codesign', '--verify', '--no-strict', '--deep', '--all-architectures',
+                                    f'-R={store_requirement(store, a.team if store == "Developer ID" else None)}', app],
+                                   capture_output=True, text=True)
+                if r.returncode == 0: notes.append(f'codesign (macOS) agrees: Apple {store} signature valid')
+                else: failures.append(f"codesign says {r.stderr.strip()[:200]}")
+    if len(STORES_SEEN) > 1: failures.append(f'signatures from different stores in one app: {sorted(STORES_SEEN)}')
+    if 'Developer ID' in STORES_SEEN:
+        if not a.team: failures.append(f'signed with Developer ID by team {sorted(DEVELOPER_TEAMS)}: give --team with the developer you expect')
+        elif DEVELOPER_TEAMS != {a.team}: failures.append(f'Developer ID team {sorted(DEVELOPER_TEAMS)}, expected {a.team}')
+        else: notes.append(f'Developer ID: every executable is signed by team {a.team} (--team); outside the App Store the developer signs, not Apple')
+    for i, n in sorted(skipped.items()): notes.append(f'{i}: NOT CHECKED (--ignore), {n} file(s)')
+    print(f'\nFiles identical byte for byte: {same}; asset catalogs compared by content: {cs["catalogs"]}'
+          + (f', NOT compared (old manifest): {cs["old"]}' if cs['old'] else '')
+          + (f'; symbolic links identical: {links_same}' if links_same else ''))
+    if cs['catalogs']:
+        print(f'Asset catalogs: {cs["renditions"]} renditions, {cs["identical"]} identical; actool-rendered icons: '
+              f'{cs["icon_renamed"]} with the same pixels under a random temporary name, {cs["icon_tolerance"]} within the '
+              f'pixel tolerance of rule 6' + (f'; {cs["png"]} PNG icon(s) within it' if cs['png'] else '')
+              + (f'; images derived from PDFs: {cs["images"]} within rule' + ('s ' if len(cs['image_rules']) > 1 else ' ')
+                 + ', '.join(map(str, sorted(cs['image_rules']))) if cs['images'] else ''))
+    print('Executables:'); print('\n'.join(out) if out else '  all identical')
+    if rights: print('Entitlements (what each executable may do):'); print('\n'.join(rights))
+    if notes: print('Notes:'); [print('  ' + n) for n in notes]
+    if failures:
+        print('\nNO MATCH'); [print('  - ' + f) for f in failures]; return 1
+    where = 'the downloaded copy (Developer ID)' if 'Developer ID' in STORES_SEEN else 'the App Store copy'
+    print(f'\nMATCH: {where} is the reference build {man["version"]} ({man["build"]}) {man.get("source", "")}')
+    print('       except only the differences RULES allow.' + (' Some things were NOT checked (see Notes).' if unchecked else ''))
+    if any(on for _, _, on in ota):
+        print('       NOTE: the app can replace its own code after install (rule 12, see Notes): this MATCH covers the code')
+        print('       the store ships, not later over-the-air updates.')
+    return 0
+
+
+def cmd_fetch(a):
+    exe = shutil.which(a.ipatool or 'ipatool')
+    if not exe:
+        die('ipatool not found. Install it: `brew install ipatool` (macOS) or a release from '
+            'https://github.com/majd/ipatool/releases (Windows, Linux). Then log in once: '
+            '`ipatool auth login --email you@example.com` (you type the password and code yourself).')
+    os.makedirs(a.out, exist_ok=True)
+    if not a.bundle_id and not a.app_id: die('give --bundle-id or --app-id')
+    target = os.path.join(a.out, f'{a.bundle_id or a.app_id}.ipa')
+    who = ['--bundle-identifier', a.bundle_id] if a.bundle_id else ['--app-id', a.app_id]
+    cmd = [exe, 'download', *who, '--purchase', '--output', target, '--non-interactive']
+    if a.version_id: cmd += ['--external-version-id', a.version_id]
+    print('running:', ' '.join(cmd))
+    r = subprocess.run(cmd)
+    if r.returncode != 0:
+        die('ipatool failed. If it says you are not logged in: `ipatool auth login --email you@example.com`.')
+    print(f'saved {target}')
+    if not getattr(a, 'then_check', False): print(f'next: reproducible-ipa {target} YOUR_BUILD_OR_MANIFEST')
+    return target
+
+
+STORE_ID = re.compile(r'(\d+|[A-Za-z0-9][A-Za-z0-9-]*(\.[A-Za-z0-9-]+)+)')
+
+
+def cmd_default(argv):
+    """reproducible-ipa COPY REFERENCE: download COPY first if it is a bundle id / App Store id, then check."""
+    ap = argparse.ArgumentParser(prog='reproducible-ipa', description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument('copy', help='the App Store copy: .ipa, /Applications/X.app, or a bundle id / App Store id to download')
+    ap.add_argument('reference', help='your build from source (.ipa or .app), or a published manifest (.json)')
+    ap.add_argument('--strict', action='store_true', help='fail on every note too (LC_UUID, build machine, asset catalogs and icons, entitlements not checked, development signing)')
+    ap.add_argument('--ignore', action='append', help='a path inside the app NOT to check (printed as such); end with / for a folder')
+    ap.add_argument('--team', help='the developer team id: needed with --entitlements; for Developer ID Mac apps, the team that must have signed it')
+    ap.add_argument('--entitlements', action='append', metavar='EXECUTABLE=FILE',
+                    help='an unsigned reference build: the project .entitlements file of this executable (path inside the app), so entitlements are compared too')
+    ap.add_argument('--source-root', help='the build tree (same commit as the reference): needed for rules 13 and 14')
+    ap.add_argument('--codesign', action='store_true', help="macOS only: also ask codesign to verify Apple's signature")
+    ap.add_argument('--version-id', help='downloading: the ipatool external version id of an older version')
+    ap.add_argument('--download-dir', default='.', help='downloading: where to keep the .ipa (default: here)')
+    ap.add_argument('--ipatool', help='downloading: path to the ipatool binary if it is not on PATH')
+    a = ap.parse_args(argv)
+    if not os.path.exists(a.copy):
+        # a bundle id is reverse DNS with two dots or more (com.example.app); a lone App.app is a mistyped path
+        if not STORE_ID.fullmatch(a.copy) or a.copy.endswith(('.ipa', '.json')) or \
+                (not a.copy.isdigit() and a.copy.count('.') < 2):
+            die(f'{a.copy}: no such file (give the App Store copy: an .ipa, /Applications/X.app, or a bundle id to download)')
+        num = a.copy.isdigit()
+        a.copy = cmd_fetch(argparse.Namespace(bundle_id=None if num else a.copy, app_id=a.copy if num else None,
+                                              out=a.download_dir, version_id=a.version_id, ipatool=a.ipatool,
+                                              then_check=True))
+    a.app, a.manifest = a.copy, a.reference
+    return cmd_check(a)
+
+
+def main():
+    argv = sys.argv[1:]
+    if argv[:1] == ['--rules']: print(RULES); return
+    if argv[:1] not in (['manifest'], ['check'], ['fetch'], ['rules']): sys.exit(cmd_default(argv))
+    ap = argparse.ArgumentParser(prog='reproducible-ipa', description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest='cmd', required=True)
+    m = sub.add_parser('manifest'); m.add_argument('app'); m.add_argument('-o', '--out', required=True)
+    m.add_argument('--source', help='where the build came from, e.g. owner/repo@commit run 123')
+    m.add_argument('--entitlements', action='append', metavar='EXECUTABLE=FILE',
+                   help='unsigned build only: the project .entitlements file for this executable (path inside the app)')
+    m.add_argument('--team', help='Apple team id, to expand $(TeamIdentifierPrefix) etc. in --entitlements')
+    m.add_argument('--private-plist-key', action='append', metavar='KEY',
+                   help='an Info.plist key whose value must not be recoverable from the manifest (e.g. an API id); '
+                        'all such keys of a plist are hashed together')
+    m.add_argument('--source-root', help='the build tree: images actool derived from its PDFs get rules 13 and 14 (path and sha256 of the source PDF go into the manifest)')
+    m.add_argument('--image-fingerprint', action='append', metavar='NAME',
+                   help='a bitmap actool rasterized from a vector PDF (file name, wildcards allowed): record its alpha and its colours outside the anti-aliased rim (rule 15); repeatable')
+    c = sub.add_parser('check'); c.add_argument('app'); c.add_argument('--manifest', required=True)
+    c.add_argument('--source-root', help='the build tree (same commit as the manifest): needed for rules 13 and 14')
+    c.add_argument('--strict', action='store_true', help='fail on every note too (LC_UUID, build machine, asset catalogs and icons, entitlements not checked)')
+    c.add_argument('--ignore', action='append', help='a path inside the app NOT to check (printed as such); end with / for a folder')
+    c.add_argument('--codesign', action='store_true', help="macOS only: also ask codesign to verify Apple's signature")
+    c.add_argument('--team', help='for apps distributed outside the App Store (Developer ID): the developer team id that must have signed it')
+    f = sub.add_parser('fetch'); f.add_argument('--bundle-id'); f.add_argument('-o', '--out', default='.')
+    f.add_argument('--app-id', help='App Store id (the number in apps.apple.com/app/id...), if the bundle id lookup fails')
+    f.add_argument('--version-id', help='ipatool external version id, for an older version')
+    f.add_argument('--ipatool', help='path to the ipatool binary if it is not on PATH')
+    sub.add_parser('rules')
+    a = ap.parse_args()
+    if a.cmd == 'manifest': cmd_manifest(a)
+    elif a.cmd == 'check': sys.exit(cmd_check(a))
+    elif a.cmd == 'fetch': cmd_fetch(a)
+    else: print(RULES)
+
+
+if __name__ == '__main__':
+    main()

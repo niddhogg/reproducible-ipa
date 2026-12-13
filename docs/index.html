@@ -1,0 +1,751 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Reproducible IPA: is an iPhone app built from the code they published?</title>
+<meta name="description" content="Check iPhone apps from the App Store, with their Apple Watch apps, against their published source code, page by page, without a jailbreak and without decrypting anything. Five apps rebuilt and matched: Telegram, Signal, Bitwarden, Firefox, MetaMask.">
+<style>
+  :root {
+    --bg: #07080c; --bg2: #0b0d14; --card: #0f121b; --ink: #eceef6; --soft: #9aa1b8; --faint: #636a84; --line: #ffffff14;
+    --accent: #8ea0ff; --green: #7cff9e; --cyan: #58d5ff; --violet: #9a8cff; --bad: #ff6b6b; --warn: #ffb84d;
+    --mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; scroll-padding-top: 70px; }
+  body { margin: 0; font-family: var(--sans); color: var(--ink); background: var(--bg); line-height: 1.6; font-size: 17px;
+    background-image: linear-gradient(rgba(255,255,255,.03) 1px, transparent 1px), linear-gradient(90deg, rgba(255,255,255,.03) 1px, transparent 1px);
+    background-size: 44px 44px; }
+  a { color: var(--accent); text-decoration: none; } a:hover { text-decoration: underline; }
+  .wrap { max-width: 1120px; margin: 0 auto; padding: 0 28px; }
+  header.top { position: sticky; top: 0; z-index: 10; background: linear-gradient(#07080cf0, #07080cd0); backdrop-filter: blur(12px);
+    -webkit-backdrop-filter: blur(12px); border-bottom: 1px solid var(--line); }
+  header.top .wrap { display: flex; align-items: center; gap: 22px; height: 60px; }
+  .wm { font-family: var(--mono); font-size: 14.5px; color: #fff; letter-spacing: -.02em; white-space: nowrap; }
+  .wm b { color: var(--green); font-weight: 600; } .wm:hover { text-decoration: none; }
+  .links { display: flex; gap: 2px; overflow-x: auto; scrollbar-width: none; }
+  .links a { font-family: var(--mono); font-size: 12.5px; color: #7d8399; padding: 6px 10px; border-radius: 7px; white-space: nowrap; transition: color .2s, background .2s; }
+  .links a:hover { color: var(--ink); text-decoration: none; } .links a span { color: #454b5e; margin-right: 5px; }
+  .links a.on { color: #fff; background: #ffffff0f; } .links a.on span { color: var(--green); }
+  .status { margin-left: auto; display: flex; align-items: center; gap: 8px; font-family: var(--mono); font-size: 12px; color: #b8f5c8;
+    padding: 6px 11px; border: 1px solid #7cff9e33; border-radius: 999px; background: #7cff9e0d; white-space: nowrap; }
+  .status:hover { text-decoration: none; background: #7cff9e18; }
+  .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--green); animation: ping 1.8s infinite; flex: none; }
+  @keyframes ping { 0% { box-shadow: 0 0 0 0 #7cff9e77; } 80%, 100% { box-shadow: 0 0 0 10px #7cff9e00; } }
+  .gh { display: flex; color: #cfd5ea; padding: 7px; border-radius: 9px; border: 1px solid var(--line); }
+  .gh:hover { background: #ffffff0d; }
+  section { padding: 92px 0; border-bottom: 1px solid var(--line); }
+  section.alt { background: #ffffff04; }
+  .kicker { font-family: var(--mono); font-size: 12.5px; color: var(--green); margin-bottom: 12px; letter-spacing: .02em; }
+  .kicker::before { content: "// "; color: #3f5a49; }
+  h1 { font-size: clamp(40px, 5.6vw, 64px); line-height: 1.0; letter-spacing: -.045em; margin: 0 0 22px; font-weight: 760; }
+  h1 em { font-style: normal; background: linear-gradient(90deg, var(--green), var(--cyan) 60%, var(--violet)); -webkit-background-clip: text; background-clip: text; color: transparent; }
+  h2 { font-size: clamp(28px, 3.6vw, 42px); line-height: 1.1; letter-spacing: -.035em; margin: 0 0 18px; font-weight: 720; }
+  h3 { font-size: 19px; margin: 0 0 8px; letter-spacing: -.01em; }
+  p { max-width: 780px; color: var(--soft); } p b, li b { color: var(--ink); }
+  p.lead { font-size: 18px; max-width: 600px; }
+  .hero { padding: 96px 0 86px; }
+  .hero-grid { display: grid; grid-template-columns: 1.12fr .88fr; gap: 48px; align-items: center; }
+  .term { font-family: var(--mono); font-size: 12.8px; line-height: 1.8; background: #0d0f16; border: 1px solid #ffffff17; border-radius: 14px;
+    padding: 16px 20px 18px; box-shadow: 0 0 0 1px #7cff9e10, 0 40px 100px -30px #7cff9e30; overflow-x: auto; white-space: nowrap; }
+  .term .bar { display: flex; gap: 6px; margin-bottom: 12px; } .term .bar i { width: 10px; height: 10px; border-radius: 50%; background: #262a38; }
+  .term .c { color: #596079; } .term .g { color: var(--green); } .term .w { color: var(--ink); } .term .b { color: var(--cyan); } .term .r { color: var(--bad); }
+  .res { background: linear-gradient(180deg, #11151e, #0c0e14); border: 1px solid #ffffff17; border-radius: 18px; padding: 22px 24px 18px;
+    box-shadow: 0 0 0 1px #7cff9e10, 0 40px 100px -30px #7cff9e30; }
+  .res-cmd { font-family: var(--mono); font-size: 13px; color: var(--soft); padding-bottom: 14px; margin-bottom: 6px; border-bottom: 1px solid #ffffff12; }
+  .res-cmd span { color: var(--green); }
+  .res .row { display: flex; align-items: baseline; gap: 12px; padding: 11px 0; border-bottom: 1px solid #ffffff0d; font-size: 16px; color: var(--ink); }
+  .res .row i { font-style: normal; color: var(--green); font-weight: 700; }
+  .res .row span { flex: 1; }
+  .res .row b { font-size: 22px; letter-spacing: -.02em; font-variant-numeric: tabular-nums; color: #fff; }
+  .res .row.zero b { color: var(--green); }
+  .res-match { display: flex; align-items: center; gap: 16px; margin-top: 16px; padding: 14px 16px; border-radius: 12px;
+    background: #7cff9e12; border: 1px solid #7cff9e40; }
+  .res-match b { font-family: var(--mono); font-size: 30px; color: var(--green); letter-spacing: .02em; }
+  .res-match span { color: var(--ink); font-size: 14.5px; line-height: 1.4; }
+  .res-note { margin-top: 10px; font-family: var(--mono); font-size: 11px; color: var(--faint); }
+  .hero { padding: 44px 0 56px; }
+  .hero-one h1 { font-size: clamp(40px, 5.4vw, 74px); max-width: none; margin-bottom: 26px; }
+  .hero-one .ps p.big { font-size: 23px; margin: 6px 0 8px; }
+  .hero-one .ps .side { padding: 18px 22px; }
+  .hero-one .ps p { font-size: 16.5px; }
+  .hero-one .cta { margin-top: 20px; }
+  .hero-one { display: flex; flex-direction: column; min-height: min(calc(100vh - 61px - 44px), 1000px); padding-bottom: 30px; }
+  .hero-one p.lead { margin-top: auto; padding-top: 14px; }
+  .hero-one p.problem, .hero-one p.punch { max-width: 860px; }
+  .hero-one p.lead { max-width: none; font-size: 17px; margin: auto 0 0; }
+  h1 em, p.punch .w, .feat b { padding-right: .12em; margin-right: -.12em; -webkit-box-decoration-break: clone; box-decoration-break: clone; }
+  .ps { display: grid; grid-template-columns: 1fr 48px 1fr; align-items: stretch; margin: 4px 0 18px; }
+  .ps .side { border-radius: 18px; padding: 22px 24px; }
+  .ps .lbl { font-family: var(--mono); font-size: 11.5px; letter-spacing: .08em; text-transform: uppercase; }
+  .ps .before { background: #ff6b6b0b; border: 1px solid #ff6b6b30; } .ps .before .lbl { color: #ff8a8a; }
+  .ps .after { background: linear-gradient(180deg, #7cff9e14, #7cff9e05); border: 1px solid #7cff9e50; box-shadow: 0 30px 90px -40px #7cff9e70; }
+  .ps .after .lbl { color: var(--green); }
+  .ps p { color: var(--soft); font-size: 17px; line-height: 1.55; margin: 0; }
+  .ps p.big { font-size: 26px; line-height: 1.2; letter-spacing: -.02em; font-weight: 700; margin: 8px 0 10px; color: var(--ink); }
+  .ps .before p.big { color: #e9c9cc; }
+  .ps .g { color: var(--green); font-weight: 650; }
+  .ps .arrow { display: flex; align-items: center; justify-content: center; color: var(--green); font-size: 26px; }
+  @media (max-width: 900px) { .ps { grid-template-columns: 1fr; gap: 12px; } .ps .arrow { transform: rotate(90deg); } }
+  h1 .nw { white-space: nowrap; }
+  .author { display: inline-flex; align-items: center; gap: 12px; margin-left: auto; padding: 8px 16px 8px 8px; border: 1px solid #ffffff1c; border-radius: 999px; background: #ffffff08; }
+  .author .av { width: 38px; height: 38px; border-radius: 50%; display: grid; place-items: center; font-weight: 750; font-size: 14px;
+    color: #07130b; background: linear-gradient(135deg, var(--green), var(--cyan)); }
+  .author b { display: block; font-size: 15px; color: var(--ink); font-weight: 650; }
+  .author i { display: block; font-style: normal; font-family: var(--mono); font-size: 12px; color: var(--faint); margin-top: 2px; }
+  .cta { margin-top: 30px; display: flex; gap: 12px; flex-wrap: wrap; align-items: center; }
+  .btn { display: inline-block; padding: 12px 19px; border-radius: 11px; font-weight: 650; font-size: 15.5px; }
+  .btn.primary { background: var(--green); color: #07130b; box-shadow: 0 10px 30px -8px #7cff9e66; }
+  .btn.ghost { border: 1px solid #ffffff22; color: var(--ink); background: #ffffff06; }
+  .btn:hover { text-decoration: none; filter: brightness(1.08); }
+  .stats { display: grid; grid-template-columns: repeat(4, 1fr); gap: 14px; margin-top: 64px; }
+  .stat { background: var(--card); border: 1px solid var(--line); border-radius: 14px; padding: 18px 18px 16px; }
+  .stat b { display: block; font-size: 30px; letter-spacing: -.03em; color: #fff; }
+  .stat span { color: var(--soft); font-size: 14px; }
+  .figure { background: var(--card); border: 1px solid var(--line); border-radius: 16px; padding: 22px; margin: 30px 0 10px; }
+  .figure svg { width: 100%; height: auto; display: block; }
+  .caption { font-size: 14px; color: var(--faint); margin-top: 10px; }
+  .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; }
+  .grid3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 14px; padding: 22px; }
+  .card p { font-size: 15.5px; color: var(--soft); margin: 6px 0 0; }
+  .card .n { font-family: var(--mono); font-size: 12px; font-weight: 600; color: var(--green); letter-spacing: .04em; }
+  .badge { display: inline-block; font-family: var(--mono); font-size: 12.5px; font-weight: 700; padding: 3px 9px; border-radius: 6px; }
+  .badge.ok { background: #7cff9e18; color: var(--green); border: 1px solid #7cff9e33; }
+  .badge.bad { background: #ff6b6b18; color: var(--bad); border: 1px solid #ff6b6b33; }
+  table.vs { width: 100%; border-collapse: separate; border-spacing: 0; margin-top: 26px; font-size: 15.5px; background: var(--card); border: 1px solid var(--line); border-radius: 14px; overflow: hidden; }
+  table.vs th, table.vs td { padding: 14px 16px; text-align: left; vertical-align: top; border-bottom: 1px solid var(--line); color: var(--soft); }
+  table.vs tr:last-child td { border-bottom: none; }
+  table.vs th { background: #ffffff05; font-family: var(--mono); font-size: 12px; letter-spacing: .04em; text-transform: uppercase; color: var(--faint); }
+  table.vs td:first-child { color: var(--faint); width: 22%; } table.vs td.new { background: #7cff9e08; color: var(--ink); }
+  table.vs.log td:first-child { color: var(--soft); width: 40%; } table.vs.log .badge { margin-right: 8px; }
+  pre { background: #0d0f16; color: var(--ink); border: 1px solid #ffffff14; border-radius: 12px; padding: 18px 20px; overflow-x: auto; font-family: var(--mono); font-size: 13.5px; line-height: 1.6; }
+  pre .c { color: #596079; } pre .ok { color: var(--green); } pre .bad { color: var(--bad); } pre .k { color: var(--cyan); }
+  code { font-family: var(--mono); font-size: .88em; background: #ffffff0d; color: #d7dbef; padding: 1px 6px; border-radius: 5px; }
+  .diff { font-family: var(--mono); font-size: 14px; border-radius: 12px; overflow: hidden; border: 1px solid var(--line); }
+  .diff div { padding: 7px 14px; white-space: pre; overflow-x: auto; }
+  .diff .h { background: #ffffff06; color: var(--faint); font-size: 12.5px; }
+  .diff .m { background: #ff6b6b14; color: #ffb3b3; } .diff .p { background: #7cff9e12; color: #b8f5c8; }
+  .result { display: flex; gap: 14px; align-items: flex-start; }
+  .result .box { flex: 1; border-radius: 12px; padding: 16px 18px; font-family: var(--mono); font-size: 13.5px; }
+  .result .box.ok { background: #7cff9e10; color: #b8f5c8; border: 1px solid #7cff9e2a; }
+  .result .box.bad { background: #ff6b6b10; color: #ffb3b3; border: 1px solid #ff6b6b2a; }
+  .steps { counter-reset: s; display: grid; grid-template-columns: repeat(4, 1fr); gap: 14px; margin-top: 26px; }
+  .step { background: var(--card); border: 1px solid var(--line); border-radius: 14px; padding: 18px; }
+  .step::before { counter-increment: s; content: "0" counter(s); display: block; font-family: var(--mono); font-size: 12px; color: var(--green); margin-bottom: 8px; }
+  .step p { font-size: 14.5px; color: var(--soft); margin: 4px 0 0; }
+  canvas#objects { width: 100%; height: auto; display: block; border-radius: 8px; }
+  .legend { display: flex; gap: 18px; flex-wrap: wrap; font-size: 14px; color: var(--soft); margin-top: 12px; }
+  .legend i { display: inline-block; width: 11px; height: 11px; border-radius: 2px; margin-right: 6px; vertical-align: -1px; }
+  ul.clean { padding-left: 20px; } ul.clean li { margin: 6px 0; color: var(--soft); }
+  footer { padding: 48px 0 70px; color: var(--soft); font-size: 15px; }
+  footer .repos { display: grid; grid-template-columns: repeat(4, 1fr); gap: 14px; margin: 18px 0 28px; }
+  footer .repos a { display: block; background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 14px 16px; color: var(--ink); font-family: var(--mono); font-size: 13.5px; }
+  footer .repos a small { display: block; color: var(--soft); font-family: var(--sans); font-size: 13px; margin-top: 4px; }
+  footer .repos a:hover { text-decoration: none; border-color: #7cff9e44; }
+  @media (max-width: 900px) {
+    .hero-grid { grid-template-columns: 1fr; } .stats, .steps, footer .repos { grid-template-columns: 1fr 1fr; }
+    .grid2, .grid3 { grid-template-columns: 1fr; } .links a span, .status .t { display: none; } section { padding: 64px 0; }
+    .result { flex-direction: column; }
+  }
+  @media (max-width: 620px) { .links { display: none; } }
+  p.problem { font-size: 16px; line-height: 1.55; color: var(--faint); margin: 6px 0 18px; }
+  p.problem .lbl { font-family: var(--mono); font-size: 11.5px; letter-spacing: .08em; text-transform: uppercase; color: #ff8a8a; margin-right: 10px; }
+  .solution { margin: 0 0 20px; padding: 18px 22px 6px; border: 1px solid #7cff9e45; border-radius: 16px;
+    background: linear-gradient(180deg, #7cff9e12, #7cff9e05); box-shadow: 0 30px 80px -40px #7cff9e55; max-width: 860px; }
+  .solution .lbl { display: block; font-family: var(--mono); font-size: 11.5px; letter-spacing: .08em; text-transform: uppercase; color: var(--green); margin-bottom: 6px; }
+  p.punch { font-size: 25px; line-height: 1.45; color: var(--ink); max-width: 620px; margin: 0 0 16px; letter-spacing: -.01em; }
+  p.punch .w { display: block; font-size: 34px; line-height: 1.15; font-weight: 760; letter-spacing: -.03em; margin-bottom: 10px;
+    background: linear-gradient(90deg, #fff, #b8f5c8); -webkit-background-clip: text; background-clip: text; color: transparent; }
+  p.punch .g { color: var(--green); font-weight: 700; }
+  .feats { display: grid; grid-template-columns: repeat(4, 1fr); gap: 14px; margin-top: 64px; }
+  .feat { position: relative; background: var(--card); border: 1px solid var(--line); border-radius: 16px; padding: 20px 20px 18px; overflow: hidden; }
+  .feat::after { content: ""; position: absolute; inset: -1px; border-radius: 16px; pointer-events: none;
+    background: radial-gradient(400px 120px at 0% 0%, #7cff9e14, transparent 70%); }
+  .feat .t { font-family: var(--mono); font-size: 11.5px; color: var(--faint); letter-spacing: .06em; text-transform: uppercase; }
+  .feat b { display: block; font-size: 40px; line-height: 1.05; letter-spacing: -.04em; margin: 10px 0 8px; font-weight: 760;
+    background: linear-gradient(90deg, #fff, #b8f5c8); -webkit-background-clip: text; background-clip: text; color: transparent; }
+  .feat span { color: var(--soft); font-size: 14.5px; line-height: 1.5; display: block; }
+  .feat span em { font-style: normal; color: var(--ink); }
+  .three { display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; margin-top: 26px; }
+  .three .card { padding: 26px 24px; border-color: #7cff9e26; background: linear-gradient(180deg, #7cff9e0a, transparent 60%), var(--card); }
+  .three h3 { font-size: 22px; line-height: 1.2; letter-spacing: -.02em; margin: 10px 0 10px; }
+  .three .num { font-family: var(--mono); font-size: 12px; color: var(--green); }
+  @media (max-width: 900px) { .feats { grid-template-columns: 1fr 1fr; } .three { grid-template-columns: 1fr; } p.punch { font-size: 20px; } p.punch .w { font-size: 27px; } }
+  .apps6 { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 14px; margin-top: 30px; }
+  @media (max-width: 1050px) { .apps6 { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+  @media (max-width: 620px) { .apps6 { grid-template-columns: 1fr; } }
+  .ac { --acc: #8ea0ff; display: grid; grid-template-rows: subgrid; grid-row: span 3; gap: 0; position: relative;
+    border: 1px solid var(--line); border-radius: 18px; overflow: hidden;
+    background: radial-gradient(120% 70% at 50% 0%, color-mix(in srgb, var(--acc) 16%, transparent), transparent 60%), var(--card);
+    transition: transform .2s ease, border-color .2s ease; }
+  .ac::before { content: ""; position: absolute; inset: 0 0 auto 0; height: 3px; background: var(--acc); opacity: .9; }
+  .ac:hover { transform: translateY(-3px); border-color: color-mix(in srgb, var(--acc) 45%, transparent); }
+  .ac-head { padding: 22px 18px 6px; display: flex; flex-direction: column; align-items: flex-start; gap: 12px; }
+  .ac-icon { width: 54px; height: 54px; border-radius: 23%; display: block;
+    box-shadow: 0 10px 28px -8px color-mix(in srgb, var(--acc) 70%, transparent), 0 0 0 1px #ffffff14; }
+  .ac-head h3 { margin: 0; font-size: 18px; letter-spacing: -.01em; }
+  .ac-head small { display: block; margin-top: 3px; font-family: var(--mono); font-size: 11.5px; color: var(--faint); }
+  .ac-before { padding: 12px 18px 18px; }
+  .ac-before .tag { display: flex; align-items: center; gap: 7px; font-family: var(--mono); font-size: 10.5px; letter-spacing: .08em;
+    text-transform: uppercase; color: var(--faint); margin-bottom: 8px; }
+  .ac-before .tag::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: #ff6b6b; box-shadow: 0 0 8px #ff6b6b88; }
+  .ac-before p { margin: 0; font-size: 13.8px; line-height: 1.55; color: var(--soft); }
+  .ac-now { padding: 14px 18px 18px; background: linear-gradient(180deg, #7cff9e10, #7cff9e05); border-top: 1px solid #7cff9e22; }
+  .ac-now .m { display: inline-flex; align-items: center; gap: 7px; font-family: var(--mono); font-size: 12.5px; font-weight: 800;
+    letter-spacing: .04em; color: var(--green); }
+  .ac-now .m::before { content: "✓"; display: grid; place-items: center; width: 18px; height: 18px; border-radius: 50%;
+    background: #7cff9e22; font-size: 11px; }
+  .ac-now p { margin: 8px 0 0; font-size: 13.5px; line-height: 1.5; color: var(--ink); }
+  .oldway { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.15fr); padding: 0; overflow: hidden; }
+  .ow-l { padding: 34px 36px; display: flex; align-items: center; justify-content: center; } .ow-l svg { max-width: 400px; }
+  .ow-r { padding: 34px 36px; border-left: 1px solid var(--line); display: flex; flex-direction: column; justify-content: center; }
+  .ow-t { font-weight: 700; font-size: 16px; margin-bottom: 14px; }
+  .ow-flow { display: grid; grid-template-columns: 1fr auto 1fr auto 1fr; align-items: stretch; gap: 10px; }
+  .ow-flow > i { align-self: center; font-style: normal; color: var(--faint); font-size: 18px; }
+  .ow-s { display: flex; flex-direction: column; align-items: center; justify-content: center; text-align: center; gap: 4px;
+    min-height: 92px; padding: 14px 10px; border-radius: 12px; background: #0b0d14; border: 1px solid var(--line); }
+  .ow-s b { font-size: 15.5px; } .ow-s span { font-size: 13px; line-height: 1.35; color: var(--soft); }
+  .ow-c { list-style: none; margin: 20px 0 0; padding: 0; }
+  .ow-c li { position: relative; margin: 0; padding: 11px 0 11px 32px; font-size: 15px; line-height: 1.45; color: var(--soft); border-top: 1px solid var(--line); }
+  .ow-c li:last-child { padding-bottom: 0; }
+  .ow-c li b { color: var(--ink); }
+  .ow-c li::before { content: "!"; position: absolute; left: 0; top: 12px; width: 20px; height: 20px; border-radius: 50%; display: grid; place-items: center;
+    font-size: 12.5px; font-weight: 800; color: var(--warn); background: #ffb84d1c; border: 1px solid #ffb84d55; }
+  @media (max-width: 900px) { .oldway { grid-template-columns: 1fr; } .ow-l, .ow-r { padding: 24px 20px; } .ow-r { border-left: 0; border-top: 1px solid var(--line); } }
+  @media (max-width: 520px) { .ow-flow { grid-template-columns: 1fr; } .ow-flow > i { justify-self: center; transform: rotate(90deg); } .ow-s { min-height: 0; } }
+  .grid2 > *, .grid3 > *, .steps > * { min-width: 0; } pre { max-width: 100%; overflow-x: auto; }
+  @media (max-width: 620px) { table.vs { font-size: 14px; } table.vs th, table.vs td { padding: 11px 10px; overflow-wrap: anywhere; } }
+  .card.easier { margin-top: 22px; padding: 0; overflow: hidden; display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.2fr); border-color: #7cff9e33;
+    background: radial-gradient(90% 130% at 0% 0%, #7cff9e12, transparent 60%), var(--card); }
+  .ez-t { padding: 32px 34px; display: flex; flex-direction: column; justify-content: center; }
+  .ez-t h3 { font-size: 24px; line-height: 1.2; letter-spacing: -.02em; margin: 10px 0 6px; }
+  .ez-t p.ez-c { font-size: 14px; color: var(--faint); margin-top: 14px; }
+  .ez-v { padding: 32px 34px; border-left: 1px solid var(--line); }
+  .ez-h { font-family: var(--mono); font-size: 12px; color: var(--faint); margin-bottom: 18px; }
+  .ez-r { margin-bottom: 18px; }
+  .ez-l { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; margin-bottom: 8px; }
+  .ez-l b { font-size: 15px; font-weight: 600; color: var(--soft); } .ez-l span { font-family: var(--mono); font-size: 15px; font-weight: 700; color: var(--soft); }
+  .ez-r.hot b { color: var(--ink); } .ez-r.hot .ez-l span { color: var(--green); font-size: 20px; }
+  .ez-b { height: 14px; border-radius: 7px; overflow: hidden; background: #14524d; } .ez-r.hot .ez-b { box-shadow: 0 0 0 1px #7cff9e55, 0 0 22px -4px #7cff9e66; background: #1c7a70; }
+  .ez-b i { display: block; height: 100%; background: #55608f; }
+  .ez-k { display: flex; flex-wrap: wrap; gap: 8px 20px; font-size: 13px; color: var(--soft); margin-top: 22px; }
+  .ez-k i { display: inline-block; width: 11px; height: 11px; border-radius: 3px; margin-right: 7px; vertical-align: -1px; } .ez-k .e { background: #55608f; } .ez-k .p { background: #1c7a70; }
+  .ez-s { font-size: 12.5px; color: var(--faint); margin-top: 10px; }
+  @media (max-width: 900px) { .card.easier { grid-template-columns: 1fr; } .ez-t, .ez-v { padding: 24px 20px; } .ez-v { border-left: 0; border-top: 1px solid var(--line); } }
+</style>
+</head>
+<body>
+
+<header class="top">
+  <div class="wrap">
+    <a class="wm" href="#">reproducible<b>-ipa</b></a>
+    <nav class="links"><a href="#new"><span>01</span>why</a><a href="#how"><span>02</span>how</a><a href="#apps"><span>03</span>apps</a><a href="#trust"><span>04</span>trust</a><a href="#try"><span>05</span>try</a></nav>
+    <a class="status" href="#apps"><i class="dot"></i><span class="t">5 iPhone apps rebuilt:</span> MATCH</a>
+    <a class="gh" href="https://github.com/OWNER/reproducible-ipa" title="GitHub"><svg width="18" height="18" viewBox="0 0 16 16"><path fill="currentColor" d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg></a>
+  </div>
+</header>
+
+<section class="hero">
+  <div class="wrap">
+    <div class="hero-one">
+      <div class="kicker">checkable source code for iPhone, Apple Watch and Mac</div>
+      <h1>Verify iPhone apps against their source. <em><span class="nw">No jailbreak.</span> <span class="nw">No decryption.</span></em></h1>
+      <div class="ps">
+        <div class="side before"><div class="lbl">the problem</div>
+          <p class="big">You can read the code. You can't check the app.</p>
+          <p>Many iPhone apps publish their source code, but the App Store copy is encrypted. Comparing the two meant the ordeal of
+            breaking Apple's protection, which <a href="https://www.apple.com/legal/internet-services/itunes/us/terms.html">Apple's terms</a> forbid.</p></div>
+        <div class="arrow">→</div>
+        <div class="side after"><div class="lbl">the solution</div>
+          <p class="big">Now you can check it, without breaking anything.</p>
+          <p>Every page is compared with <span class="g">the hash Apple itself signs</span>. One command, any computer.
+            iPhone, Apple Watch and macOS supported.</p></div>
+      </div>
+      <p class="lead">Five iPhone apps rebuilt from their public source code and matched against their App Store copies: Telegram
+        and Bitwarden with their Apple Watch apps, Signal, Firefox and MetaMask. And Apple's hash itself put to the test:
+        the 100 most popular iPhone apps, and a developer trying to cheat it. Mac apps are not encrypted, so
+        there we check both ways, every byte of code and every page's signed hash, and the two confirm each other: both
+        builds of Telegram for Mac matched.</p>
+      <div class="cta">
+        <a class="btn primary" href="#try">Check an app</a>
+        <a class="btn ghost" href="#how">How it works</a>
+        <div class="author"><span class="av">VD</span><span><b>by Volodymyr Duchenchuk</b><i>independent research</i></span></div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section id="new">
+  <div class="wrap">
+    <div class="kicker">what changes</div>
+    <h2>Five apps, five stories.</h2>
+    <p>Each of these apps publishes its source, and each tells a different story about checking its iPhone and Apple
+      Watch build. A check was possible, but only the hard way: decrypt the App Store copy first, on a jailbroken phone or
+      with a key-recovery tool, against Apple's terms, and sometimes with parts left out.</p>
+    <div class="apps6">
+      <div class="ac" style="--acc:#2aabee">
+        <div class="ac-head"><img class="ac-icon" src="img/telegram.png" alt=""><div><h3>Telegram</h3><small>iPhone 13.5 + Apple Watch</small></div></div>
+        <div class="ac-before"><div class="tag">before</div><p>An official guide, but only through a jailbroken phone. Its own example of success lists the Watch app and five extensions as "can't be checked currently".</p></div>
+        <div class="ac-now"><span class="m">MATCH</span><p>The whole app, the Watch app included.</p></div>
+      </div>
+      <div class="ac" style="--acc:#3a76f0">
+        <div class="ac-head"><img class="ac-icon" src="img/signal.png" alt=""><div><h3>Signal</h3><small>iPhone 8.40</small></div></div>
+        <div class="ac-before"><div class="tag">before</div><p>No official guide for the iPhone app. A community project does check it, starting from decrypted App Store copies, which <a href="https://www.apple.com/legal/internet-services/itunes/us/terms.html">Apple's terms</a> forbid.</p></div>
+        <div class="ac-now"><span class="m">MATCH</span><p>All 21 executables, and the four libraries Signal ships prebuilt rebuilt from source.</p></div>
+      </div>
+      <div class="ac" style="--acc:#175ddc">
+        <div class="ac-head"><img class="ac-icon" src="img/bitwarden.png" alt=""><div><h3>Bitwarden</h3><small>iPhone 2026.11 + Apple Watch</small></div></div>
+        <div class="ac-before"><div class="tag">before</div><p>No reproducible-build guide for the iPhone app, and no community check. It does build on public CI and publish the IPA it uploads to Apple.</p></div>
+        <div class="ac-now"><span class="m">MATCH</span><p>The whole app, the Watch app and its widget included.</p></div>
+      </div>
+      <div class="ac" style="--acc:#ff7139">
+        <div class="ac-head"><img class="ac-icon" src="img/firefox.png" alt=""><div><h3>Firefox</h3><small>iPhone 162.0</small></div></div>
+        <div class="ac-before"><div class="tag">before</div><p>No reproducible-build guide for the iPhone app, and no community check. Mozilla does keep the IPA it uploads to Apple public.</p></div>
+        <div class="ac-now"><span class="m">MATCH</span><p>All 21 executables, page by page.</p></div>
+      </div>
+      <div class="ac" style="--acc:#f6851b">
+        <div class="ac-head"><img class="ac-icon" src="img/metamask.png" alt=""><div><h3>MetaMask</h3><small>iPhone 8.23</small></div></div>
+        <div class="ac-before"><div class="tag">before</div><p>No guide for the iPhone app. <a href="https://walletscrutiny.com/iphone/io.metamask.MetaMask/">WalletScrutiny</a>, the project that checks wallets against their source, says it plainly: "Several years passed. Nobody could reproduce any iPhone app."</p></div>
+        <div class="ac-now"><span class="m">MATCH</span><p>The app and its JavaScript. Three closed SDKs inside, named.</p></div>
+      </div>
+    </div>
+    <p class="caption">Sources read 2026-12-10 to 2026-12-13, from the vendors' repositories and the web; corrections welcome.</p>
+</div></section>
+
+<section id="problem">
+  <div class="wrap">
+    <div class="kicker">The problem</div>
+    <h2>The code is public. The build is the developer's word.</h2>
+    <p>Many apps publish their source code, so anyone can read what the app does. But nobody installs the code: people
+      install a binary from the App Store, and nothing ties that binary to the published source. A developer under
+      pressure, an insider, or a compromised build server could ship something else, and readers of the code would never
+      know.</p>
+    <div class="figure">
+      <svg viewBox="0 0 960 230" role="img" aria-label="Source code on GitHub, the developer's build, the App Store, your device; a question mark between the source and the App Store">
+        <defs>
+          <marker id="ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#6b7290"/></marker>
+        </defs>
+        <g font-family="-apple-system, Segoe UI, Roboto, sans-serif">
+          <rect x="20" y="60" width="190" height="110" rx="14" fill="#141823" stroke="#2a2f40"/>
+          <text x="115" y="98" text-anchor="middle" font-size="15" font-weight="700" fill="#eceef6">Published source</text>
+          <text x="115" y="120" text-anchor="middle" font-size="13" fill="#9aa1b8">on GitHub, readable,</text>
+          <text x="115" y="138" text-anchor="middle" font-size="13" fill="#9aa1b8">auditable</text>
+          <path d="M215 115 H 278" stroke="#6b7290" stroke-width="2" marker-end="url(#ar)"/>
+          <rect x="285" y="60" width="190" height="110" rx="14" fill="#2f3550"/>
+          <text x="380" y="98" text-anchor="middle" font-size="15" font-weight="700" fill="#eceef6">The build</text>
+          <text x="380" y="120" text-anchor="middle" font-size="13" fill="#a3abc6">made by the developer,</text>
+          <text x="380" y="138" text-anchor="middle" font-size="13" fill="#a3abc6">on their own CI</text>
+          <path d="M480 115 H 543" stroke="#6b7290" stroke-width="2" marker-end="url(#ar)"/>
+          <rect x="550" y="60" width="190" height="110" rx="14" fill="#141823" stroke="#2a2f40"/>
+          <text x="645" y="98" text-anchor="middle" font-size="15" font-weight="700" fill="#eceef6">App Store</text>
+          <text x="645" y="120" text-anchor="middle" font-size="13" fill="#9aa1b8">signs, and encrypts</text>
+          <text x="645" y="138" text-anchor="middle" font-size="13" fill="#9aa1b8">iPhone apps (FairPlay)</text>
+          <path d="M745 115 H 808" stroke="#6b7290" stroke-width="2" marker-end="url(#ar)"/>
+          <rect x="815" y="60" width="125" height="110" rx="14" fill="#141823" stroke="#2a2f40"/>
+          <text x="877" y="108" text-anchor="middle" font-size="15" font-weight="700" fill="#eceef6">Your device</text>
+          <text x="877" y="130" text-anchor="middle" font-size="13" fill="#9aa1b8">delivered by Apple</text>
+          <path d="M115 175 C 115 222, 645 222, 645 175" fill="none" stroke="#ff6b6b" stroke-width="2" stroke-dasharray="6 6"/>
+          <circle cx="380" cy="210" r="17" fill="#2a1214" stroke="#ff6b6b"/>
+          <text x="380" y="216" text-anchor="middle" font-size="18" font-weight="800" fill="#ff6b6b">?</text>
+          <text x="380" y="34" text-anchor="middle" font-size="14" fill="#ff6b6b" font-weight="600">Is the app in the App Store built from that source?</text>
+        </g>
+      </svg>
+    </div>
+    <p>The way to find out is old: rebuild the app from the source yourself and compare. For iPhone apps that was hard,
+      because the App Store encrypts the code of every app it delivers.</p>
+  </div>
+</section>
+
+<section class="alt">
+  <div class="wrap">
+    <div class="kicker">Before</div>
+    <h2>Why it was so hard</h2>
+    <p>The copy people install has its code encrypted with Apple's FairPlay. A build from source is plain. Encrypted
+      bytes and plain bytes cannot be compared. So the existing checks first decrypt the App Store copy: Telegram's own
+      guide needs a jailbroken phone; other projects decrypt the app on a Mac.</p>
+    <div class="figure oldway">
+      <div class="ow-l">
+          <svg viewBox="0 0 359 292" role="img" aria-label="Encrypted App Store pages above, plain pages of a build from source below; the two cannot be compared directly">
+            <g font-family="-apple-system, Segoe UI, Roboto, sans-serif">
+              <text x="1" y="18" font-size="15" font-weight="700" fill="#eceef6">App Store copy</text>
+              <text x="358" y="18" text-anchor="end" font-size="13" fill="#9aa1b8">code pages, encrypted</text>
+              <rect x="1" y="34" width="52" height="64" rx="7" fill="#2f3550"/><path d="M19 66 v-7 a8 8 0 0 1 16 0 v7" fill="none" stroke="#7f8bb3" stroke-width="2.2"/><rect x="15" y="65" width="24" height="17" rx="3" fill="#7f8bb3"/><rect x="62" y="34" width="52" height="64" rx="7" fill="#2f3550"/><path d="M80 66 v-7 a8 8 0 0 1 16 0 v7" fill="none" stroke="#7f8bb3" stroke-width="2.2"/><rect x="76" y="65" width="24" height="17" rx="3" fill="#7f8bb3"/><rect x="123" y="34" width="52" height="64" rx="7" fill="#2f3550"/><path d="M141 66 v-7 a8 8 0 0 1 16 0 v7" fill="none" stroke="#7f8bb3" stroke-width="2.2"/><rect x="137" y="65" width="24" height="17" rx="3" fill="#7f8bb3"/><rect x="184" y="34" width="52" height="64" rx="7" fill="#2f3550"/><path d="M202 66 v-7 a8 8 0 0 1 16 0 v7" fill="none" stroke="#7f8bb3" stroke-width="2.2"/><rect x="198" y="65" width="24" height="17" rx="3" fill="#7f8bb3"/><rect x="245" y="34" width="52" height="64" rx="7" fill="#2f3550"/><path d="M263 66 v-7 a8 8 0 0 1 16 0 v7" fill="none" stroke="#7f8bb3" stroke-width="2.2"/><rect x="259" y="65" width="24" height="17" rx="3" fill="#7f8bb3"/><rect x="306" y="34" width="52" height="64" rx="7" fill="#2f3550"/><path d="M324 66 v-7 a8 8 0 0 1 16 0 v7" fill="none" stroke="#7f8bb3" stroke-width="2.2"/><rect x="320" y="65" width="24" height="17" rx="3" fill="#7f8bb3"/>
+              <path d="M179.5 106 V 124 M179.5 170 V 188" stroke="#ff6b6b" stroke-width="2" stroke-dasharray="4 4"/>
+              <rect x="103.5" y="128" width="152" height="38" rx="19" fill="#2a1214" stroke="#ff6b6b"/>
+              <path d="M121.5 141 l12 12 m0 -12 l-12 12" stroke="#ff6b6b" stroke-width="2.6" stroke-linecap="round"/>
+              <text x="143.5" y="152" font-size="14" font-weight="600" fill="#ff8f8f">no comparison</text>
+              <rect x="1" y="196" width="52" height="64" rx="7" fill="#0e2826" stroke="#3fd6cf"/><path d="M14 216 h26 M14 228 h18 M14 240 h22" stroke="#3fd6cf" stroke-width="2.2" stroke-linecap="round"/><rect x="62" y="196" width="52" height="64" rx="7" fill="#0e2826" stroke="#3fd6cf"/><path d="M75 216 h22 M75 228 h14 M75 240 h26" stroke="#3fd6cf" stroke-width="2.2" stroke-linecap="round"/><rect x="123" y="196" width="52" height="64" rx="7" fill="#0e2826" stroke="#3fd6cf"/><path d="M136 216 h16 M136 228 h26 M136 240 h18" stroke="#3fd6cf" stroke-width="2.2" stroke-linecap="round"/><rect x="184" y="196" width="52" height="64" rx="7" fill="#0e2826" stroke="#3fd6cf"/><path d="M197 216 h26 M197 228 h20 M197 240 h14" stroke="#3fd6cf" stroke-width="2.2" stroke-linecap="round"/><rect x="245" y="196" width="52" height="64" rx="7" fill="#0e2826" stroke="#3fd6cf"/><path d="M258 216 h18 M258 228 h24 M258 240 h20" stroke="#3fd6cf" stroke-width="2.2" stroke-linecap="round"/><rect x="306" y="196" width="52" height="64" rx="7" fill="#0e2826" stroke="#3fd6cf"/><path d="M319 216 h24 M319 228 h16 M319 240 h12" stroke="#3fd6cf" stroke-width="2.2" stroke-linecap="round"/>
+              <text x="1" y="284" font-size="15" font-weight="700" fill="#eceef6">Build from source</text>
+              <text x="358" y="284" text-anchor="end" font-size="13" fill="#9aa1b8">code pages, plain</text>
+            </g>
+          </svg>
+      </div>
+      <div class="ow-r">
+        <div class="ow-t">The old route</div>
+        <div class="ow-flow">
+          <div class="ow-s"><b>Jailbreak</b><span>a phone, or use a tool on a Mac</span></div><i>→</i>
+          <div class="ow-s"><b>Decrypt</b><span>remove Apple's FairPlay</span></div><i>→</i>
+          <div class="ow-s"><b>Compare</b><span>with the build from source</span></div>
+        </div>
+        <ul class="ow-c">
+          <li><b>A jailbreak weakens the phone.</b> It switches off its protections.</li>
+          <li><b>Breaks Apple's terms.</b> The result rests on removing the DRM first.</li>
+          <li><b>Can leave gaps.</b> Telegram's guide skips extensions and Watch.</li>
+        </ul>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section id="how">
+  <div class="wrap">
+    <div class="kicker">After</div>
+    <h2>The answer was already in Apple's signature</h2>
+    <p>Every App Store executable carries Apple's signature, and inside it a table of hashes, one per 4 KB page. Since
+      version 0x20500 of that structure (the CodeDirectory) there is a <b>second</b> table next to it: the SHA-256 of
+      every page <b>before</b> encryption. So a build from source can be compared page by page: plain pages byte for
+      byte, encrypted pages by their pre-encryption hash. Nothing is decrypted, nothing about the DRM is touched.</p>
+    <div class="figure">
+      <svg viewBox="0 0 960 400" role="img" aria-label="Apple's signature holds hashes of the encrypted pages and hashes of the pages before encryption; the hashes of a build from source equal the second table">
+        <g font-family="-apple-system, Segoe UI, Roboto, sans-serif">
+          <text x="30" y="30" font-size="14" font-weight="700" fill="#eceef6">App Store copy</text>
+          <g>
+            <rect x="30" y="44" width="44" height="58" rx="6" fill="#0e2826" stroke="#3fd6cf"/>
+            <rect x="80" y="44" width="44" height="58" rx="6" fill="#2f3550"/><rect x="130" y="44" width="44" height="58" rx="6" fill="#2f3550"/>
+            <rect x="180" y="44" width="44" height="58" rx="6" fill="#2f3550"/><rect x="230" y="44" width="44" height="58" rx="6" fill="#2f3550"/>
+            <rect x="280" y="44" width="44" height="58" rx="6" fill="#2f3550"/>
+          </g>
+          <text x="30" y="122" font-size="12.5" fill="#9aa1b8">some or all code pages encrypted</text>
+
+          <rect x="30" y="150" width="420" height="200" rx="14" fill="#141823" stroke="#2a2f40"/>
+          <text x="50" y="178" font-size="13.5" font-weight="700" fill="#eceef6">Apple's signature (CodeDirectory v0x20500, signed by Apple)</text>
+          <text x="50" y="208" font-size="12.5" fill="#9aa1b8">hashes of the pages as delivered (encrypted)</text>
+          <g fill="#0d0f16" stroke="#55607e"><rect x="50" y="218" width="58" height="26" rx="5"/><rect x="114" y="218" width="58" height="26" rx="5"/><rect x="178" y="218" width="58" height="26" rx="5"/><rect x="242" y="218" width="58" height="26" rx="5"/><rect x="306" y="218" width="58" height="26" rx="5"/><rect x="370" y="218" width="58" height="26" rx="5"/></g>
+          <g font-family="ui-monospace, Menlo, monospace" font-size="11" fill="#6b7290"><text x="58" y="236">a41c..</text><text x="122" y="236">09fe..</text><text x="186" y="236">c3d2..</text><text x="250" y="236">77b0..</text><text x="314" y="236">e5a9..</text><text x="378" y="236">1f63..</text></g>
+          <text x="50" y="274" font-size="12.5" font-weight="700" fill="#8ea0ff">hashes of the same pages BEFORE encryption</text>
+          <g fill="#1b2150" stroke="#8ea0ff"><rect x="50" y="284" width="58" height="26" rx="5"/><rect x="114" y="284" width="58" height="26" rx="5"/><rect x="178" y="284" width="58" height="26" rx="5"/><rect x="242" y="284" width="58" height="26" rx="5"/><rect x="306" y="284" width="58" height="26" rx="5"/><rect x="370" y="284" width="58" height="26" rx="5"/></g>
+          <g font-family="ui-monospace, Menlo, monospace" font-size="11" fill="#8ea0ff"><text x="58" y="302">5b07..</text><text x="122" y="302">d91a..</text><text x="186" y="302">0c4e..</text><text x="250" y="302">a8f3..</text><text x="314" y="302">3e21..</text><text x="378" y="302">96bd..</text></g>
+          <text x="50" y="336" font-size="12" fill="#9aa1b8">Apple's own published source names it: "offset of pre-encrypt hash slots"</text>
+
+          <text x="620" y="30" font-size="14" font-weight="700" fill="#eceef6">Your build from the public source</text>
+          <g fill="#0e2826" stroke="#3fd6cf">
+            <rect x="620" y="44" width="44" height="58" rx="6"/><rect x="670" y="44" width="44" height="58" rx="6"/><rect x="720" y="44" width="44" height="58" rx="6"/>
+            <rect x="770" y="44" width="44" height="58" rx="6"/><rect x="820" y="44" width="44" height="58" rx="6"/><rect x="870" y="44" width="44" height="58" rx="6"/>
+          </g>
+          <path d="M767 108 V 140" stroke="#6b7290" stroke-width="2" marker-end="url(#ar)"/>
+          <text x="782" y="130" font-size="12.5" fill="#9aa1b8">SHA-256 of each 4 KB page</text>
+          <g fill="#1b2150" stroke="#8ea0ff"><rect x="600" y="150" width="50" height="26" rx="5"/><rect x="656" y="150" width="50" height="26" rx="5"/><rect x="712" y="150" width="50" height="26" rx="5"/><rect x="768" y="150" width="50" height="26" rx="5"/><rect x="824" y="150" width="50" height="26" rx="5"/><rect x="880" y="150" width="50" height="26" rx="5"/></g>
+          <g font-family="ui-monospace, Menlo, monospace" font-size="10.5" fill="#8ea0ff"><text x="605" y="168">5b07..</text><text x="661" y="168">d91a..</text><text x="717" y="168">0c4e..</text><text x="773" y="168">a8f3..</text><text x="829" y="168">3e21..</text><text x="885" y="168">96bd..</text></g>
+          <path d="M600 163 C 520 170, 520 290, 452 297" fill="none" stroke="#7cff9e" stroke-width="2.5" stroke-dasharray="7 5" marker-end="url(#arg)"/>
+          <defs><marker id="arg" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#7cff9e"/></marker></defs>
+          <rect x="560" y="228" width="370" height="122" rx="14" fill="#0f2a1a"/>
+          <text x="745" y="262" text-anchor="middle" font-size="16" font-weight="800" fill="#7cff9e">every page equal: MATCH</text>
+          <text x="745" y="288" text-anchor="middle" font-size="12.5" fill="#b8f5c8">plain pages: byte for byte</text>
+          <text x="745" y="308" text-anchor="middle" font-size="12.5" fill="#b8f5c8">encrypted pages: by the pre-encryption hash</text>
+          <text x="745" y="328" text-anchor="middle" font-size="12.5" fill="#b8f5c8">every other file of the app: byte for byte</text>
+        </g>
+      </svg>
+    </div>
+    <p class="caption">The values in the picture are illustrative. Real numbers are below.</p>
+    <h3 style="margin-top:40px">How we know the table is what its name says</h3>
+    <p>Apple does not describe it in its developer documentation. Three things establish it:</p>
+    <div class="grid3" style="margin-top:18px">
+      <div class="card"><div class="n">1 · APPLE'S OWN SOURCE</div><h3>Declared and used by Apple</h3>
+        <p>The XNU kernel declares the field (<code>cs_blobs.h</code>, <code>preEncryptOffset</code>). Apple's code-signing
+          library names it "pre-encrypt hash slots", and its <code>validateSlot(..., preEncrypt)</code> makes exactly
+          this comparison.</p></div>
+      <div class="card"><div class="n">2 · MEASUREMENT</div><h3>Hundreds of thousands of pages</h3>
+        <p>Every encrypted page of our rebuilds equals its entry: 26,733 in Telegram's TelegramUI alone. On 22 popular
+          apps also offered on Macs, where the Mac copy is plain, the iPhone table matched the real code on 564,934 of
+          564,934 pages. And Apple's signature verifies on all of the 100 most popular iPhone apps.</p></div>
+      <div class="card"><div class="n">3 · THE SIGNATURE</div><h3>Signed, and recomputed, by Apple</h3>
+        <p>The table sits inside the structure Apple signs; the tool verifies that signature to the Apple Root CA. And
+          Apple computes the table itself from the uploaded code: a developer who uploads a false one gets it replaced
+          (<a href="#trust">tested below</a>).</p></div>
+    </div>
+  </div>
+</section>
+
+<section class="alt">
+  <div class="wrap">
+    <div class="kicker">Before and after</div>
+    <h2>What changes</h2>
+    <table class="vs">
+      <tr><th></th><th>Decrypting the copy (the old way)</th><th>reproducible-ipa</th></tr>
+      <tr><td>You need</td><td>a jailbroken phone, or a Mac and a decryption tool</td><td class="new">any computer with Python; for iPhone apps an Apple Account for downloading</td></tr>
+      <tr><td>DRM and the phone</td><td>removes Apple's FairPlay encryption, against Apple's terms; a jailbreak weakens the phone</td><td class="new">nothing decrypted, the phone untouched</td></tr>
+      <tr><td>What is compared</td><td>the decrypted files; Telegram's guide lists its extensions and Watch app as not checked</td><td class="new">every file byte for byte, every code page by Apple's signed hashes; asset catalogs by content</td></tr>
+      <tr><td>Platforms</td><td>iPhone</td><td class="new">iPhone, Apple Watch, Mac App Store, Mac apps from the developer's site</td></tr>
+      <tr><td>Apple Watch apps</td><td>left unchecked (Telegram's guide)</td><td class="new">checked, inside the iPhone app, both slices</td></tr>
+      <tr><td>Your own phone's copy</td><td>yes, as the phone's iOS shows it, if you can jailbreak it</td><td class="new">no: the copy the App Store serves for that version</td></tr>
+    </table>
+    <p class="caption">We found no earlier check against source without decryption, no checked Apple Watch app, and no Mac
+      App Store app checked byte for byte. "Not found" is not "never done"; corrections welcome.</p>
+  </div>
+</section>
+
+<section>
+  <div class="wrap">
+    <div class="kicker">The check, step by step</div>
+    <h2>From the store to MATCH</h2>
+    <div class="steps">
+      <div class="step"><h3>Get the copy</h3><p>A bundle id is enough: the tool downloads the .ipa with ipatool, the Watch app inside. Or give an .ipa you have, or the iPhone app installed on your Mac.</p></div>
+      <div class="step"><h3>Rebuild from source</h3><p>Follow the release's recipe: same commit, same Xcode, same paths as the developer's CI.</p></div>
+      <div class="step"><h3>Check</h3><p><code>reproducible-ipa COPY BUILD</code>. <span class="badge ok">MATCH</span> or <span class="badge bad">NO MATCH</span> with every reason. Your build's signature does not matter.</p></div>
+      <div class="step"><h3>Or use a manifest</h3><p>No time to rebuild? Check against the manifest someone published: a fingerprint of their build.</p></div>
+    </div>
+    <div class="grid2" style="margin-top:26px">
+      <div>
+        <h3>A manifest, in short (Telegram for iPhone 13.5)</h3>
+<pre>"version": "13.5", "build": "37946",
+"source": "Telegram-iOS release-13.5 (4334a025...)",
+"files": {
+  "Info.plist":
+     {"sha256": "f7c98d4b...", "size": 6199},
+  "Frameworks/TelegramUIFramework.framework/...":
+     {"slices": {"arm64": {"pages":
+        [<span class="c">30,235 page hashes</span>]}}},
+  <span class="c">... 947 files</span></pre>
+      </div>
+      <div>
+        <h3>Quick, or trusting only Apple</h3>
+        <ul class="clean">
+          <li><b>One minute:</b> check your copy against a published manifest. You rely on whoever made it, and anyone
+            can redo that.</li>
+          <li><b>Trust nobody but Apple:</b> rebuild with the recipe, which makes your own manifest, and check against
+            that.</li>
+          <li><b>For developers:</b> publish a manifest with every release, and your users get the one-minute check.</li>
+          <li>Everything Apple may change in a copy is a closed list of fixed rules (<code>reproducible-ipa --rules</code>);
+            any other difference is <span class="badge bad">NO MATCH</span>. Asset catalogs are opened and compared
+            entry by entry; only icons actool renders at build time may differ, by a random name and rendering noise of at
+            most 4/255.</li>
+        </ul>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section id="apps" class="alt">
+  <div class="wrap">
+    <div class="kicker">Tested on five apps</div>
+    <h2>Five iPhone apps, rebuilt from source: all MATCH</h2>
+    <div class="grid3" style="margin-top:20px">
+      <div class="card"><span class="badge ok">MATCH</span><h3 style="margin-top:12px">Telegram 13.5 + Apple Watch</h3>
+        <p>913 files identical, all 16 executables: 14 in the iPhone app, 2 in the Watch app (arm64_32, arm64);
+          48,980 encrypted pages matched Apple's pre-encryption hashes, 14,864 of them in the Watch app. The Watch app's
+          prebuilt TDLib rebuilt from its own source too.</p></div>
+      <div class="card"><span class="badge ok">MATCH</span><h3 style="margin-top:12px">Signal 8.40</h3>
+        <p>21 of 21 executables: the app, its two extensions, and the Swift packages Xcode embeds as frameworks. The four
+          libraries Signal ships prebuilt, libsignal, RingRTC, WebRTC and MobileCoin, rebuilt from source too.</p></div>
+      <div class="card"><span class="badge ok">MATCH</span><h3 style="margin-top:12px">Bitwarden 2026.11.0 + Apple Watch</h3>
+        <p>13 executables, the Watch app and its widget in both slices. Its Rust SDK rebuilt from source too: identical to
+          the one Bitwarden publishes.</p></div>
+      <div class="card"><span class="badge ok">MATCH</span><h3 style="margin-top:12px">Firefox 162.0</h3>
+        <p>21 executables, page by page. Images actool derives from PDFs depend on the build machine's JPEG decoder and
+          anti-aliasing: compared within fixed rules. NSS and NSPR taken as Mozilla publishes them.</p></div>
+      <div class="card"><span class="badge ok">MATCH</span><h3 style="margin-top:12px">MetaMask 8.23.0</h3>
+        <p>9 executables and the JavaScript bundle, byte for byte. <b>But</b> three closed libraries inside (Braze,
+          Veriff, Sumsub) that nobody outside can rebuild, and the app can replace its JavaScript after install: the MATCH
+          covers what the store ships.</p></div>
+      <div class="card"><span class="badge ok">MATCH</span><h3 style="margin-top:12px">And Telegram for Mac</h3>
+        <p>13.3.0, from the Mac App Store and from Telegram's site. Mac apps are not encrypted, so that check needs no
+          Apple hash at all: <a href="https://github.com/OWNER/telegram-macos-appstore-repro">what it took</a>.</p></div>
+    </div>
+    <p style="margin-top:26px">Every executable compared page by page, every other file byte for byte, asset catalogs by
+      content. Recipe published: <a href="https://github.com/OWNER/telegram-ios-repro">telegram-ios-repro</a>; the other four are being
+      prepared.</p>
+  </div>
+</section>
+
+<section id="trust">
+  <div class="wrap">
+    <div class="kicker">Can Apple's hash be trusted?</div>
+    <h2>We played a developer trying to cheat it</h2>
+    <p>Apple does not document the pre-encryption table. If a developer could write it themselves, they could ship code
+      the table does not describe, and the check would still say MATCH. So we made a test app, published it on the App
+      Store and in TestFlight, and uploaded builds whose table lies about their own code.</p>
+    <div class="steps" style="margin-top:22px">
+      <div class="step"><h3>Change</h3><p>a few bytes on chosen code pages.</p></div>
+      <div class="step"><h3>Sign</h3><p>with Apple's own <code>codesign</code> and its undocumented option that writes the pre-encryption table: it now describes the changed pages.</p></div>
+      <div class="step"><h3>Restore</h3><p>the original bytes.</p></div>
+      <div class="step"><h3>Sign again</h3><p>keeping that table: the app runs the real code, the table describes another.</p></div>
+    </div>
+    <p style="margin-top:22px">After Apple's processing, every false entry either holds the hash of the real code (Apple
+      recomputed the table) or still holds the false one (Apple kept the developer's word). Everything we tried:</p>
+    <table class="vs log">
+      <tr><th>What the developer tried</th><th>What Apple did</th></tr>
+      <tr><td>A false table in the <b>main binary</b>, 5 pages</td><td class="new"><span class="badge ok">recomputed</span> all 5 hold the real hash; the whole table equals the uploaded code but for 2 header pages Apple edits. Read back from the App Store release, the iPhone .ipa and the Mac copy alike.</td></tr>
+      <tr><td>False tables in two <b>prebuilt third-party frameworks</b></td><td class="new"><span class="badge ok">recomputed</span> 5 of 5 and 2 of 2 pages, already at TestFlight processing, before App Review.</td></tr>
+      <tr><td>A framework with <b>every page</b> false</td><td class="new"><span class="badge ok">recomputed</span> 8 of 8.</td></tr>
+      <tr><td>False and true pages <b>mixed</b></td><td class="new"><span class="badge ok">recomputed</span> 4 of 4.</td></tr>
+      <tr><td><b>Two hash tables</b> at once (SHA-1 and SHA-256), both false</td><td class="new"><span class="badge ok">recomputed</span> 3 of 3.</td></tr>
+      <tr><td>False tables in the <b>Apple Watch app</b>, both slices, and its complication</td><td class="new"><span class="badge ok">recomputed</span> in the App Store release (TestFlight on a Mac installs the Watch app without its code, so this one needs the release).</td></tr>
+      <tr><td>A library at the <b>app root</b></td><td class="new"><span class="badge ok">rejected</span> at upload (ITMS-90171).</td></tr>
+      <tr><td>A bare library in <b>Frameworks/</b>, plain C</td><td class="new"><span class="badge ok">rejected</span> at processing (ITMS-90426). Apple allows no standalone library outside a framework, except Xcode's own Swift ones (<a href="https://developer.apple.com/library/archive/technotes/tn2435/_index.html">TN2435</a>).</td></tr>
+      <tr><td>Executable code inside a <b>.bundle</b></td><td class="new"><span class="badge ok">rejected</span> at upload (ITMS-90166).</td></tr>
+      <tr><td>A framework with <b>no encryption info</b>; encryption info marked already encrypted, empty, or shifted</td><td class="new"><span class="badge ok">rejected</span> at upload (ITMS-90125, ITMS-90180).</td></tr>
+      <tr><td>One byte changed in an <b>app icon</b></td><td class="new"><span class="badge ok">rejected</span> at processing (ITMS-90013): Apple decodes every image.</td></tr>
+      <tr><td>A <b>16 KB page size</b> in the table</td><td class="new">cannot even be made: <code>codesign</code> sets 4 KB for iPhone code, and editing the field breaks Apple's signature.</td></tr>
+      <tr><td>Changed <b>resources</b>: an Info.plist key, a strings file, game data, added files, a symbolic link</td><td><b>kept</b> as uploaded: Apple's table covers code only. This tool compares every other file byte for byte, so each one is a NO MATCH.</td></tr>
+    </table>
+    <p style="margin-top:22px">And on apps we did not build: on the <b>100 most popular iPhone apps</b>, Apple's
+      signature verifies on every executable and the table matches every page that is not encrypted, Apple Watch apps
+      included. 22 of them are also offered on Macs, where the copy is plain: there the iPhone table matched the real code
+      on <b>564,934 of 564,934 pages</b>, across every architecture slice.</p>
+    <p>So a developer cannot put a false hash, or loose code, past Apple: Apple computes the table itself from the code it
+      receives, and every executable must be an app, extension or framework it encrypts.</p>
+    <p class="caption">Apple could change this at any time, so the test is repeated; it needs no App Review, a TestFlight
+      build installed on a Mac is enough. Apps that exist only for Apple Watch are not handled yet.</p>
+  </div>
+</section>
+
+<section class="alt">
+  <div class="wrap">
+    <div class="kicker">Does it catch a change?</div>
+    <h2>One number in the source, and the check fails</h2>
+    <p>A check that never fails proves nothing. So we changed one number in Telegram for iPhone's source, in
+      SwiftSignalKit, a framework the App Store encrypts, rebuilt, and checked the real App Store copy against it:</p>
+    <div class="diff" style="margin-top:20px">
+      <div class="h">SwiftSignalKit/Source/Signal_Timing.swift</div>
+      <div class="m">-   if timeout &lt;= granularity * 1.1 {</div>
+      <div class="p">+   if timeout &lt;= granularity * 1.2 {</div>
+    </div>
+    <div class="result" style="margin-top:16px">
+      <div class="box bad"><b>NO MATCH</b><br>SwiftSignalKitFramework: encrypted page 52 does NOT match Apple's pre-encrypt hash</div>
+      <div class="box ok"><b>MATCH</b><br>the same rebuild without the change</div>
+    </div>
+    <p class="caption">The change sits on an encrypted page and is caught by Apple's pre-encryption hash, with nothing
+      decrypted. On Telegram for Mac two more changes, one word and one line, gave NO MATCH too. All outputs are in the
+      repositories.</p>
+  </div>
+</section>
+
+<section>
+  <div class="wrap">
+    <div class="kicker">What a MATCH proves</div>
+    <h2>Trust Apple, verify the developer</h2>
+    <div class="figure">
+      <svg viewBox="0 0 960 230" role="img" aria-label="Apple is trusted, the developer is verified">
+        <g font-family="-apple-system, Segoe UI, Roboto, sans-serif">
+          <rect x="20" y="20" width="440" height="190" rx="16" fill="#141823" stroke="#2a2f40"/>
+          <text x="44" y="56" font-size="16" font-weight="800" fill="#eceef6">Apple: trusted</text>
+          <text x="44" y="84" font-size="13.5" fill="#9aa1b8">controls the hardware, the operating system and delivery.</text>
+          <text x="44" y="106" font-size="13.5" fill="#9aa1b8">It could give one person another app, or another iOS.</text>
+          <text x="44" y="128" font-size="13.5" fill="#9aa1b8">Nothing running on Apple's hardware rules that out,</text>
+          <text x="44" y="150" font-size="13.5" fill="#9aa1b8">a decrypted copy on a jailbroken phone included.</text>
+          <text x="44" y="186" font-size="13.5" fill="#6b7290">Every app on Apple's platforms is in this position.</text>
+          <rect x="500" y="20" width="440" height="190" rx="16" fill="#0f2a1a"/>
+          <text x="524" y="56" font-size="16" font-weight="800" fill="#7cff9e">The developer: verified</text>
+          <text x="524" y="84" font-size="13.5" fill="#b8f5c8">under pressure, an insider, a compromised build server:</text>
+          <text x="524" y="106" font-size="13.5" fill="#b8f5c8">a MATCH shows the shipped build is what the source gives.</text>
+          <text x="524" y="128" font-size="13.5" fill="#b8f5c8">The shipped app is exactly the build the published</text>
+          <text x="524" y="150" font-size="13.5" fill="#b8f5c8">source produces.</text>
+          <text x="524" y="186" font-size="13.5" fill="#b8f5c8">That is where most of the risk is.</text>
+        </g>
+      </svg>
+    </div>
+    <p>So decrypting a copy adds nothing against the developer that Apple's pre-encryption hashes do not already give, and
+      nothing against Apple one could rely on. Decrypting your own copy, the way Telegram's
+      guide describes, is another route to the same answer: it compares the plain bytes instead of their hashes. It is
+      not more independent, though: Apple's own code on the phone does the decrypting, the jailbreak changes the system
+      being checked, and it breaks Apple's terms. But the copy installed on one particular phone cannot be
+      checked by anyone today, with or without a jailbreak, without relying on that phone's operating system, which is
+      Apple's. That part stays with Apple, for every app on its platforms.</p>
+    <div class="card easier">
+      <div class="ez-t">
+        <div class="n">ONE MORE CHECK, IF YOU HAVE A MAC</div>
+        <h3>The copy you installed</h3>
+        <p>On an iPhone you cannot read the installed app without a jailbreak. On an Apple Silicon Mac you can: install the
+          iPhone app there, and Apple encrypts at most one 4 KB page per executable. The rest is compared byte for byte.</p>
+        <p class="ez-c">Only if the developer offers the iPhone app on Macs. Telegram and Signal do not.</p>
+      </div>
+      <div class="ez-v">
+        <div class="ez-h">How much of the code Apple encrypts</div>
+        <div class="ez-r"><div class="ez-l"><b>iPhone app, from the App Store</b><span>79.3%</span></div><div class="ez-b"><i style="width:79.3%"></i></div></div>
+        <div class="ez-r hot"><div class="ez-l"><b>The same app, on a Mac</b><span>0.01%</span></div><div class="ez-b"><i style="width:3px"></i></div></div>
+        <div class="ez-r"><div class="ez-l"><b>Mac app</b><span>0%</span></div><div class="ez-b"></div></div>
+        <div class="ez-k"><span><i class="e"></i>encrypted, compared by Apple's hash</span><span><i class="p"></i>plain, compared byte for byte</span></div>
+        <div class="ez-s">First two rows: the same 22 popular apps, 585,315 code pages; 75 of them encrypted on the Mac.</div>
+      </div>
+    </div>
+    <h3 style="margin-top:36px; font-size:22px; letter-spacing:-.02em">What Apple could add</h3>
+    <p>Checking the copy on the iPhone itself is something only Apple can open up, and it already has the pieces:</p>
+    <div class="grid3" style="margin-top:14px">
+      <div class="card"><div class="n">01</div><h3>Show the installed app's code hash</h3><p>Not 40,000 page hashes: Apple's
+        signature is chained, so one hash per executable (the CDHash) covers every page. iOS checks it at every launch
+        but shows it to no one. If the phone reported it, signed by the device, anyone could compare it with a published
+        manifest.</p></div>
+      <div class="card"><div class="n">02</div><h3>A public log of every App Store build</h3><p>An append-only
+        transparency log of each release's code hashes would prove that everyone got the same build. Apple already
+        runs one for <a href="https://security.apple.com/documentation/private-cloud-compute/">Private Cloud Compute</a>; Google runs one for
+        <a href="https://developers.google.com/android/binary_transparency/overview">Pixel firmware</a>.</p></div>
+      <div class="card"><div class="n">03</div><h3>Source and manifest in the listing</h3><p>Let developers name the
+        source commit and the manifest of each release on its App Store page, so checking an app with public source is one
+        click instead of a project like this one.</p></div>
+    </div>
+    <p>A MATCH does not say the source is safe (that is an audit), nor anything about the developer's servers. Whoever
+      cannot trust the platform vendor needs another platform, for example GrapheneOS on a Pixel, whose hardware
+      attestation reports the running system to an outside verifier. It still trusts the hardware and its firmware, but
+      its operating system is open and the same image for everyone, so changing it for one person is no longer a quiet
+      software update.</p>
+  </div>
+</section>
+
+<section id="try" class="alt">
+  <div class="wrap">
+    <div class="kicker">Check it yourself</div>
+    <h2>One command: the App Store copy against a build</h2>
+    <p>Python 3.8 or newer, standard library only; the tool only reads its inputs. Tested on macOS and Linux, not yet on
+      Windows. The App Store copy can be a bundle id (downloaded with ipatool, your own Apple Account), an .ipa, or the
+      iPhone app installed on your Mac.</p>
+<pre><span class="c"># the App Store copy of Telegram 13.5 against your own build from source</span>
+<span class="k">./reproducible-ipa</span> ph.telegra.Telegraph my-build.ipa --version-id 896515099
+
+<span class="c"># no time to rebuild: against our published manifest</span>
+<span class="k">./reproducible-ipa</span> ph.telegra.Telegraph examples/telegram-ios-13.5/manifest.json --version-id 896515099
+...
+<span class="ok">MATCH</span>: the App Store copy is the reference build 13.5 (37946) ...
+       except only the differences RULES allow.</pre>
+    <p>Your build's signature does not matter: a build signed for development, or by another team, passes, with the
+      differences its profile makes named in a note. To trust nobody but Apple, rebuild with a recipe.</p>
+    <h3 style="margin-top:34px">For developers: make your app cheap to check</h3>
+    <ul class="clean">
+      <li>Publish the source of each release, every submodule included, no later than the release.</li>
+      <li>Pin every tool, build at a fixed path, no stale caches, set <code>SOURCE_DATE_EPOCH</code>, sort whatever a tool
+        writes in hash order.</li>
+      <li>Build twice and compare; if the compiler varies for a file, say so and publish which variant shipped.</li>
+      <li>Publish a manifest per release (<code>reproducible-ipa manifest</code>), and avoid closed binary SDKs, or say
+        which ones you ship.</li>
+      <li>Ship app icons as finished images where you can: icons actool renders at build time are the one part compared with a tolerance (everything else in asset catalogs, nib files and storyboards compares exactly).</li>
+    </ul>
+  </div>
+</section>
+
+<footer>
+  <div class="wrap">
+    <div class="repos">
+      <a href="https://github.com/OWNER/reproducible-ipa">reproducible-ipa<small>the tool, docs, examples</small></a>
+      <a href="https://github.com/OWNER/telegram-ios-repro">telegram-ios-repro<small>iPhone 13.5 + Watch, TDLib</small></a>
+      <a href="https://github.com/OWNER/telegram-macos-appstore-repro">telegram-macos-appstore-repro<small>Mac App Store 13.3.0</small></a>
+      <a href="https://github.com/OWNER/telegram-macos-direct-repro">telegram-macos-direct-repro<small>Mac site download 13.3.0</small></a>
+    </div>
+    <p>Built and tested by Volodymyr Duchenchuk; not affiliated with Apple, Telegram, Signal, Mozilla, Bitwarden or MetaMask. Corrections and reports welcome.
+      MIT license.</p>
+  </div>
+</footer>
+
+<script>
+  (function () {
+    var links = document.querySelectorAll('.links a'), ids = Array.prototype.map.call(links, function (a) { return a.getAttribute('href').slice(1); });
+    function spy() {
+      var y = window.scrollY + window.innerHeight * 0.4, cur = -1;
+      ids.forEach(function (id, i) { var el = document.getElementById(id); if (el && el.offsetTop <= y) cur = i; });
+      links.forEach(function (a, i) { a.classList.toggle('on', i === cur); });
+    }
+    window.addEventListener('scroll', spy, { passive: true }); spy();
+  })();
+</script>
+</body>
+</html>
