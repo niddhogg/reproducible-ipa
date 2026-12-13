@@ -6,8 +6,8 @@ updater and the entitlements. Each needs its own manifest.
 
 | Channel | Check | Result |
 |---|---|---|
-| Mac App Store | `check /Applications/Telegram.app --manifest appstore/manifest.json` | MATCH: [appstore/expected-output.txt](appstore/expected-output.txt) (the package as ipatool downloads it); the same output for a copy installed by the Mac App Store app: [appstore/installed-copy-check.txt](appstore/installed-copy-check.txt) |
-| osx.telegram.org | `check Telegram.app --team 6N38VWS5BX --manifest direct/manifest.json` | MATCH: [direct/expected-output.txt](direct/expected-output.txt) |
+| Mac App Store | `reproducible-ipa /Applications/Telegram.app appstore/manifest.json` | MATCH: [appstore/expected-output.txt](appstore/expected-output.txt) (the package as ipatool downloads it); the same output for a copy installed by the Mac App Store app: [appstore/installed-copy-check.txt](appstore/installed-copy-check.txt) |
+| osx.telegram.org | `reproducible-ipa Telegram.app direct/manifest.json --team 6N38VWS5BX` | MATCH: [direct/expected-output.txt](direct/expected-output.txt) |
 
 Both also pass [crosscheck.sh](../../crosscheck.sh), which uses only Apple's tools (it counts Apple's 16 KB pages for Mac
 arm64 code and compares non-code files its own way, so its counts differ from the check's):
@@ -22,8 +22,8 @@ names cannot be recovered from a stripped binary.
 [controls/](controls): one line (backdoor) and one word (subtle) of Telegram's source changed and rebuilt; the check says
 NO MATCH and names the executable, and so does crosscheck.sh (outputs next to each). Unchanged rebuild: MATCH.
 
-The recipes are in [telegram-macos-appstore-repro](../../../telegram-macos-appstore-repro) and
-[telegram-macos-direct-repro](../../../telegram-macos-direct-repro). The source of both manifests is telegram-macos
+The recipes are in [telegram-macos-appstore-repro](https://github.com/niddhogg/telegram-macos-appstore-repro) and
+[telegram-macos-direct-repro](https://github.com/niddhogg/telegram-macos-direct-repro). The source of both manifests is telegram-macos
 `7dde3d61f186f17a62daf8cefd0a431f800992e8` with telegram-ios `30eae38cf988f4c560f4b9e5c9401ef0b0bc530d`, plus six core
 files we wrote to match the shipped app, because the core commit the release pins (`f58daae7060b`) is not on
 GitHub. For those six files the MATCH is as strong about behavior as for the rest: the shipped code does exactly what our

@@ -1,196 +1,277 @@
 # Reproducible IPA
 
-**Check that an iPhone app from the App Store, with its Apple Watch app, is exactly the build its published source
-produces. No jailbreak, no decryption, any computer.**
+**Verify iPhone apps against their source. No jailbreak. No decryption.**
 
-by Volodymyr Duchenchuk
+Website: **[reproducible-ipa.com](https://reproducible-ipa.com)**
+
+Reproducible builds for iPhone, Apple Watch and Mac: one command checks that the app in the App Store is exactly the
+build its published source produces.
 
 ```
-./reproducible-ipa org.mozilla.ios.Firefox my-firefox-build.ipa
+$ ./reproducible-ipa org.mozilla.ios.Firefox my-firefox-build.ipa
 ...
 MATCH: the App Store copy is the reference build 162.0 (81547) (build my-firefox-build.ipa)
        except only the differences RULES allow.
 ```
 
-**The problem: you can read the code, you can't check the app.** Many iPhone apps publish their source code, but the
-copy people install is encrypted by the App Store. Comparing the two meant breaking Apple's encryption, on a jailbroken
-phone, against [Apple's terms](https://www.apple.com/legal/internet-services/itunes/us/terms.html). So nobody checked.
+**The problem: you can read the code, you can't check the app.** Many iPhone apps publish their source code, but the App
+Store copy is encrypted. Comparing the two meant breaking Apple's protection first, which
+[Apple's terms](https://www.apple.com/legal/internet-services/itunes/us/terms.html) forbid.
 
-**The solution: the answer is already in Apple's signature.** Next to the hashes of the encrypted code, Apple's signature
-holds the SHA-256 of every 4 KB page *before* encryption. Plain pages are compared byte for byte, encrypted pages by that
-hash. Nothing is decrypted. iPhone, Apple Watch and macOS supported (Mac apps are not encrypted, so there every
-byte is compared).
+**The solution: now you can check it, without breaking anything.** Apple's own signature holds the hash of every page of
+code before encryption. Every page is compared with it. One command, any computer.
 
-## Five iPhone apps, rebuilt from source: all MATCH
+Contents: [Five apps](#five-apps-five-stories) · [How it works](#how-it-works) · [Check it yourself](#check-it-yourself) ·
+[Can Apple's hash be trusted?](#can-apples-hash-be-trusted) · [What a MATCH proves](#what-a-match-proves) ·
+[For developers](#for-developers-make-your-app-cheap-to-check) · [Open questions](#open-questions)
 
-| App | Result | What it covers |
+## Five apps, five stories
+
+Each of these apps publishes its source, and each tells a different story about checking its iPhone and Apple Watch build.
+A check was possible, but only the hard way: decrypt the App Store copy first, on a jailbroken phone or with a
+key-recovery tool, against Apple's terms, and sometimes with parts left out.
+
+| App | Before | Now |
 |---|---|---|
-| Telegram 13.5, with its Apple Watch app | **MATCH** | 16 executables (Watch app: arm64_32 and arm64), 48,980 encrypted pages; the Watch app's TDLib, shipped prebuilt by a third party, rebuilt from its source too |
-| Signal 8.40 | **MATCH** | 21 executables; the four libraries Signal ships prebuilt (libsignal, RingRTC, WebRTC, MobileCoin) rebuilt from source too |
-| Bitwarden 2026.11.0, with its Apple Watch app | **MATCH** | 13 executables, Watch app and widget in both slices; its Rust SDK rebuilt from source too |
-| Firefox 162.0 | **MATCH** | 21 executables; NSS and NSPR taken as Mozilla publishes them (equal to Mozilla's build artifacts) |
-| MetaMask 8.23.0 | **MATCH** | 9 executables and the JavaScript bundle; **but** three closed libraries inside (Braze, Veriff, Sumsub) that nobody outside can rebuild, and the app can replace its JavaScript after install (rule 12) |
+| <img src="docs/img/telegram.png" width="44" alt=""><br>**Telegram** 13.5 + Apple Watch | An official guide, but only through a jailbroken phone. Its own example of success lists the Watch app and five extensions as "can't be checked currently". | **MATCH.** All 16 executables, the Watch app included. Its prebuilt TDLib rebuilt from source too. [Recipe](https://github.com/niddhogg/telegram-ios-repro) |
+| <img src="docs/img/signal.png" width="44" alt=""><br>**Signal** 8.40 | No official guide for the iPhone app. A community project does check it, starting from decrypted App Store copies. | **MATCH.** All 21 executables. The four libraries Signal ships prebuilt (libsignal, RingRTC, WebRTC, MobileCoin), rebuilt from source too. |
+| <img src="docs/img/bitwarden.png" width="44" alt=""><br>**Bitwarden** 2026.11.0 + Apple Watch | No reproducible-build guide for the iPhone app, and no community check. It does build on public CI and publish the IPA it uploads to Apple. | **MATCH.** All 13 executables, the Watch app included. Its Rust SDK rebuilt from source too. |
+| <img src="docs/img/firefox.png" width="44" alt=""><br>**Firefox** 162.0 | No reproducible-build guide for the iPhone app, and no community check. Mozilla does keep the IPA it uploads to Apple public. | **MATCH.** All 21 executables. NSS and NSPR taken as Mozilla publishes them. |
+| <img src="docs/img/metamask.png" width="44" alt=""><br>**MetaMask** 8.23.0 | No guide for the iPhone app. [WalletScrutiny](https://walletscrutiny.com/iphone/io.metamask.MetaMask/), the project that checks wallets against their source, says it plainly: "Several years passed. Nobody could reproduce any iPhone app." | **MATCH.** All 9 executables and the JavaScript. Three closed SDKs inside cannot be rebuilt: Braze, Veriff, Sumsub. |
 
-Every executable compared page by page, every other file byte for byte, asset catalogs by content (rules 6, 13 to 15
-explain the few images a build machine renders differently). Recipes: [telegram-ios-repro](../telegram-ios-repro); the
-other four are not published yet.
+Telegram for Mac 13.3.0 matched too, both [from the Mac App Store](https://github.com/niddhogg/telegram-macos-appstore-repro) and
+[from Telegram's site](https://github.com/niddhogg/telegram-macos-direct-repro), with one reservation: six of its core files are not in the public
+source, so we reconstructed them. The recipes for the other four iPhone apps are being prepared.
+Sources for "before" read 2026-12-10 to 2026-12-13; corrections welcome.
 
-**Does it catch a change?** One number changed in Telegram's source (`granularity * 1.1` to `1.2` in SwiftSignalKit, a
-framework the App Store encrypts), rebuilt, checked against the App Store copy: **NO MATCH**, one of its 52 encrypted
-pages no longer matches Apple's hash. The same rebuild without the change: **MATCH**.
-[examples/telegram-ios-13.5/controls](examples/telegram-ios-13.5/controls)
+**One number in the source, and the check fails.** A check that never fails proves nothing. So we changed one number in
+Telegram for iPhone's source, in a framework the App Store encrypts (`granularity * 1.1` to `1.2` in SwiftSignalKit), rebuilt,
+and checked the real App Store copy against it: **NO MATCH**, an encrypted page no longer matches Apple's hash. The same
+rebuild without the change: **MATCH**. [Outputs](examples/telegram-ios-13.5/controls)
 
-## Can Apple's hash be trusted?
-
-Apple does not document this table. So we tested it, from three sides:
-
-1. **Apple's own source.** The XNU kernel and Apple's code-signing library declare the field (CodeDirectory version
-   0x20500, `preEncryptOffset`, "offset of pre-encrypt hash slots") and compare a page with it exactly as this tool does.
-2. **100+ popular iPhone apps, 26 of them with an Apple Watch app.** On all of them Apple's signature verifies to the
-   Apple Root CA on every executable, and the table matches every page that is not encrypted: **1,179,201 of 1,179,201**. 22 of them are also
-   offered on Apple Silicon Macs, where the copy is plain except at most one page per executable, so there the iPhone
-   table can be checked against the real code: **564,934 of 564,934 pages match**, across all architectures.
-3. **A developer trying to cheat.** On a test app we published on the App Store and in TestFlight, we uploaded builds
-   with a lying table:
-   - lying hashes in the main binary: Apple **recomputed** them from the uploaded code (App Store release);
-   - lying hashes in frameworks, on every page or mixed, with one or two hash tables: **recomputed**, already at
-     TestFlight processing, before review;
-   - code outside a proper bundle (a dylib at the app root, a bare dylib in `Frameworks/`, a Mach-O in a `.bundle`):
-     **rejected** before the store (ITMS-90171, ITMS-90426, ITMS-90166);
-   - lying hashes in the Apple Watch app, both slices, and its complication: **recomputed**;
-   - false encryption header fields: **rejected** at validation.
-
-So the developer cannot put a false hash, or loose code, past Apple. What does pass Apple untouched is resources
-(`Info.plist` keys, strings, data files), and those the tool compares byte for byte anyway.
-Every attempt, how the false table was made, and what Apple did with each: [docs/apple-recomputes.md](docs/apple-recomputes.md).
+On Telegram for Mac two more planted changes, one word and one line, gave NO MATCH too.
+[Outputs](examples/telegram-macos-13.3.0/controls)
 
 ## How it works
 
-How much the App Store encrypts depends on the copy:
+**The code is public, the build is the developer's word.** Anyone can read published source, but nobody installs it: people
+install a binary from the App Store, and nothing ties that binary to the source. A developer under pressure, an insider or
+a compromised build server could ship something else, and readers of the code would never know. The way to find out is to
+rebuild the app from the source and compare.
 
-| Copy | Encrypted | Give the tool |
+<p align="center"><img src="docs/img/problem.svg" alt="Published source, the developer&#39;s build, the App Store, your device. Is the app in the App Store built from that source?"></p>
+
+**Why it was so hard.** The copy people install has its code encrypted with Apple's FairPlay; a build from source is plain.
+Encrypted and plain bytes cannot be compared.
+
+<p align="center"><img src="docs/img/no-comparison.svg" width="420" alt="Encrypted pages of the App Store copy and plain pages of a build from source: no comparison"></p>
+
+**The answer was already in Apple's signature.** Every App Store executable carries Apple's signature, and inside it a
+table of hashes, one per 4 KB page. Next to it, since version 0x20500 of that structure (the CodeDirectory), there is a
+**second** table: the SHA-256 of every page **before** encryption. So a build from source can be compared page by page:
+plain pages byte for byte, encrypted pages by that hash. Nothing is decrypted.
+
+<p align="center"><img src="docs/img/how-it-works.svg" alt="Apple&#39;s signature holds two tables: hashes of the encrypted pages and hashes of the same pages before encryption. The hashes of a build from source equal the second one: MATCH"></p>
+
+The values in the picture are illustrative.
+
+The tool, in pure Python:
+
+1. verifies Apple's signature itself, up to the pinned Apple Root CA, and that it covers the table;
+2. compares every page of code and the entitlements, then, as a bonus, the resources (below);
+3. allows only a closed list of differences the App Store or Xcode makes, each by a fixed rule (`./reproducible-ipa --rules`).
+   Anything else is `NO MATCH`, with every reason.
+
+Details and every rule: [docs/how-it-works.md](docs/how-it-works.md).
+
+### What matters most: the code
+
+| | What | How it is checked | Weight |
+|---|---|---|---|
+| 1 | **Code**: every page of every executable, the Watch app included | by the hashes in Apple's signature | **The main check.** This is what the tool is for |
+| 2 | **Other files**: texts, settings, data | byte for byte | A bonus. Apple's page hashes do not cover these files |
+| 3 | **Images and asset catalogs** (`.car`) | by content, some within a tolerance (rules 6, 13 to 15) | A bonus, **experimental** |
+
+**Why images are experimental.** Xcode draws some of them anew on every build, and another Mac draws them slightly
+differently. The tool has to read Apple's undocumented image formats and judge whether a difference is only that. These
+rules are new and were measured on few apps, so they can be wrong either way: refuse a harmless image, or miss a faint
+change. An image is not code. A `NO MATCH` whose only reasons are images says nothing against the code: the output lists
+every executable on its own.
+
+**One exception: code shipped as a file.** React Native apps such as MetaMask keep their JavaScript in an ordinary file
+(`main.jsbundle`). There the byte-for-byte comparison of row 2 is part of the main check, not a bonus.
+
+| | Decrypting the copy (the old way) | Reproducible IPA |
 |---|---|---|
-| iPhone app downloaded with [ipatool](https://github.com/majd/ipatool) | the code of every executable, frameworks and the Watch app included | the bundle id (downloaded for you) or the `.ipa` |
-| iPhone app installed on an Apple Silicon Mac | at most one 4 KB page per executable (the main one, some frameworks and extensions); 92 of 816,668 pages in the 32 copies we measured | `/Applications/NAME.app` (if the developer offers the app on Macs) |
+| You need | a jailbroken phone, or a Mac and a decryption tool | any computer with Python; an Apple Account for downloading |
+| DRM and the phone | removes Apple's encryption, against Apple's terms; a jailbreak weakens the phone | nothing decrypted, the phone untouched |
+| What is compared | the decrypted files; Telegram's guide lists its extensions and Watch app as not checked | every file byte for byte, every code page by Apple's signed hashes, asset catalogs by content |
+| Platforms | iPhone | iPhone, Apple Watch, Mac App Store, Mac apps from the developer's site |
+| Apple Watch apps | left unchecked (Telegram's guide) | checked, inside the iPhone app, both architectures |
+| The copy on your own phone | yes, if the phone is jailbroken; tools without a jailbreak work on a downloaded copy | no: the copy the App Store serves. On a Mac, yes: the iPhone app you installed |
 
-(Mac apps are not encrypted at all; the tool compares them byte for byte too. Telegram for Mac matched that way, from
-the Mac App Store and from Telegram's site: [docs/telegram-findings.md](docs/telegram-findings.md).)
-
-The tool verifies Apple's signature itself, in pure Python (chain to the pinned Apple Root CA, the App Store marker, the
-RSA signatures, the signed CodeDirectory), compares entitlements, and allows only a closed list of differences the App
-Store makes, each by a fixed rule: re-signing fields, `BuildMachineOSBuild`, `LC_UUID`, one random linker choice of GOT
-slot, build-time stamps in App Intents files, icons actool renders at build time (pixels within 4/255), images actool
-derives from PDFs. Anything else is `NO MATCH`. `./reproducible-ipa --rules` prints the list; details:
-[docs/how-it-works.md](docs/how-it-works.md).
+We found no earlier check against source without decryption, no checked Apple Watch app, and no Mac App Store app checked
+byte for byte. "Not found" is not "never
+done"; corrections welcome. The community check of Signal
+([commandersaki/signal-ios-build-verification](https://github.com/commandersaki/signal-ios-build-verification)) is a good
+model for planted changes and cross-checks with Apple's tools; we adopted both.
 
 ## Check it yourself
 
-Python 3.8 or newer, standard library only, read-only on its inputs. macOS and Linux; Windows not tested yet.
+Python 3.8 or newer, standard library only; the tool only reads its inputs. Tested on macOS and Linux, not yet on Windows.
 
 ```
-# the App Store copy against your own build from source
+git clone https://github.com/niddhogg/reproducible-ipa && cd reproducible-ipa
+
+# the App Store copy of Telegram 13.5 against your own build from source
 ./reproducible-ipa ph.telegra.Telegraph my-build.ipa --version-id 896515099
 
-# against a published manifest instead of a build (a minute, no rebuild)
+# no time to rebuild: against our published manifest
 ./reproducible-ipa ph.telegra.Telegraph examples/telegram-ios-13.5/manifest.json --version-id 896515099
 
-# a copy you already have: an .ipa, or the iPhone app installed on your Mac
-./reproducible-ipa Telegram.ipa my-build.ipa
-./reproducible-ipa /Applications/Telegram.app my-build.ipa
+# a copy you already have: an .ipa, or an app installed on your Mac
+./reproducible-ipa Signal.ipa my-build.ipa
+./reproducible-ipa /Applications/NAME.app my-build.ipa
 ```
 
-The first argument is the App Store copy: a bundle id or App Store id (downloaded with ipatool, which you log in to
-with your own Apple Account; `--version-id` picks an older version), an `.ipa`, or an installed app. The second is the
-reference: your build from source (`.ipa` or `.app`), or its manifest (`.json`).
+- **First argument, the App Store copy:** a bundle id or App Store id (downloaded with
+  [ipatool](https://github.com/majd/ipatool) and your own Apple Account; `--version-id` picks an older version), an `.ipa`, or
+  an app installed on your Mac.
+- **Second argument, the reference:** your build from source (`.ipa` or `.app`), or a published manifest (`.json`).
+- **Your build's signature does not matter.** Signed for development, or by another team: it passes, with the differences
+  the profile makes named in a note. Not signed at all: give `--entitlements EXECUTABLE=FILE --team TEAMID`, or the note says
+  entitlements were not checked. `--strict` allows none of the differences a note explains.
+- **Exit code:** 0 `MATCH`, 1 `NO MATCH`, 2 the check could not be made.
 
-**Your build's signature does not matter.** The App Store re-signs everything anyway. A build signed for development, or
-by another team, passes, with the differences its profile makes named in a note. An unsigned build has no entitlements
-to compare: give the project's files with `--entitlements EXECUTABLE=FILE --team TEAMID`, or the note says they were not
-checked. `--strict` turns every note into a failure.
+**About ipatool.** It is not Apple's software, and [Apple's terms](https://www.apple.com/legal/internet-services/itunes/us/terms.html)
+allow access to the store only with Apple's. It signs in with your Apple Account and adds the (free) app to your purchases.
+If you would rather not use it, give the tool a copy that macOS installed (`/Applications/NAME.app`). The check itself
+never talks to Apple.
 
-**Manifests.** A manifest is the fingerprint of a build: one JSON file with the SHA-256 of every file and every 4 KB code
-page, the entitlements and the asset catalogs' contents. It is what a developer publishes with a release, so users can
-check without rebuilding, and it keeps build secrets out (`--private-plist-key` hashes API keys together):
+**A manifest** is the fingerprint of a build: one JSON file with the hash of every file and every page of code. Build secrets
+stay out of it (`--private-plist-key`). Whoever checks against a manifest relies on the one who made it; whoever rebuilds
+relies only on Apple.
 
 ```
 ./reproducible-ipa manifest my-build.ipa -o manifest.json --source "owner/repo@commit"
 ```
 
-Three levels of trust: check against a published manifest (you trust whoever built it); rebuild with the recipe and
-check against your own build (you trust nobody but Apple); as a developer, publish a manifest with every release.
-A release nobody has rebuilt yet: [docs/checking-a-new-release.md](docs/checking-a-new-release.md).
+What is inside, in short (Telegram for iPhone 13.5):
+
+```
+"version": "13.5", "build": "37946",
+"source": "Telegram-iOS release-13.5 (4334a025...)",
+"files": {
+  "Info.plist": {"sha256": "f7c98d4b...", "size": 6199},
+  "Frameworks/TelegramUIFramework.framework/...": {"slices": {"arm64": {"pages": [ 30,235 page hashes ]}}},
+  ... 947 files
+```
+
+**Quick, or trusting only Apple.** A check against a published manifest takes about a minute, but you rely on whoever made
+it. A rebuild with the recipe takes hours and makes your own manifest; then you rely on nobody but Apple.
+
+**The tool checks itself, too:** `python3 tests/test_reproducible_ipa.py` builds and signs a tiny app and attacks it: forged
+certificates, hidden slices, doubled archive entries, manifests with gaps. Each attack must end without a `MATCH`.
+
+A release that has no manifest yet: [docs/checking-a-new-release.md](docs/checking-a-new-release.md).
+
+## Can Apple's hash be trusted?
+
+Apple does not describe the pre-encryption table in its developer documentation. Three things establish it:
+
+1. **Apple's own source.** The iOS and macOS kernel
+   [declares the field](https://github.com/apple-oss-distributions/xnu/blob/xnu-12377.121.6/osfmk/kern/cs_blobs.h#L251).
+   Apple's code-signing library names it
+   ["pre-encrypt hash slots"](https://github.com/apple-oss-distributions/Security/blob/Security-61901.120.67/OSX/libsecurity_codesigning/lib/codedirectory.h#L216)
+   and has [a check](https://github.com/apple-oss-distributions/Security/blob/Security-61901.120.67/OSX/libsecurity_codesigning/lib/StaticCode.cpp#L1325)
+   that hashes every page and compares it with this table. This tool makes the same comparison.
+2. **Over a million pages, no mismatch.** On 100+ popular iPhone apps, 26 of them with an Apple Watch app, Apple's signature
+   verifies and the table matches every page that is not encrypted: 1,179,201 of 1,179,201. 22 of these apps are also offered
+   on Macs, where almost nothing is encrypted: there the table matched the real code on 564,934 of 564,934 pages.
+3. **We played a developer trying to cheat it.** We made a test app, published it on the App Store and in TestFlight, and
+   uploaded builds whose table lies about their own code:
+
+| What the developer tried | What Apple did |
+|---|---|
+| A false table in the main binary | **recomputed** from the uploaded code |
+| False tables in frameworks: every page, mixed, two hash tables at once | **recomputed**, already at TestFlight processing, before App Review |
+| False tables in the Apple Watch app and its complication | **recomputed** |
+| Code outside a proper bundle: at the app root, bare in `Frameworks/`, inside a `.bundle` | **rejected** (ITMS-90171, ITMS-90426, ITMS-90166) |
+| No encryption fields, or false ones (already encrypted, empty, shifted) | **rejected** (ITMS-90125, ITMS-90180) |
+| One byte changed in an app icon | **rejected** (ITMS-90013): Apple decodes every image |
+| A 16 KB page size in the table | cannot be made: `codesign` sets 4 KB for iPhone code, and editing the field breaks Apple's signature |
+| Changed resources: `Info.plist` keys, strings, data files | kept as uploaded; this tool compares them byte for byte, so each is a `NO MATCH` |
+
+So a developer cannot put a false hash, or loose code, past Apple. Every attempt and how it was made:
+[docs/apple-recomputes.md](docs/apple-recomputes.md).
 
 ## What a MATCH proves
 
-A MATCH proves that **the developer shipped exactly the build the published source produces.** It does not prove that
-the source is safe (that is an audit), anything about the developer's servers, or code the app downloads after install
-(rule 12 names the update mechanisms it finds).
+**Trust Apple, verify the developer.**
 
-Two parties could put code on your phone that is not the published source:
+<p align="center"><img src="docs/img/trust.svg" alt="Apple is trusted: it controls the hardware, the operating system and delivery, and could give one person another app or another iOS. The developer is verified: a MATCH shows that the app in the App Store is exactly the build the published source produces."></p>
 
-- **The developer:** under pressure, through an insider, or a compromised build server. For a given version the App
-  Store serves the one build the developer uploaded, and the check shows whether that build is what the source
-  produces. That is where most of the risk is, and it is the part that can be verified.
-- **Apple:** it controls the hardware, the system and the delivery, and could give one person a different app or a
-  different iOS. Nothing that runs on Apple's hardware rules that out, a decrypted copy on a jailbroken phone included:
-  it is read through the same system.
+A MATCH does not say the source is safe (that is an audit), nor anything about the developer's servers, nor about code the
+app downloads later, as MetaMask can (the tool names the update mechanisms it finds). Five apps matched at the versions
+above; the next release needs its own check.
 
-So decryption adds nothing against the developer that the pre-encryption hashes do not already give, and nothing one
-could rely on against Apple. This tool takes the position every app on Apple's platforms is in anyway: **trust Apple,
-verify the developer.**
+**One more check, if you have a Mac.** Without a jailbreak, iOS does not let you read an installed app. macOS does: install the
+iPhone app on an Apple Silicon Mac, if its developer offers it there (Telegram and Signal do not), and Apple encrypts at most
+one 4 KB page per executable. The rest is compared byte for byte, on the copy you installed.
 
-**What Apple could add.** Show the installed app's code hash (one CDHash per executable covers every page; iOS checks it
-at every launch but shows it to no one); keep a public transparency log of every App Store build, as Apple already does
-for [Private Cloud Compute](https://security.apple.com/documentation/private-cloud-compute/); let developers name the
-source commit and manifest of each release on its App Store page.
+<p align="center"><img src="docs/img/encrypted-share.svg" alt="How much of the code Apple encrypts: iPhone app from the App Store 79.3%, the same app on a Mac 0.01%, Mac app 0%"></p>
 
-## What is new here
+First two rows: the same 22 popular apps, 585,315 code pages, 75 of them encrypted on the Mac.
 
-| | This tool | Decrypting the copy (Telegram's guide, the Signal for iOS check, BarbossHack) |
-|---|---|---|
-| Needs | any computer with Python; an Apple Account for ipatool | a jailbroken phone, or a Mac and a tool that recovers FairPlay keys |
-| DRM and the phone | nothing decrypted, the phone untouched | removes Apple's encryption, against Apple's terms |
-| What is compared | every file, asset catalogs by content, encrypted pages by Apple's signed hashes | the decrypted files; Telegram's guide leaves its app extensions and Watch app unchecked |
-| Apple Watch apps | checked (inside the iPhone app) | not checked in Telegram's guide |
+**Why not decrypt anyway.** Decrypting the App Store copy answers the same question by another route: it compares plain bytes
+instead of their hashes. Against the developer it adds nothing, and it is no more independent of Apple, whose system does
+the decrypting. What is really running on one particular phone is another question: on a current iPhone you have to take its
+own iOS's word for it.
 
-We found no earlier check against source without decryption and no earlier check of an Apple Watch app. "Not found" is
-not "never done"; corrections welcome. The Signal for iOS check (commandersaki/signal-ios-build-verification) works
-with decrypted copies; its planted-change controls and cross-checks with Apple's tools are a good model, and we adopted
-both.
+**What Apple could add.** Checking the copy on the iPhone itself is something only Apple can open up, and it already has the
+pieces:
+
+1. **Show the installed app's code hash.** Apple's signature is chained, so one hash per executable (the CDHash) covers every
+   page. iOS checks it at every launch but shows it to no one. If the phone reported it, signed by the device, anyone could
+   compare it with a published manifest.
+2. **A public log of every App Store build.** An append-only log of each release's code hashes would prove that everyone got
+   the same build. Apple already runs one for
+   [Private Cloud Compute](https://security.apple.com/documentation/private-cloud-compute/), Google runs one for
+   [Pixel firmware](https://developers.google.com/android/binary_transparency/overview).
+3. **Source and manifest in the listing.** Let developers name the source commit and the manifest of each release on its App
+   Store page, so checking an app takes one click instead of a project like this one.
+
+**If you cannot trust the platform vendor,** you need another platform, for example GrapheneOS on a Pixel, whose hardware
+attestation reports the running system to an outside verifier. It still trusts the hardware and its firmware, but its
+operating system is open and the same image for everyone.
 
 ## For developers: make your app cheap to check
 
 1. Publish the source of each release, every submodule included, no later than the release.
-2. Pin every tool and build at a fixed path; no stale caches; set `SOURCE_DATE_EPOCH`; sort anything emitted in hash order.
+2. Pin every tool, build at a fixed path, no stale caches, set `SOURCE_DATE_EPOCH`, sort whatever a tool writes in hash order.
 3. Build twice and compare.
-4. Publish a manifest per release (`reproducible-ipa manifest`).
-5. Ship app icons as finished images where you can; avoid closed binary SDKs, or say which ones you ship.
+4. Publish a manifest with every release (`reproducible-ipa manifest`).
+5. Avoid closed binary SDKs, or say which ones you ship. Ship app icons as finished images where you can.
 
-What it took for Telegram (a core commit missing from GitHub, a compiler that varies run to run, two toolchains):
-[docs/telegram-findings.md](docs/telegram-findings.md). More: [docs/for-developers.md](docs/for-developers.md).
+More: [docs/for-developers.md](docs/for-developers.md). What it took for Telegram:
+[docs/telegram-findings.md](docs/telegram-findings.md).
 
 ## Open questions
 
-- Apple does not document the pre-encryption table and could change it; the developer-cheating test above has to be
-  repeated from time to time (it needs no App Review: TestFlight on a Mac is enough).
-- Encrypted Apple Watch code is checked only through Apple's hash: Watch apps have no Mac copy to compare with.
-- Watch-only apps (no iPhone app) are not handled yet.
-- Images a build machine renders differently (icons, PDF-derived bitmaps) are compared within a tolerance (rules 6,
-  13 to 15); an invisible watermark inside that tolerance would pass.
+- Apple does not document the pre-encryption table and could change it, so the cheating test has to be repeated. It needs no
+  App Review: a TestFlight build installed on a Mac is enough.
+- Apps that exist only for Apple Watch, without an iPhone app, are not handled yet.
+- The image check is experimental. Images a build machine renders differently (icons, pictures made from PDFs) are compared
+  within a tolerance (rules 6, 13 to 15): an invisible watermark inside it would pass, and rule 14 can miss detail thinner
+  than about 4 to 6 source pixels, such as a line of thin text.
 
-## The same story as a web page
+## Repositories
 
-[docs/index.html](docs/index.html): one page with diagrams, no external scripts or fonts. GitHub Pages: Settings, Pages,
-"Deploy from a branch", branch `main`, folder `/docs`.
+- **reproducible-ipa** (this one): the tool, its docs, the [website](https://reproducible-ipa.com) ([source](docs/index.html))
+- **[telegram-ios-repro](https://github.com/niddhogg/telegram-ios-repro)**: Telegram for iPhone 13.5 with its Apple Watch app, rebuilt from source
+- **[telegram-macos-appstore-repro](https://github.com/niddhogg/telegram-macos-appstore-repro)**, **[telegram-macos-direct-repro](https://github.com/niddhogg/telegram-macos-direct-repro)**:
+  Telegram for Mac 13.3.0, from the Mac App Store and from Telegram's site, rebuilt from source
 
-## Status
-
-Built and tested by Volodymyr Duchenchuk; not affiliated with Apple, Telegram, Signal, Mozilla, Bitwarden or MetaMask.
-Corrections and reports welcome. License: MIT.
-
-## Related repositories
-
-- **reproducible-ipa** (this one): the tool
-- **[telegram-ios-repro](../telegram-ios-repro)**: Telegram for iPhone 13.5 with its Apple Watch app, rebuilt from source: MATCH
-- **[telegram-macos-appstore-repro](../telegram-macos-appstore-repro)**, **[telegram-macos-direct-repro](../telegram-macos-direct-repro)**:
-  Telegram for Mac 13.3.0 (Mac App Store, and Telegram's site), rebuilt from source: MATCH
+Built and tested by Volodymyr Duchenchuk; not affiliated with Apple, Telegram, Signal, Mozilla, Bitwarden or MetaMask. App icons
+belong to their owners and only name the apps. Corrections and reports welcome. License: MIT, with the exceptions in
+[NOTICE](NOTICE).

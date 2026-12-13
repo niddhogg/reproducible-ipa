@@ -1,0 +1,10 @@
+The MIT license (LICENSE) covers the tool, its tests, documents and pictures of our own.
+
+Not under MIT:
+  examples/telegram-macos-13.3.0/controls/*.patch change Telegram for Mac and are under its license, GPL-2.0
+    (LICENSES/GPL-2.0.txt). Telegram's source: https://github.com/TelegramMessenger/telegram-macos
+  examples/telegram-ios-13.5/controls/oneword.patch changes Telegram-iOS (https://github.com/TelegramMessenger/Telegram-iOS),
+    which has no license file; the patch is offered under whatever terms that code has, GPL-2.0 included.
+  docs/img/*.png are the icons of the apps they name and belong to their owners.
+
+Not affiliated with Apple, Telegram, Signal, Mozilla, Bitwarden or MetaMask.

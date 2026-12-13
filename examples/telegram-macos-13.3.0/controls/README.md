@@ -26,7 +26,7 @@ Full outputs: [expected-output/](expected-output). crosscheck.sh, with Apple's t
    telegram-macos-appstore-repro).
 2. Apply one patch to `packages/HiddenChats/Sources/HiddenChats/HiddenChatsVisibility.swift`, recompile that one file for
    arm64 and x86_64 with the exact compiler command of the archive build, and relink `Telegram`.
-3. `reproducible-ipa manifest` of the changed app, then `reproducible-ipa check` of the Mac App Store copy against it.
+3. `reproducible-ipa manifest` of the changed app, then the check of the Mac App Store copy against it.
 
 The baseline runs the same steps without a patch and must give `MATCH`; otherwise a `NO MATCH` of a control could come
 from the rebuild itself rather than from the planted line.

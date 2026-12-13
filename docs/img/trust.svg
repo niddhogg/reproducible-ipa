@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="-6 -6 972 242" width="972" height="242" role="img" aria-label="Apple is trusted, the developer is verified">
+  <title>Apple is trusted, the developer is verified</title>
+  <rect x="-5.5" y="-5.5" width="971" height="241" rx="6" fill="#ffffff" stroke="#d1d9e0"/>
+  <g font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif">
+  <rect x="20" y="20" width="440" height="190" rx="6" fill="#f6f8fa" stroke="#d1d9e0"/>
+  <text x="44" y="56" font-size="16" font-weight="600" fill="#1f2328">Apple: trusted</text>
+  <text x="44" y="84" font-size="13.5" fill="#59636e">controls the hardware, the operating system and delivery.</text>
+  <text x="44" y="106" font-size="13.5" fill="#59636e">It could give one person another app, or another iOS.</text>
+  <text x="44" y="128" font-size="13.5" fill="#59636e">A jailbreak lets experts look for that, but not rule it out:</text>
+  <text x="44" y="150" font-size="13.5" fill="#59636e">they look through the same iOS they are checking.</text>
+  <text x="44" y="186" font-size="13.5" fill="#818b98">Every app on Apple's platforms is in this position.</text>
+  <rect x="500" y="20" width="440" height="190" rx="6" fill="#dafbe1" stroke="#4ac26b"/>
+  <text x="524" y="56" font-size="16" font-weight="600" fill="#1a7f37">The developer: verified</text>
+  <text x="524" y="84" font-size="13.5" fill="#1f2328">under pressure, an insider, a compromised build server:</text>
+  <text x="524" y="106" font-size="13.5" fill="#1f2328">a MATCH shows the shipped build is what the source gives.</text>
+  <text x="524" y="128" font-size="13.5" fill="#1f2328">The shipped app is exactly the build the published</text>
+  <text x="524" y="150" font-size="13.5" fill="#1f2328">source produces.</text>
+  <text x="524" y="186" font-size="13.5" fill="#1f2328">That is where most of the risk is.</text>
+  </g>
+</svg>

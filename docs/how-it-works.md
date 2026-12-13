@@ -1,5 +1,9 @@
 # How it works
 
+The main check is the code: every page of every executable, by the hashes in Apple's signature. Comparing the resources
+is a bonus, and the image part of it (rules 6, 13, 14, 15) is experimental. The exception is code shipped as a file, such
+as the JavaScript of a React Native app: there the byte-for-byte comparison is part of the main check.
+
 ## Apple's signature carries the plain hashes
 
 An App Store app is a set of Mach-O executables (the app, its extensions, its frameworks, a Watch app) plus resources.
@@ -21,9 +25,10 @@ Apple does not describe this table in its developer documentation. Three things 
 1. **Apple's published source.** The XNU kernel declares the field in `osfmk/kern/cs_blobs.h` (CodeDirectory version
    0x20500: `uint32_t preEncryptOffset;`). Apple's code-signing library names it in
    `Security/OSX/libsecurity_codesigning/lib/codedirectory.h` (`preEncryptOffset; // offset of pre-encrypt hash slots`,
-   `supportsPreEncrypt = 0x20500; // first version to support pre-encrypt hashes`), and its
-   `CodeDirectory::validateSlot(data, length, slot, preEncrypt)` in `codedirectory.cpp` hashes a page and compares it with
-   the pre-encryption slot: the same comparison this tool makes.
+   `supportsPreEncrypt = 0x20500; // first version to support pre-encrypt hashes`), and with the
+   flag `kSecCSValidatePEH` its executable check ([StaticCode.cpp](https://github.com/apple-oss-distributions/Security/blob/Security-61901.120.67/OSX/libsecurity_codesigning/lib/StaticCode.cpp#L1325))
+   hashes every page and compares it with the pre-encryption slots: the same comparison this tool makes. The open kernel
+   source only declares the field; we found nothing there that reads it.
 2. **Measurement.** For every encrypted page we checked, the SHA-256 of our page from source equals its entry: 26,733
    encrypted pages of Telegram's TelegramUI alone, about 15,000 of its Watch app, all pages of the other apps we tried.
    A chance match of one 256-bit hash is out of the question; tens of thousands in a row leave one explanation: the
@@ -43,8 +48,8 @@ Measured on real App Store copies:
 | Copy | Encrypted |
 |---|---|
 | A native Mac App Store app | nothing (only re-signed) |
-| An iPhone app installed on an Apple Silicon Mac | one 4 KB page of the main executable, the page holding the entry point; no framework |
-| An iPhone app downloaded with ipatool | the code pages of every executable, frameworks included |
+| An iPhone app installed on an Apple Silicon Mac | at most one 4 KB page per executable (22 popular apps: 75 pages of 585,315) |
+| An iPhone app downloaded with ipatool | the code pages of every executable, frameworks included (the same 22 apps: 79.3% of the pages) |
 
 The check is the same for all; only the share of pages compared by hash changes.
 
@@ -67,7 +72,7 @@ Each is allowed only by a fixed rule; anything else is `NO MATCH` (`reproducible
 | bitmaps actool rasterizes from such a PDF page (one JPEG image) | the same decoder difference, plus resampling | every pixel within what the source pixels under it can give (rule 14, below; needs `--source-root`; fails with `--strict`) |
 | bitmaps actool rasterizes from vector PDFs, named with `manifest --image-fingerprint` | the build machine anti-aliases shape edges differently | alpha identical, colours identical but in the anti-aliased rim (rule 15, below; fails with `--strict`) |
 | entitlements | Apple drops `get-task-allow`, `beta-reports-active` | everything else identical, in both encodings. A reference build signed for development, or entitlements from a project file, may differ only as the App Store profile makes them: `get-task-allow` dropped, `aps-environment`, `icloud-container-environment`, `appattest-environment` development to production, and another team's id; each named in a note (rule 8; fails with `--strict`) |
-| `SC_Info/`, `_CodeSignature/CodeResources`, `_MASReceipt/`, `embedded.mobileprovision`, `embedded.provisionprofile` | DRM, signing, the Mac App Store receipt | not code; not compared |
+| the DRM files in `SC_Info/`, the signature files in `_CodeSignature/`, the Mac App Store receipt, `embedded.mobileprovision`, `embedded.provisionprofile` | DRM, signing | not compared, by exact file name (rule 7); an executable is never skipped, and any other file in those folders is compared |
 
 **Asset catalogs (rule 6).** An asset catalog is a BOM file of tables: the renditions (every image, PDF, color and data
 asset, for each scale, appearance and size), the asset names that point at them, and a few lookup tables.
@@ -109,7 +114,7 @@ candidates (an API id is a small number) could still be recovered from its hash 
 them (an API hash) makes the whole entry impossible to reverse.
 
 Every executable must carry Apple's App Store signature, verified in pure Python: certificate chain to the pinned Apple
-Root CA, Apple's store marker on the leaf certificate, the RSA signatures, and the signed CodeDirectory with the
+Root CA, every issuer in it a certificate that may issue certificates (a developer's own may not), Apple's store marker on the leaf certificate, the RSA signatures, and the signed CodeDirectory with the
 pre-encryption hashes. Every architecture slice is checked (arm64, arm64_32 for Apple Watch, x86_64 for Intel Macs).
 
 **Images actool derives from PDFs (rules 13, 14, 15).** actool rewrites every PDF of a catalog through CoreGraphics.
@@ -154,9 +159,9 @@ this is decided by a tolerance against the reference build:
 These bitmaps use CoreUI's compression 11 ("deepmap2", vImage's Deepmap2): tiles of LZFSE (or raw LZVN under 4 KB);
 mode 2 stores an alpha plane, a predictor per row (none, Paeth on luma, left, up, mean) and sign-magnitude residuals of
 lossless YCoCg-R with chroma halved; mode 3 raw pixels; mode 4 a palette; mode 1 raw and untiled; pixel formats gray +
-alpha, RGBA 8-bit and RGBA half float. The pure-Python decoder in `reproducible-ipa` was reverse-engineered from
-vImage and matches Apple's CoreUI byte for byte on every compression-11 rendition of 10 app copies (see wallets-ios
-images/RESULT.md). Bitmaps rasterized from vector PDFs are not fingerprinted by default: decoding all of them in pure
+alpha, RGBA 8-bit and RGBA half float. The pure-Python decoder in `reproducible-ipa` is our own
+implementation of this undocumented format; it matches Apple's CoreUI byte for byte on every compression-11 rendition of
+10 app copies. Bitmaps rasterized from vector PDFs are not fingerprinted by default: decoding all of them in pure
 Python would take tens of minutes for Firefox (705 million pixels); name the ones a check reports.
 
 ## Mac apps

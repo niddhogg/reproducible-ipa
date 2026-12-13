@@ -21,9 +21,9 @@ Where to get the App Store copy
     it decrypts the package Apple encrypts in delivery; installing lets the system do that.)
 
 Every difference the App Store makes is allowed only by a fixed rule (see RULES below); anything else is NO MATCH.
-Python 3.8+, standard library only. Read-only on the inputs.
+Exit code: 0 MATCH, 1 NO MATCH, 2 the check could not be made. Python 3.8+, standard library only. Read-only on the inputs.
 """
-import argparse, base64, hashlib, json, os, plistlib, re, shutil, struct, subprocess, sys, tempfile, zipfile, zlib
+import argparse, base64, hashlib, json, os, plistlib, re, shutil, struct, subprocess, sys, tempfile, unicodedata, zipfile, zlib
 
 FORMAT = 'ios-build-manifest/1'
 PAGE = 4096
@@ -32,7 +32,8 @@ RULES = """Allowed differences (each checked, nothing else is):
   1. Mach-O header: LC_ENCRYPTION_INFO(_64) cryptid/cryptsize (Apple encrypts code), LC_CODE_SIGNATURE size and
      __LINKEDIT size (Apple re-signs). The bytes before the signature are otherwise identical. Every architecture
      slice of a universal file is checked (arm64, and arm64_32 for Apple Watch); the universal header must list the
-     same slices with the same alignment, only their offsets and sizes may move, and no bytes may sit outside them.
+     same slices with the same alignment, only their offsets and sizes may move, and no bytes may sit outside them
+     or after the signature.
   2. Encrypted pages (one page in the Mac variant, most of the code in the iPhone .ipa): compared by hash with
      Apple's pre-encrypt hash table in Apple's signature.
   3. Code that loads a pointer from the GOT may use another GOT slot if both slots bind the SAME symbol (the linker
@@ -50,10 +51,13 @@ RULES = """Allowed differences (each checked, nothing else is):
      the build machine's rendering noise, at most 4/255 in the mean of any channel over a 64x64 grid of blocks; an
      asset name may point at another part of the same rendered icon. The same pixel rule covers an app icon PNG
      (<icon><W>x<H>[@Nx][~ipad].png, Xcode-crushed) whose <icon> is rendered in the catalog next to it; every other PNG
-     and everything else in a catalog is exact, but for images derived from PDFs (rules 13-15). --strict allows only the
+     and everything else in a catalog is exact, but for images derived from PDFs (rules 13-15). Only the means of the
+     blocks are compared: a fine pattern inside one block that keeps its mean is not seen. --strict allows only the
      random name: pixel noise and moved names fail.
-  7. Not compared: Apple's DRM files (SC_Info/), _CodeSignature/CodeResources, the Mac App Store receipt (_MASReceipt/),
-     embedded.mobileprovision and embedded.provisionprofile at any level.
+  7. Not compared, by exact file name: Apple's DRM files (SC_Info/*.sinf, .supf, .supp, .supx, Manifest.plist), the
+     signature files in _CodeSignature/ (CodeResources and the like), the Mac App Store receipt, the notarization
+     ticket (Contents/CodeResources), embedded.mobileprovision and embedded.provisionprofile. An executable is never
+     skipped, whatever its name; any other file in those folders is compared.
   8. Entitlements (what each executable may do: keychain and app groups, iCloud, push, ...) must equal the reference build's.
      Apple only drops get-task-allow (false) and beta-reports-active (TestFlight). From a project's .entitlements file
      (--entitlements, --team) iPhone apps get the app and team identifiers added; Mac App Store apps do not. Both copies in the signature (XML,
@@ -65,8 +69,7 @@ RULES = """Allowed differences (each checked, nothing else is):
      build signed by another team is compared with its team id replaced by the App Store copy's. Each such difference
      is named in a note; --strict fails on them.
   9. Symbolic links (Mac frameworks: Versions/Current, the framework's own binary, Resources): the same links, pointing
-     at the same targets, as in the reference build; nothing else is allowed. A manifest without links leaves them NOT
-     CHECKED with a note; fails with --strict.
+     at the same targets, as in the reference build; nothing else is allowed.
  10. App Intents phrase index (*.lproj/nlu.appintents/nlu.lzfse): Xcode writes the build time into it. Decompressed,
      only that one field may differ (a FlatBuffer: root table field 1, its field 1, a 64-bit Unix time from 2020 to
      2100), and only to another such time at the same place; every other byte is exact. Fails with --strict.
@@ -141,8 +144,26 @@ LC_NAMES = {0x19: 'LC_SEGMENT_64', 0x2C: 'LC_ENCRYPTION_INFO_64', 0x1: 'LC_SEGME
             0xE: 'LC_LOAD_DYLINKER', 0x2A: 'LC_SOURCE_VERSION', 0xD: 'LC_ID_DYLIB', 0x80000022: 'LC_DYLD_INFO_ONLY'}
 
 
+def esc(x):
+    """Text from the app or the manifest, safe for a terminal: control, bidirectional and other invisible characters
+    are shown as \\x.. escapes, so a file name cannot clear the screen or print a MATCH of its own."""
+    return ''.join(c if c.isprintable() else c.encode('unicode_escape').decode() if ord(c) < 0xd800 or ord(c) > 0xdfff
+                   else f'\\u{ord(c):x}' for c in str(x))
+
+
 def die(msg):
-    print(f'error: {msg}', file=sys.stderr); sys.exit(2)
+    print(f'error: {esc(msg)}', file=sys.stderr); sys.exit(2)
+
+
+class _UniqueDict(dict):
+    def __setitem__(self, k, v):
+        if k in self: raise ValueError(f'duplicate key {k!r} in a property list')
+        super().__setitem__(k, v)
+
+
+def load_plist(data):
+    """A property list whose dictionaries name no key twice: readers disagree about which of the two values counts."""
+    return plistlib.loads(data, dict_type=_UniqueDict)
 
 
 def sha(b):
@@ -155,13 +176,19 @@ THIN_MAGIC = (b'\xcf\xfa\xed\xfe', b'\xce\xfa\xed\xfe')          # 64-bit, 32-bi
 FAT_MAGIC = (b'\xca\xfe\xba\xbe', b'\xca\xfe\xba\xbf')
 
 
+MAX_ARCHITECTURES = 30          # a Java .class file has the magic of a universal file, and its version (45+) where the count is
+
+
 def is_macho(head):
-    return head[:4] in THIN_MAGIC + FAT_MAGIC
+    """head: at least the first 8 bytes."""
+    return head[:4] in THIN_MAGIC or (head[:4] in FAT_MAGIC and int.from_bytes(head[4:8], 'big') <= MAX_ARCHITECTURES)
 
 
 def cpu_name(cpu, sub):
-    return {0x100000c: 'arm64e' if sub & 0xff == 2 else 'arm64', 0x200000c: 'arm64_32', 0x1000007: 'x86_64',
-            0xc: 'armv7', 7: 'i386'}.get(cpu, f'cpu{cpu:x}.{sub & 0xff:x}')
+    """One name per CPU type AND subtype: a system picks the slice by both."""
+    sub &= 0xffffff                                          # the top byte holds capability bits (LIB64, pointer authentication)
+    return {(0x100000c, 0): 'arm64', (0x100000c, 2): 'arm64e', (0x200000c, 1): 'arm64_32', (0x1000007, 3): 'x86_64',
+            (0xc, 9): 'armv7', (7, 3): 'i386'}.get((cpu, sub), f'cpu{cpu:x}.{sub:x}')
 
 
 def fat_layout(d):
@@ -176,17 +203,21 @@ def fat_layout(d):
 
 
 def slices(d):
-    """{name: bytes} for every architecture in a Mach-O file, thin or universal. Every slice is checked."""
+    """{name: bytes} for every architecture in a Mach-O file, thin or universal. Every slice is checked; a file whose
+    slices share a name, or whose table names another CPU than the slice itself, is refused."""
     lay = fat_layout(d)
     if lay is None:
         if d[:4] not in THIN_MAGIC: return {}
         cpu, sub = struct.unpack('<2I', d[4:12])
         return {cpu_name(cpu, sub): d}
-    return {name: d[off:off + size] for name, off, size, _ in lay}
-
-
-def arm64_slice(d):
-    return slices(d).get('arm64')
+    out = {}
+    for name, off, size, _ in lay:
+        b = d[off:off + size]
+        if name in out: raise ValueError(f'two {name} slices in one file')
+        if b[:4] not in THIN_MAGIC or cpu_name(*struct.unpack('<2I', b[4:12])) != name:
+            raise ValueError(f'the {name} slice is not {name} code')
+        out[name] = b
+    return out
 
 
 class MachO:
@@ -227,6 +258,7 @@ class MachO:
         self.ptr = 8 if self.is64 else 4                      # GOT slot size
         self.ldr_op = 0xf9400000 if self.is64 else 0xb9400000 # ldr Xt|Wt, [Xn, #imm] (unsigned offset)
         self._dups = self._tpairs = None
+        self.store = None                                     # whose signature apple_signature() found valid
 
     def fo(self, vm):
         for name, va, vs, f in self.segs:
@@ -287,13 +319,18 @@ class MachO:
                 size = {1: 4, 2: 8, 3: 16}.get(ifmt)
                 for i in range(cnt if size else 0):
                     e = h[imp + i*size: imp + (i+1)*size]
-                    no = struct.unpack('<I', e[4:8])[0] if ifmt == 3 else struct.unpack('<I', e[:4])[0] >> 9
-                    self._imports.append(h[sym + no:h.index(b'\0', sym + no)].decode(errors='replace'))
+                    if ifmt == 3: lib, no = struct.unpack('<H', e[:2])[0], struct.unpack('<I', e[4:8])[0]
+                    else: v = struct.unpack('<I', e[:4])[0]; lib, no = v & 0xff, v >> 9
+                    self._imports.append((h[sym + no:h.index(b'\0', sym + no)].decode(errors='replace'), lib))
+                # a name imported from two libraries is two symbols: say which library
+                libs = {}
+                for name, lib in self._imports: libs.setdefault(name, set()).add(lib)
+                self._imports = [name if len(libs[name]) == 1 else f'{name}@{lib}' for name, lib in self._imports]
         return self._imports
 
     def slot_token(self, slot_vm):
         o = self.fo(slot_vm)
-        if o is None: return f'unmapped:{slot_vm:x}'
+        if o is None or o + self.ptr > len(self.raw): return f'unmapped:{slot_vm:x}'     # e.g. an encrypted stub read as code
         if not self.is64:                                     # DYLD_CHAINED_PTR_32 (arm64_32, Apple Watch)
             v = struct.unpack('<I', self.raw[o:o+4])[0]
             if v >> 31:
@@ -399,7 +436,9 @@ class MachO:
         return bytes(b)
 
     def normalized(self):
-        """The code bytes with each stub's GOT reference replaced by a token of the symbol the GOT slot binds (rule 3)."""
+        """The code bytes with each stub's GOT reference replaced by a token of the symbol the GOT slot binds (rule 3).
+        Only the pair the linker writes is replaced, adrp x16 ; ldr x16|w16, [x16, #slot]: with any other register the
+        bytes stay as they are, and the page differs."""
         b = bytearray(self.raw[:self.code_limit])
         if not self.fixups: return bytes(b)
         for name, size_each, pair in (('__TEXT.__stubs', 12, 0), ('__TEXT.__objc_stubs', 32, 8)):
@@ -410,7 +449,7 @@ class MachO:
                 o = fo + k*size_each + pair; pc = addr + k*size_each + pair
                 w0, w1 = struct.unpack('<2I', b[o:o+8])
                 slot = self._got_slot(w0, w1, pc)                      # adrp ; ldr x|w, [x, #imm]
-                if slot is None: continue
+                if slot is None or (w0 & 31, (w1 >> 5) & 31, w1 & 31) != (16, 16, 16): continue
                 b[o:o+8] = hashlib.sha256(self.slot_token(slot).encode()).digest()[:8]
         return bytes(b)
 
@@ -426,8 +465,10 @@ class MachO:
 # ---------------------------------------------------------------- Apple's signature, in pure Python (any OS)
 #
 # The embedded signature holds CodeDirectories (one per hash type) and a CMS (PKCS#7) signature. We check:
-#   1. the chain leaf -> "Apple iPhone Certification Authority" -> Apple Root CA, RSA signatures verified here, the
-#      root pinned by its SHA-256 fingerprint (the same "Apple Root CA" as in macOS SystemRootCertificates.keychain);
+#   1. the chain leaf -> Apple's intermediate (e.g. "Apple iPhone Certification Authority") -> Apple Root CA: RSA signatures
+#      verified here, every issuer a CA certificate allowed to sign certificates at its depth (basicConstraints, keyUsage),
+#      so a developer's own certificate cannot issue one; the root pinned by its SHA-256 fingerprint (the same "Apple Root
+#      CA" as in macOS SystemRootCertificates.keychain);
 #   2. the leaf carries Apple's App Store marker extension 1.2.840.113635.100.6.1.3 ("Apple iPhone OS Application Signing");
 #   3. the leaf's RSA signature over the signed attributes;
 #   4. the signed attributes cover the CodeDirectories: messageDigest = hash of the primary one, and Apple's CDHashes2
@@ -495,13 +536,22 @@ class Cert:
         _, rs, re_ = der(bits)
         n, e = der_children(bits, rs, re_)[:2]
         self.n = int.from_bytes(bits[n[2]:n[3]], 'big'); self.e = int.from_bytes(bits[e[2]:e[3]], 'big')
-        self.ext_oids = set()
+        self.ext_oids = set(); self.ca = False; self.pathlen = None; self.may_sign_certs = True
         for x in f[6:]:
             if x[0] == 0xa3:
                 seq = der_children(raw, x[2], x[3])[0]
                 for ext in der_children(raw, seq[2], seq[3]):
-                    o = der_children(raw, ext[2], ext[3])[0]
-                    self.ext_oids.add(oid_str(raw[o[2]:o[3]]))
+                    parts = der_children(raw, ext[2], ext[3]); o = oid_str(raw[parts[0][2]:parts[0][3]]); v = parts[-1]
+                    if o in self.ext_oids: raise ValueError(f'certificate extension {o} twice')
+                    self.ext_oids.add(o)
+                    if o == '2.5.29.19':                     # basicConstraints: SEQUENCE { cA BOOLEAN, pathLen INTEGER }
+                        _, bs, be = der(raw, v[2])
+                        for t, _, vs_, ve_ in der_children(raw, bs, be):
+                            if t == 1: self.ca = raw[vs_:ve_] != b'\0'
+                            elif t == 2: self.pathlen = int.from_bytes(raw[vs_:ve_], 'big')
+                    elif o == '2.5.29.15':                   # keyUsage: BIT STRING, bit 5 = keyCertSign
+                        _, bs, be = der(raw, v[2])
+                        self.may_sign_certs = bool(be - bs > 1 and raw[bs + 1] & 0x04)
         self.fingerprint = sha(raw)
 
     def team(self):
@@ -561,6 +611,8 @@ def apple_signature(macho, markers=APP_STORE_MARKERS):
     while c.issuer != c.subject and len(chain) < 5:
         parent = by_subject.get(c.issuer)
         if not parent: return False, 'certificate chain incomplete', set()
+        if not parent.ca or not parent.may_sign_certs or (parent.pathlen is not None and len(chain) - 1 > parent.pathlen):
+            return False, 'a certificate in the chain was issued by one that may not issue certificates', set()
         if not rsa_verify(parent.n, parent.e, c.signature, c.sig_hash, c.tbs):
             return False, 'a certificate in the chain has a bad signature', set()
         chain.append(parent); c = parent
@@ -584,7 +636,8 @@ def apple_signature(macho, markers=APP_STORE_MARKERS):
     covered.add(hashlib.new({1: 'sha1', 2: 'sha256'}.get(primary[37], 'sha256'), primary).digest().hex())
     if markers is not APP_STORE_MARKERS:
         return True, f'{markers[marker]} signature valid (chain to Apple Root CA {APPLE_ROOT_CA_SHA256[:8]}...)', covered
-    STORES_SEEN.add(APP_STORE_MARKERS[marker])
+    macho.store = APP_STORE_MARKERS[marker]
+    STORES_SEEN.add(macho.store)
     if APP_STORE_MARKERS[marker] == 'Developer ID':
         team = leaf.team()
         DEVELOPER_TEAMS.add(team)
@@ -632,6 +685,9 @@ def entitlements(macho, cd):
     for i in range(struct.unpack('>I', sb[8:12])[0]):
         slot, bo = struct.unpack('>2I', sb[12+i*8:20+i*8]); magic, ln = struct.unpack('>2I', sb[bo:bo+8])
         if (slot, magic) in ((5, 0xfade7171), (7, 0xfade7172)): blobs[slot] = sb[bo:bo+ln]
+    for slot, what in ((5, 'XML'), (7, 'DER')):              # the signature promises a copy that is not there
+        if slot not in blobs and (cd or {}).get('special', {}).get(slot, b'').strip(b'\0'):
+            return None, f'the {what} entitlements the signature covers are missing'
     if not blobs: return None, None
     h = hashlib.sha256 if cd and cd['type'] == 2 else hashlib.sha1
     for slot, blob in blobs.items():
@@ -639,13 +695,18 @@ def entitlements(macho, cd):
         if not want or h(blob).digest()[:len(want)] != want:
             return None, f'entitlements ({"XML" if slot == 5 else "DER"}) not covered by the signature'
     try:
-        xml = jsonable(plistlib.loads(blobs[5][8:])) if 5 in blobs else None
+        xml = jsonable(load_plist(blobs[5][8:])) if 5 in blobs else None
         dr = jsonable(der_entitlements(blobs[7][8:])) if 7 in blobs else None
     except Exception as ex:
         return None, f'cannot read the entitlements ({ex.__class__.__name__})'
-    if xml is not None and dr is not None and xml != dr:
+    if xml is not None and dr is not None and not same_json(xml, dr):
         return None, 'the XML and DER entitlements in the signature differ'
     return (xml if xml is not None else dr), None
+
+
+def same_json(a, b):
+    """Equal as JSON text: in Python alone, 1 == True."""
+    return json.dumps(a, sort_keys=True) == json.dumps(b, sort_keys=True)
 
 
 def replace_team(v, old, new):
@@ -666,7 +727,7 @@ def entitlement_diff(theirs, ours, from_source=False):
         ours = replace_team(ours, o_team, t_team)
         profile.append(f'team {o_team} -> {t_team}')
     for k in sorted(set(theirs) | set(ours)):
-        if theirs.get(k, '<absent>') == ours.get(k, '<absent>'): continue
+        if k in theirs and k in ours and same_json(theirs[k], ours[k]): continue
         if k in APPLE_REMOVES_ENTITLEMENTS and k not in theirs and ours.get(k) is APPLE_REMOVES_ENTITLEMENTS[k]:
             allowed.append(k); continue
         if dev and k == 'get-task-allow' and k not in theirs:
@@ -728,6 +789,8 @@ def macho_manifest(data):
 def check_macho(rel, data, ref, strict, out):
     """Returns (ok, notes). Appends human lines to out."""
     m = MachO(data); notes = []; bad = []
+    if m.sig and data[m.sig[0] + m.sig[1]:].strip(b'\0'):
+        out.append(f'  {rel}: bytes after the signature, which nothing covers'); return False, notes
     if m.code_limit != ref['code_limit']:
         out.append(f'  {rel}: code size {m.code_limit} vs {ref["code_limit"]} in the reference build'); return False, notes
     cd = m.code_directory()
@@ -773,6 +836,8 @@ def check_macho(rel, data, ref, strict, out):
     for p in range(hp, len(ref['pages'])):
         page = data[p*PAGE:min((p+1)*PAGE, m.code_limit)]
         if p in enc_pages:
+            if m.store not in ('App Store', 'Mac App Store'):      # elsewhere the developer, not Apple, writes the table
+                bad.append(f'page {p} is marked encrypted, and the signature is not an App Store one'); continue
             if not cd or not cd['pre']:
                 bad.append(f'page {p} is encrypted and the signature has no pre-encrypt hashes'); continue
             if p >= len(cd['pre']):
@@ -832,8 +897,9 @@ class BOM:
         self.blocks = [struct.unpack('>II', data[idx_off + 4 + 8 * i:idx_off + 12 + 8 * i]) for i in range(n)]
         self.vars, p = {}, vars_off + 4
         for _ in range(struct.unpack('>I', data[vars_off:vars_off + 4])[0]):
-            index, ln = struct.unpack('>IB', data[p:p + 5])
-            self.vars[data[p + 5:p + 5 + ln].decode('latin1')] = index; p += 5 + ln
+            index, ln = struct.unpack('>IB', data[p:p + 5]); name = data[p + 5:p + 5 + ln].decode('latin1')
+            if name in self.vars: raise ValueError(f'two tables named {name!r}')
+            self.vars[name] = index; p += 5 + ln
 
     def block(self, i):
         addr, ln = self.blocks[i]
@@ -848,19 +914,31 @@ class BOM:
         return self.block(self.vars[name])[:4] == b'tree'
 
     def tree(self, name):
-        node = self.block(struct.unpack('>I', self.block(self.vars[name])[8:12])[0])
+        """[(key, value)] of a tree. CoreUI looks a key up from the root down through the index; this walks the whole index,
+        and requires that the chain of leaves holds the same leaves and that no key is there twice, so that the value
+        read here is the value CoreUI finds."""
+        root = struct.unpack('>I', self.block(self.vars[name])[8:12])[0]
         inline = name in self.INLINE_KEYS
-        seen = 0
-        while struct.unpack('>H', node[0:2])[0] == 0:                 # descend to the first leaf
-            node = self.block(struct.unpack('>I', node[12:16])[0]); seen += 1
-            if seen > 64: raise ValueError('BOM tree too deep')
-        while True:
-            count, fwd = struct.unpack('>HI', node[2:8])
-            for i in range(count):
-                v, k = struct.unpack('>II', node[12 + 8 * i:20 + 8 * i])
-                yield (b'#' + k.to_bytes(4, 'big') if inline else self.ref(k)), self.ref(v)
-            if not fwd: break
-            node = self.block(fwd)
+        leaves, seen, todo = [], set(), [root]
+        while todo:
+            i = todo.pop()
+            if i in seen: raise ValueError(f'{name}: a tree node is used twice')
+            seen.add(i); node = self.block(i)
+            if len(node) < 12: raise ValueError(f'{name}: the index points at no tree node')
+            is_leaf, count = struct.unpack('>HH', node[:4])
+            if is_leaf: leaves.append(i)
+            else: todo += reversed([struct.unpack('>I', node[12 + 8 * k:16 + 8 * k])[0] for k in range(count + 1)])   # count keys part count + 1 nodes
+        out, keys, i = [], set(), leaves[0] if leaves else 0
+        for expected in leaves:
+            if i != expected: raise ValueError(f'{name}: the index and the chain of leaves disagree')
+            node = self.block(i); count, i = struct.unpack('>HI', node[2:8])
+            for j in range(count):
+                v, k = struct.unpack('>II', node[12 + 8 * j:20 + 8 * j])
+                key = b'#' + k.to_bytes(4, 'big') if inline else self.ref(k)
+                if key in keys: raise ValueError(f'{name}: the same key twice')
+                keys.add(key); out.append((key, self.ref(v)))
+        if i: raise ValueError(f'{name}: leaves the index does not know')
+        return out
 
 
 # actool's name for an icon it renders at build time: <icon><W>x<H>_<appearance>_<UUID>-<pid>-<hex>.png
@@ -1029,18 +1107,26 @@ def _lzvn_block(src, p, end, out, n_raw):
     if len(out) - start != n_raw: raise LZFSEError('lzvn: size mismatch')
 
 
-def lzfse_decode(src):
-    """Apple's LZFSE (open source, github.com/lzfse/lzfse): bvx2/bvx1 (FSE), bvxn (LZVN), bvx- (stored) blocks."""
+MAX_DECODED = 1 << 30            # bytes one compressed stream may unpack to
+
+
+def lzfse_decode(src, whole=False):
+    """Apple's LZFSE (open source, github.com/lzfse/lzfse): bvx2/bvx1 (FSE), bvxn (LZVN), bvx- (stored) blocks.
+    whole: the stream must end where src ends."""
     out, p = bytearray(), 0
     while p + 4 <= len(src):
         magic = src[p:p + 4]
-        if magic == b'bvx$': return bytes(out)
+        if len(out) > MAX_DECODED: raise LZFSEError('unpacks to more than 1 GB')
+        if magic == b'bvx$':
+            if whole and p + 4 != len(src): raise LZFSEError('bytes after the end of the LZFSE stream')
+            return bytes(out)
         if magic == b'bvx-':
             n = struct.unpack('<I', src[p + 4:p + 8])[0]; out += src[p + 8:p + 8 + n]; p += 8 + n
         elif magic in (b'bvx1', b'bvx2'):
             p = _lzfse_block(src, p, out, magic == b'bvx2')
         elif magic == b'bvxn':
             n_raw, n_payload = struct.unpack('<II', src[p + 4:p + 12])
+            if n_raw > MAX_DECODED: raise LZFSEError('unpacks to more than 1 GB')
             _lzvn_block(src, p + 12, p + 12 + n_payload, out, n_raw); p += 12 + n_payload
         else:
             raise LZFSEError(f'unknown LZFSE block {magic!r}')
@@ -1926,7 +2012,9 @@ IMAGE_CTX = dict(source_root=None, cache={})
 def _source(e):
     root = IMAGE_CTX['source_root']
     if not root: raise ImageRuleError(f'rule {e["rule"]} needs --source-root (the build tree with {e["source"]})')
-    p = os.path.join(root, e['source'])
+    p = os.path.realpath(os.path.join(root, e['source']))
+    if os.path.commonpath([p, os.path.realpath(root)]) != os.path.realpath(root):
+        raise ImageRuleError(f'{e["source"]} is outside --source-root')
     if not os.path.isfile(p): raise ImageRuleError(f'{e["source"]} not found under --source-root')
     src = open(p, 'rb').read()
     if sha(src) != e['source_sha256']: raise ImageRuleError(f'{e["source"]} is not the file the build used (sha256)')
@@ -2013,13 +2101,13 @@ def nlu_masked(raw, t):
 
 
 def nlu_manifest(data):
-    raw = lzfse_decode(data); t = nlu_time_offset(raw)
+    raw = lzfse_decode(data, whole=True); t = nlu_time_offset(raw)
     return dict(size=len(raw), time=t, masked=nlu_masked(raw, t)) if t is not None else None
 
 
 def check_nlu(data, ref):
     """None if the phrase index equals the reference build's but for its build time (rule 10), else why not."""
-    try: raw = lzfse_decode(data)
+    try: raw = lzfse_decode(data, whole=True)
     except (LZFSEError, IndexError, struct.error) as ex: return f'not readable LZFSE ({ex})'
     if len(raw) != ref['size']: return f'decompressed size {len(raw)}, reference build {ref["size"]}'
     if nlu_time_offset(raw) != ref['time']: return 'no build time where the reference build has it'
@@ -2051,9 +2139,10 @@ def actions_canon(x):
 
 def actions_sha(data):
     """Hash of the canonical form, or None if the file is not JSON without duplicate keys."""
-    try: j = json.loads(data, object_pairs_hook=_no_dup_keys)
-    except ValueError: return None
-    return sha(json.dumps(actions_canon(j), sort_keys=True, separators=(',', ':'), ensure_ascii=False).encode())
+    try:
+        j = json.loads(data, object_pairs_hook=_no_dup_keys)
+        return sha(json.dumps(actions_canon(j), sort_keys=True, separators=(',', ':'), ensure_ascii=False).encode())
+    except (ValueError, RecursionError): return None
 
 
 def car_keyformat(bom):
@@ -2110,6 +2199,8 @@ def check_car(rel, data, ref, strict, notes, failures, stats):
     time may differ by their random file name and, within ICON_TOLERANCE, in pixels."""
     try:
         bom = BOM(data)
+        for name in bom.vars:
+            if bom.is_tree(name): bom.tree(name)
     except Exception as e:
         failures.append(f'{rel}: not a readable asset catalog ({e})'); return
     bad, tol, fp = [], [], 0
@@ -2247,13 +2338,49 @@ def code_updates(app):
 
 # ---------------------------------------------------------------- bundle
 
+MAX_UNPACKED = 40 << 30          # bytes an .ipa may unpack to
+
+
+def check_archive(infos, folder):
+    """Refuse an archive that does not unpack to exactly the files it lists: two entries for one path, names that are not
+    in their plain form, or names that fall together on this disk (case, Unicode form)."""
+    probe = os.path.join(folder, 'Case'); open(probe, 'w').close()
+    folds = os.path.exists(os.path.join(folder, 'cASE')); os.remove(probe)
+    key = (lambda n: unicodedata.normalize('NFD', unicodedata.normalize('NFD', n).casefold())) if folds else (lambda n: n)
+    if sum(i.file_size for i in infos) > MAX_UNPACKED: die('the archive unpacks to more than 40 GB')
+    files, spelling = set(), {}
+    for i in infos:
+        if i.orig_filename != i.filename: die(f'unsafe name in archive: {i.orig_filename!r}')
+        parts = i.filename[:-1].split('/') if i.filename.endswith('/') else i.filename.split('/')
+        if any(x in ('', '.', '..') or '\\' in x for x in parts): die(f'unsafe path in archive: {i.filename!r}')
+        for n in range(1, len(parts) + 1):
+            p = '/'.join(parts[:n]); k = key(p)
+            if spelling.setdefault(k, p) != p: die(f'{spelling[k]!r} and {p!r} in the archive are one path on this disk')
+            if n < len(parts) and k in files: die(f'{p!r} is both a file and a folder in the archive')
+        if not i.filename.endswith('/'):
+            if k in files: die(f'{i.filename!r} is in the archive twice')
+            files.add(k)
+    for i in infos:
+        if i.filename.endswith('/') and key(i.filename[:-1]) in files: die(f'{i.filename!r} is both a file and a folder in the archive')
+    folders = {key('/'.join(i.filename.split('/')[:n])) for i in infos for n in range(1, i.filename.count('/') + 1)}
+    if folders & files: die(f'{sorted(folders & files)[0]!r} is both a file and a folder in the archive')
+
+
 def open_app(path, tmp):
     """Return the .app directory for a .app, a Mac 'Wrapper' install, or an .ipa (extracted safely into tmp)."""
     path = os.path.abspath(path)
     if os.path.isdir(path):
         if path.endswith('.app') and os.path.isdir(os.path.join(path, 'Wrapper')):   # /Applications/X.app (iOS on Mac)
             apps = [d for d in os.listdir(os.path.join(path, 'Wrapper')) if d.endswith('.app')]
-            if len(apps) == 1: return os.path.join(path, 'Wrapper', apps[0])
+            extra = [x for x in os.listdir(path) if x not in ('Wrapper', 'WrappedBundle', '.DS_Store')] + \
+                    [f'Wrapper/{x}' for x in os.listdir(os.path.join(path, 'Wrapper'))
+                     if x not in apps and x not in ('BundleMetadata.plist', 'iTunesMetadata.plist', '.DS_Store')]
+            if extra: die(f'{path}: {extra[0]} does not belong in an iPhone app macOS installed')
+            if len(apps) != 1: die(f'{path}: {len(apps)} apps in Wrapper, expected one')
+            link = os.path.join(path, 'WrappedBundle')
+            if os.path.lexists(link) and os.path.realpath(link) != os.path.realpath(os.path.join(path, 'Wrapper', apps[0])):
+                die(f'{path}: WrappedBundle does not point at Wrapper/{apps[0]}')
+            return os.path.join(path, 'Wrapper', apps[0])
         return path
     if path.endswith('.pkg'):
         die('give the installed app (/Applications/X.app) instead of a .pkg: install it from the Mac App Store, the system '
@@ -2262,9 +2389,9 @@ def open_app(path, tmp):
     if zipfile.is_zipfile(path):
         links = {}
         with zipfile.ZipFile(path) as z:
+            check_archive(z.infolist(), tmp)
             for i in z.infolist():
                 n = i.filename
-                if n.startswith('/') or '..' in n.split('/'): die(f'unsafe path in archive: {n}')
                 if (i.external_attr >> 16) & 0o170000 == 0o120000:      # a symbolic link: recorded, never created
                     links[n.rstrip('/')] = z.read(i).decode('utf-8', 'replace')
                 else:
@@ -2272,6 +2399,8 @@ def open_app(path, tmp):
         for base in (os.path.join(tmp, 'Payload'), tmp):
             if os.path.isdir(base):
                 apps = [d for d in os.listdir(base) if d.endswith('.app')]
+                if base != tmp and (len(apps) != 1 or len(os.listdir(base)) != 1):
+                    die(f'{path}: Payload must hold one .app and nothing else, it holds {sorted(os.listdir(base))[:5]}')
                 if len(apps) == 1:
                     app = os.path.join(base, apps[0])
                     pre = os.path.relpath(app, tmp).replace(os.sep, '/') + '/'
@@ -2284,7 +2413,11 @@ def app_info(app):
     """The main Info.plist: Contents/Info.plist in a Mac app, Info.plist in an iPhone app."""
     for c in ('Contents/Info.plist', 'Info.plist'):
         p = os.path.join(app, c)
-        if os.path.isfile(p): return plistlib.loads(open(p, 'rb').read())
+        if os.path.isfile(p):
+            try: info = load_plist(open(p, 'rb').read())
+            except Exception as ex: die(f'{c} cannot be read ({ex})')
+            if isinstance(info, dict): return info
+            die(f'{c} is not a dictionary')
     die(f'no Info.plist in {app}')
 
 
@@ -2309,7 +2442,7 @@ def walk_links(root):
         for f in dirs + files:
             p = os.path.join(d, f)
             if os.path.islink(p): out[os.path.relpath(p, root).replace(os.sep, '/')] = os.readlink(p)
-    return {r: t for r, t in out.items() if not not_compared(r)}
+    return out
 
 
 def walk(root):
@@ -2322,11 +2455,15 @@ def walk(root):
     return out
 
 
-def not_compared(rel):
-    parts = rel.split('/')
-    if rel == 'Contents/CodeResources': return True          # Apple's notarization ticket stapled to a Developer ID app
-    return ('SC_Info' in parts[:-1] or '_MASReceipt' in parts[:-1] or (len(parts) >= 2 and parts[-2] == '_CodeSignature')
-            or parts[-1] in ('embedded.mobileprovision', 'embedded.provisionprofile'))
+# rule 7, by exact file name. Contents/CodeResources: Apple's notarization ticket stapled to a Developer ID app
+NOT_COMPARED = re.compile(r'(.*/)?(SC_Info/([^/]+\.(sinf|supf|supp|supx)|Manifest\.plist)|'
+                          r'_CodeSignature/(CodeResources|CodeDirectory|CodeSignature|CodeEntitlements|CodeRequirements(-\d+)?)|'
+                          r'embedded\.(mobileprovision|provisionprofile))|Contents/(CodeResources|_MASReceipt/receipt)')
+
+
+def not_compared(rel, path):
+    """Rule 7: signing and DRM files. Never an executable, whatever its name."""
+    return bool(NOT_COMPARED.fullmatch(rel)) and not is_macho(open(path, 'rb').read(8))
 
 
 PRIVATE_PREFIX = '(private: '
@@ -2337,7 +2474,7 @@ def plist_keys(data, private=()):
     all their values together, under '(private: K1,K2)': a short value alone (an id number) could be found by trying every
     candidate against its own hash, but not when it is hashed together with a long random one."""
     try:
-        p = plistlib.loads(data)
+        p = load_plist(data)
     except Exception:
         return None
     if not isinstance(p, dict): return None
@@ -2359,9 +2496,9 @@ def cmd_manifest(a):
                          image_fingerprint=a.image_fingerprint)
     with open(a.out, 'w') as f: json.dump(man, f, indent=None, separators=(',', ':'))
     files = man['files']
-    print(f'{a.out}: {len(files)} files, {sum(1 for e in files.values() if "slices" in e)} Mach-O '
+    print(esc(f'{a.out}: {len(files)} files, {sum(1 for e in files.values() if "slices" in e)} Mach-O '
           f'({sum(len(e.get("slices", {})) for e in files.values())} architecture slices), '
-          f'{man["bundle_id"]} {man["version"]} ({man["build"]})')
+          f'{man["bundle_id"]} {man["version"]} ({man["build"]})'))
 
 
 def build_manifest(path, source='', entitlements=None, team=None, private_keys=None, source_root=None,
@@ -2374,11 +2511,12 @@ def build_manifest(path, source='', entitlements=None, team=None, private_keys=N
         app = open_app(a.app, tmp)
         files = {}
         for rel, p in walk(app).items():
-            if not_compared(rel): continue
+            if not_compared(rel, p): continue
             data = open(p, 'rb').read()
             e = dict(sha256=sha(data), size=len(data))
-            if is_macho(data[:4]):
-                sl = slices(data)
+            if is_macho(data[:8]):
+                try: sl = slices(data)
+                except (ValueError, struct.error) as ex: die(f'the reference build: {rel}: {ex}')
                 if sl: e['slices'] = {name: macho_manifest(b) for name, b in sl.items()}
                 lay = fat_layout(data)
                 if lay: e['fat'] = [[name, align] for name, _, _, align in lay]
@@ -2418,16 +2556,32 @@ def build_manifest(path, source='', entitlements=None, team=None, private_keys=N
                 source=a.source or '', files=files, links=links)
 
 
-def ref_slices(ref):
-    """The manifest's slices of one file (older manifests kept only the arm64 one under 'macho')."""
-    if 'slices' in ref: return ref['slices']
-    return {'arm64': ref['macho']} if 'macho' in ref else {}
+def manifest_problem(man):
+    """What keeps a manifest from describing a whole build, or None. A manifest is somebody else's file: a gap in it must
+    stop the check, not shorten it."""
+    if not isinstance(man, dict) or man.get('format') != FORMAT:
+        return f'unknown manifest format {man.get("format") if isinstance(man, dict) else None!r}'
+    for k, t in (('files', dict), ('links', dict), ('bundle_id', str), ('version', str), ('build', str)):
+        if not isinstance(man.get(k), t): return f'no valid "{k}" (made by an older version? make it again)'
+    for rel, e in man['files'].items():
+        if not isinstance(e, dict) or not re.fullmatch('[0-9a-f]{64}', str(e.get('sha256'))): return f'{rel}: no sha256'
+        for name, sl in (e.get('slices') or {}).items():
+            try:
+                limit, hdr = sl['code_limit'], base64.b64decode(sl['header'], validate=True)
+                whole = min(MachO(hdr + b'\0' * 64).header_pages() * PAGE, limit)
+                if len(sl['pages']) != (limit + PAGE - 1) // PAGE or not limit: return f'{rel} [{name}]: not every code page has a hash'
+                if len(hdr) != whole: return f'{rel} [{name}]: the header is not whole'
+                if not isinstance(sl['stub_pages'], dict): return f'{rel} [{name}]: bad stub_pages'
+            except (KeyError, TypeError, ValueError, struct.error): return f'{rel} [{name}]: not a valid description of an executable'
+        if 'slices' in e and not e['slices']: return f'{rel}: no architecture slices'
+        if rel.endswith('.car') and 'car' not in e: return f'{rel}: no catalog contents (made by an older version? make it again)'
+    return None
 
 
 def fat_problem(d, lay, ours_fat):
     """A universal file: same architectures in the same order with the same alignment as ours; no bytes outside the
     slices. Slice offsets and sizes may differ: Apple re-signs every slice (rule 1)."""
-    if ours_fat is not None and [[n, al] for n, _, _, al in lay] != ours_fat:
+    if [[n, al] for n, _, _, al in lay] != ours_fat:
         return f'universal header {[[n, al] for n, _, _, al in lay]} differs from ours {ours_fat}'
     pos = 8 + len(lay) * (20 if d[:4] == FAT_MAGIC[0] else 32)
     for name, off, size, _ in sorted(lay, key=lambda x: x[1]):
@@ -2472,8 +2626,9 @@ def load_reference(ref, a):
     if os.path.isfile(ref) and not zipfile.is_zipfile(ref):
         try: man = json.load(open(ref))
         except (ValueError, UnicodeDecodeError): die(f'{ref}: neither a manifest (.json) nor a build (.ipa, .app)')
-        if not isinstance(man, dict) or man.get('format') != FORMAT:
-            die(f'{ref}: unknown manifest format {man.get("format") if isinstance(man, dict) else None}')
+        except RecursionError: die(f'{ref}: nested too deep')
+        why = manifest_problem(man)
+        if why: die(f'{ref}: {why}')
         return man
     man = build_manifest(ref, source=f'(build {os.path.basename(ref.rstrip("/"))})',
                          entitlements=getattr(a, 'entitlements', None), team=a.team, source_root=a.source_root)
@@ -2483,6 +2638,7 @@ def load_reference(ref, a):
 def cmd_check(a):
     if getattr(a, 'entitlements', None) and not a.team:
         die('--entitlements needs --team (the Apple team id, e.g. 58NVKP95C3)')
+    if a.strict and a.ignore: die('--strict and --ignore exclude each other: --strict leaves nothing unchecked')
     man = load_reference(a.manifest, a)
     ignore = set(a.ignore or [])
     out, notes, failures, skipped, rights = [], [], [], {}, []
@@ -2490,16 +2646,20 @@ def cmd_check(a):
     with tempfile.TemporaryDirectory() as tmp:
         app = open_app(a.app, tmp)
         info = app_info(app)
-        print(f'Checked copy:   {info.get("CFBundleIdentifier")} {info.get("CFBundleShortVersionString")} '
-              f'({info.get("CFBundleVersion")})')
-        print(f'Reference:      {man["bundle_id"]} {man["version"]} ({man["build"]})  {man.get("source", "")}')
+        print(esc(f'Checked copy:   {info.get("CFBundleIdentifier")} {info.get("CFBundleShortVersionString")} '
+                  f'({info.get("CFBundleVersion")})'))
+        print(esc(f'Reference:      {man["bundle_id"]} {man["version"]} ({man["build"]})  {man.get("source", "")}'))
         for k, want in (('CFBundleIdentifier', man['bundle_id']), ('CFBundleShortVersionString', man['version']),
                         ('CFBundleVersion', man['build'])):
             if info.get(k) != want: failures.append(f'{k} is {info.get(k)!r}, the reference build has {want!r}')
-        theirs = {r: p for r, p in walk(app).items() if not not_compared(r)}
+        theirs = {r: p for r, p in walk(app).items() if not not_compared(r, p)}
         ours = man['files']
-        same = assets = 0
-        cs = dict(renditions=0, identical=0, icon_renamed=0, icon_tolerance=0, facet_part=0, catalogs=0, old=0, png=0,
+        mac = os.path.isfile(os.path.join(app, 'Contents/Info.plist'))
+        main_exe = ('Contents/MacOS/' if mac else '') + str(info.get('CFBundleExecutable'))
+        if main_exe not in theirs or 'slices' not in ours.get(main_exe, {}):
+            failures.append(f'{main_exe}: the main executable is not in the App Store copy, or not in the reference build')
+        same = 0
+        cs = dict(renditions=0, identical=0, icon_renamed=0, icon_tolerance=0, facet_part=0, catalogs=0, png=0,
                   nlu=0, actions=0, images=0, image_rules=set())
         IMAGE_CTX['source_root'] = a.source_root
         for rel in sorted(set(ours) | set(theirs)):
@@ -2509,24 +2669,30 @@ def cmd_check(a):
             if rel not in theirs: failures.append(f'{rel}: missing in the App Store copy'); continue
             if rel not in ours: failures.append(f'{rel}: not in the reference build'); continue
             data = open(theirs[rel], 'rb').read(); ref = ours[rel]
-            rs = ref_slices(ref)
+            rs = ref.get('slices', {})
+            if is_macho(data[:8]) != bool(rs):
+                failures.append(f'{rel}: executable code only in {"the reference build" if rs else "the App Store copy"}'); continue
+            try: ts = slices(data) if rs else {}
+            except (ValueError, struct.error) as ex: failures.append(f'{rel}: {ex}'); continue
             if sha(data) == ref['sha256']:
                 if rs:                                 # identical bytes = OUR signature: not a copy from the App Store
-                    why_ = next((w for s_ in slices(data).values() for ok_, w, _ in [apple_signature(MachO(s_))] if not ok_), None)
-                    if why_ and all(apple_signature(MachO(s_), APPLE_OWN_MARKERS)[0] for s_ in slices(data).values()):
+                    why_ = next((w for s_ in ts.values() for ok_, w, _ in [apple_signature(MachO(s_))] if not ok_), None)
+                    if why_ and all(apple_signature(MachO(s_), APPLE_OWN_MARKERS)[0] for s_ in ts.values()):
                         notes.append(f'{rel}: Apple\'s own code, signed by Apple Software Signing, identical to the reference build '
                                      f'(Xcode copies it unchanged)')
                         why_ = None
                     if why_:
                         failures.append(f'{rel}: {why_}: this is not a copy from the App Store'); continue
                 same += 1; continue
-            if rs and is_macho(data[:4]):
-                ts = slices(data)
+            if rs:
                 if set(ts) != set(rs):
                     failures.append(f'{rel}: architectures {sorted(ts)} in the App Store copy, {sorted(rs)} in the reference build')
                     continue
                 lay = fat_layout(data)
-                prob = fat_problem(data, lay, ref.get('fat')) if lay else None
+                # a universal file with one slice may come back thin; a thin one never comes back universal
+                if lay and 'fat' not in ref: prob = 'a universal file, in the reference build a thin one'
+                elif not lay and len(ref.get('fat', [])) > 1: prob = 'a thin file, in the reference build a universal one'
+                else: prob = fat_problem(data, lay, ref['fat']) if lay else None
                 if prob:
                     failures.append(f'{rel}: {prob}'); continue
                 for name in sorted(ts):
@@ -2547,22 +2713,12 @@ def cmd_check(a):
                     if env: notes.append(f'{rel}: {sorted(env)} differs: another build machine (rule 5)')
                 continue
             if rel.endswith('.car'):
-                assets += 1
-                if 'car' in ref:
-                    cs['catalogs'] += 1
-                    check_car(rel, data, ref['car'], a.strict, notes, failures, cs)
-                else:                                  # a manifest from before catalogs were compared
-                    cs['old'] += 1; unchecked = True
-                    if a.strict: failures.append(f'{rel}: asset catalog differs, the manifest has no catalog contents (--strict)')
-                    else: notes.append(f'{rel}: asset catalog differs, NOT compared: the manifest predates catalog checks')
+                cs['catalogs'] += 1
+                check_car(rel, data, ref['car'], a.strict, notes, failures, cs)
                 continue
             if rel.endswith('.png') and data[12:16] == b'CgBI':
                 cat = ours.get(catalog_next_to(rel), {})
-                if 'car' not in cat:                   # a manifest from before catalogs were compared
-                    if a.strict: failures.append(f'{rel}: actool-rendered icon differs in pixels (--strict)')
-                    else: notes.append(f'{rel}: actool-rendered icon differs in pixels, NOT compared (old manifest)'); unchecked = True
-                    continue
-                if not rendered_png(rel, data, cat['car']):
+                if 'car' not in cat or not rendered_png(rel, data, cat['car']):
                     failures.append(f'{rel}: differs (a PNG that is not an app icon actool rendered: compared exactly)'); continue
                 if a.strict or 'image' not in ref:
                     failures.append(f'{rel}: rendered icon differs in pixels' + (' (--strict)' if a.strict else '')); continue
@@ -2587,18 +2743,12 @@ def cmd_check(a):
             failures.append(f'{rel}: differs')
         if cs['nlu']: notes.append(f'{cs["nlu"]} App Intents phrase index file(s) (nlu.lzfse): equal but for the build time (rule 10)')
         tl = walk_links(app)
-        if 'links' in man:                             # rule 9: every symbolic link, and where it points, exactly
-            ol = man['links']
-            for r in sorted(set(tl) | set(ol)):
-                if r not in ol: failures.append(f'{r}: symbolic link to {tl[r]!r}, not in the reference build')
-                elif r not in tl: failures.append(f'{r}: symbolic link missing in the App Store copy')
-                elif tl[r] != ol[r]: failures.append(f'{r}: symbolic link points to {tl[r]!r}, in the reference build to {ol[r]!r}')
-            links_same = sum(1 for r in tl if ol.get(r) == tl[r])
-        elif tl:                                       # a manifest from before links were recorded
-            links_same = None; unchecked = True
-            if a.strict: failures.append(f'{len(tl)} symbolic link(s), the manifest has none recorded (--strict)')
-            else: notes.append(f'{len(tl)} symbolic link(s) NOT compared: the manifest predates link checks')
-        else: links_same = 0
+        ol = man['links']                              # rule 9: every symbolic link, and where it points, exactly
+        for r in sorted(set(tl) | set(ol)):
+            if r not in ol: failures.append(f'{r}: symbolic link to {tl[r]!r}, not in the reference build')
+            elif r not in tl: failures.append(f'{r}: symbolic link missing in the App Store copy')
+            elif tl[r] != ol[r]: failures.append(f'{r}: symbolic link points to {tl[r]!r}, in the reference build to {ol[r]!r}')
+        links_same = sum(1 for r in tl if ol.get(r) == tl[r])
         ota = code_updates(app)                        # rule 12
         for w, what, on in ota:
             if not on: notes.append(f'{w}: {what} (rule 12)'); continue
@@ -2616,13 +2766,13 @@ def cmd_check(a):
                 if r.returncode == 0: notes.append(f'codesign (macOS) agrees: Apple {store} signature valid')
                 else: failures.append(f"codesign says {r.stderr.strip()[:200]}")
     if len(STORES_SEEN) > 1: failures.append(f'signatures from different stores in one app: {sorted(STORES_SEEN)}')
+    if 'Developer ID' in STORES_SEEN and not mac: failures.append('signed with Developer ID: iPhone apps come only from the App Store')
     if 'Developer ID' in STORES_SEEN:
         if not a.team: failures.append(f'signed with Developer ID by team {sorted(DEVELOPER_TEAMS)}: give --team with the developer you expect')
         elif DEVELOPER_TEAMS != {a.team}: failures.append(f'Developer ID team {sorted(DEVELOPER_TEAMS)}, expected {a.team}')
         else: notes.append(f'Developer ID: every executable is signed by team {a.team} (--team); outside the App Store the developer signs, not Apple')
     for i, n in sorted(skipped.items()): notes.append(f'{i}: NOT CHECKED (--ignore), {n} file(s)')
     print(f'\nFiles identical byte for byte: {same}; asset catalogs compared by content: {cs["catalogs"]}'
-          + (f', NOT compared (old manifest): {cs["old"]}' if cs['old'] else '')
           + (f'; symbolic links identical: {links_same}' if links_same else ''))
     if cs['catalogs']:
         print(f'Asset catalogs: {cs["renditions"]} renditions, {cs["identical"]} identical; actool-rendered icons: '
@@ -2630,13 +2780,13 @@ def cmd_check(a):
               f'pixel tolerance of rule 6' + (f'; {cs["png"]} PNG icon(s) within it' if cs['png'] else '')
               + (f'; images derived from PDFs: {cs["images"]} within rule' + ('s ' if len(cs['image_rules']) > 1 else ' ')
                  + ', '.join(map(str, sorted(cs['image_rules']))) if cs['images'] else ''))
-    print('Executables:'); print('\n'.join(out) if out else '  all identical')
-    if rights: print('Entitlements (what each executable may do):'); print('\n'.join(rights))
-    if notes: print('Notes:'); [print('  ' + n) for n in notes]
+    print('Executables:'); print('\n'.join(map(esc, out)) if out else '  all identical')
+    if rights: print('Entitlements (what each executable may do):'); print('\n'.join(map(esc, rights)))
+    if notes: print('Notes:'); [print('  ' + esc(n)) for n in notes]
     if failures:
-        print('\nNO MATCH'); [print('  - ' + f) for f in failures]; return 1
+        print('\nNO MATCH'); [print('  - ' + esc(f)) for f in failures]; return 1
     where = 'the downloaded copy (Developer ID)' if 'Developer ID' in STORES_SEEN else 'the App Store copy'
-    print(f'\nMATCH: {where} is the reference build {man["version"]} ({man["build"]}) {man.get("source", "")}')
+    print('\n' + esc(f'MATCH: {where} is the reference build {man["version"]} ({man["build"]}) {man.get("source", "")}'))
     print('       except only the differences RULES allow.' + (' Some things were NOT checked (see Notes).' if unchecked else ''))
     if any(on for _, _, on in ota):
         print('       NOTE: the app can replace its own code after install (rule 12, see Notes): this MATCH covers the code')
@@ -2674,7 +2824,7 @@ def cmd_default(argv):
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('copy', help='the App Store copy: .ipa, /Applications/X.app, or a bundle id / App Store id to download')
     ap.add_argument('reference', help='your build from source (.ipa or .app), or a published manifest (.json)')
-    ap.add_argument('--strict', action='store_true', help='fail on every note too (LC_UUID, build machine, asset catalogs and icons, entitlements not checked, development signing)')
+    ap.add_argument('--strict', action='store_true', help='allow nothing a note would explain: another LC_UUID, build machine, rendered icons, entitlements not checked, development signing')
     ap.add_argument('--ignore', action='append', help='a path inside the app NOT to check (printed as such); end with / for a folder')
     ap.add_argument('--team', help='the developer team id: needed with --entitlements; for Developer ID Mac apps, the team that must have signed it')
     ap.add_argument('--entitlements', action='append', metavar='EXECUTABLE=FILE',
@@ -2718,7 +2868,7 @@ def main():
                    help='a bitmap actool rasterized from a vector PDF (file name, wildcards allowed): record its alpha and its colours outside the anti-aliased rim (rule 15); repeatable')
     c = sub.add_parser('check'); c.add_argument('app'); c.add_argument('--manifest', required=True)
     c.add_argument('--source-root', help='the build tree (same commit as the manifest): needed for rules 13 and 14')
-    c.add_argument('--strict', action='store_true', help='fail on every note too (LC_UUID, build machine, asset catalogs and icons, entitlements not checked)')
+    c.add_argument('--strict', action='store_true', help='allow nothing a note would explain: another LC_UUID, build machine, rendered icons, entitlements not checked')
     c.add_argument('--ignore', action='append', help='a path inside the app NOT to check (printed as such); end with / for a folder')
     c.add_argument('--codesign', action='store_true', help="macOS only: also ask codesign to verify Apple's signature")
     c.add_argument('--team', help='for apps distributed outside the App Store (Developer ID): the developer team id that must have signed it')
@@ -2735,4 +2885,8 @@ def main():
 
 
 if __name__ == '__main__':
-    main()
+    try: main()
+    except (ValueError, KeyError, IndexError, TypeError, AttributeError, struct.error, OSError, RecursionError, MemoryError,
+            zlib.error, zipfile.BadZipFile, plistlib.InvalidFileException) as ex:
+        if os.environ.get('DEBUG'): raise
+        die(f'the check could not be made: {ex.__class__.__name__}: {ex} (set DEBUG=1 for the details)')

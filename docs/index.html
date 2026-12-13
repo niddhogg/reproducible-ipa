@@ -234,6 +234,8 @@
   .ez-k i { display: inline-block; width: 11px; height: 11px; border-radius: 3px; margin-right: 7px; vertical-align: -1px; } .ez-k .e { background: #55608f; } .ez-k .p { background: #1c7a70; }
   .ez-s { font-size: 12.5px; color: var(--faint); margin-top: 10px; }
   @media (max-width: 900px) { .card.easier { grid-template-columns: 1fr; } .ez-t, .ez-v { padding: 24px 20px; } .ez-v { border-left: 0; border-top: 1px solid var(--line); } }
+  .ai { position: relative; display: block; width: 54px; height: 54px; }
+  .ab { position: absolute; right: -7px; bottom: -7px; width: 24px; height: 24px; border-radius: 50%; display: grid; place-items: center; background: #1b2130; border: 2px solid var(--card); color: #dfe4f5; } .ab svg { width: 14px; height: 14px; }
 </style>
 </head>
 <body>
@@ -241,9 +243,9 @@
 <header class="top">
   <div class="wrap">
     <a class="wm" href="#">reproducible<b>-ipa</b></a>
-    <nav class="links"><a href="#new"><span>01</span>why</a><a href="#how"><span>02</span>how</a><a href="#apps"><span>03</span>apps</a><a href="#trust"><span>04</span>trust</a><a href="#try"><span>05</span>try</a></nav>
-    <a class="status" href="#apps"><i class="dot"></i><span class="t">5 iPhone apps rebuilt:</span> MATCH</a>
-    <a class="gh" href="https://github.com/OWNER/reproducible-ipa" title="GitHub"><svg width="18" height="18" viewBox="0 0 16 16"><path fill="currentColor" d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg></a>
+    <nav class="links"><a href="#new"><span>01</span>why</a><a href="#how"><span>02</span>how</a><a href="#trust"><span>03</span>trust</a><a href="#try"><span>04</span>try</a></nav>
+    <a class="status" href="#new"><i class="dot"></i><span class="t">5 iPhone apps rebuilt:</span> MATCH</a>
+    <a class="gh" href="https://github.com/niddhogg/reproducible-ipa" title="GitHub"><svg width="18" height="18" viewBox="0 0 16 16"><path fill="currentColor" d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg></a>
   </div>
 </header>
 
@@ -286,31 +288,35 @@
       with a key-recovery tool, against Apple's terms, and sometimes with parts left out.</p>
     <div class="apps6">
       <div class="ac" style="--acc:#2aabee">
-        <div class="ac-head"><img class="ac-icon" src="img/telegram.png" alt=""><div><h3>Telegram</h3><small>iPhone 13.5 + Apple Watch</small></div></div>
+        <div class="ac-head"><span class="ai"><img class="ac-icon" src="img/telegram.png" alt=""><i class="ab" title="with its Apple Watch app"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="6" width="12" height="12" rx="3.5"/><path d="M9 6l.6-3.5h4.8L15 6M9 18l.6 3.5h4.8L15 18M12 9.5V12l1.6 1.2"/></svg></i></span><div><h3>Telegram</h3><small>iPhone 13.5 + Apple Watch</small></div></div>
         <div class="ac-before"><div class="tag">before</div><p>An official guide, but only through a jailbroken phone. Its own example of success lists the Watch app and five extensions as "can't be checked currently".</p></div>
-        <div class="ac-now"><span class="m">MATCH</span><p>The whole app, the Watch app included.</p></div>
+        <div class="ac-now"><span class="m">MATCH</span><p>All 16 executables, the Watch app included. Its prebuilt TDLib rebuilt from source too.</p></div>
       </div>
       <div class="ac" style="--acc:#3a76f0">
         <div class="ac-head"><img class="ac-icon" src="img/signal.png" alt=""><div><h3>Signal</h3><small>iPhone 8.40</small></div></div>
         <div class="ac-before"><div class="tag">before</div><p>No official guide for the iPhone app. A community project does check it, starting from decrypted App Store copies, which <a href="https://www.apple.com/legal/internet-services/itunes/us/terms.html">Apple's terms</a> forbid.</p></div>
-        <div class="ac-now"><span class="m">MATCH</span><p>All 21 executables, and the four libraries Signal ships prebuilt rebuilt from source.</p></div>
+        <div class="ac-now"><span class="m">MATCH</span><p>All 21 executables. The four libraries Signal ships prebuilt, rebuilt from source too.</p></div>
       </div>
       <div class="ac" style="--acc:#175ddc">
-        <div class="ac-head"><img class="ac-icon" src="img/bitwarden.png" alt=""><div><h3>Bitwarden</h3><small>iPhone 2026.11 + Apple Watch</small></div></div>
+        <div class="ac-head"><span class="ai"><img class="ac-icon" src="img/bitwarden.png" alt=""><i class="ab" title="with its Apple Watch app"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="6" width="12" height="12" rx="3.5"/><path d="M9 6l.6-3.5h4.8L15 6M9 18l.6 3.5h4.8L15 18M12 9.5V12l1.6 1.2"/></svg></i></span><div><h3>Bitwarden</h3><small>iPhone 2026.11 + Apple Watch</small></div></div>
         <div class="ac-before"><div class="tag">before</div><p>No reproducible-build guide for the iPhone app, and no community check. It does build on public CI and publish the IPA it uploads to Apple.</p></div>
-        <div class="ac-now"><span class="m">MATCH</span><p>The whole app, the Watch app and its widget included.</p></div>
+        <div class="ac-now"><span class="m">MATCH</span><p>All 13 executables, the Watch app included. Its Rust SDK rebuilt from source too.</p></div>
       </div>
       <div class="ac" style="--acc:#ff7139">
         <div class="ac-head"><img class="ac-icon" src="img/firefox.png" alt=""><div><h3>Firefox</h3><small>iPhone 162.0</small></div></div>
         <div class="ac-before"><div class="tag">before</div><p>No reproducible-build guide for the iPhone app, and no community check. Mozilla does keep the IPA it uploads to Apple public.</p></div>
-        <div class="ac-now"><span class="m">MATCH</span><p>All 21 executables, page by page.</p></div>
+        <div class="ac-now"><span class="m">MATCH</span><p>All 21 executables. NSS and NSPR taken as Mozilla publishes them.</p></div>
       </div>
       <div class="ac" style="--acc:#f6851b">
         <div class="ac-head"><img class="ac-icon" src="img/metamask.png" alt=""><div><h3>MetaMask</h3><small>iPhone 8.23</small></div></div>
         <div class="ac-before"><div class="tag">before</div><p>No guide for the iPhone app. <a href="https://walletscrutiny.com/iphone/io.metamask.MetaMask/">WalletScrutiny</a>, the project that checks wallets against their source, says it plainly: "Several years passed. Nobody could reproduce any iPhone app."</p></div>
-        <div class="ac-now"><span class="m">MATCH</span><p>The app and its JavaScript. Three closed SDKs inside, named.</p></div>
+        <div class="ac-now"><span class="m">MATCH</span><p>All 9 executables and the JavaScript. Three closed SDKs inside cannot be rebuilt: Braze, Veriff, Sumsub.</p></div>
       </div>
     </div>
+    <p style="margin-top:22px">Telegram for Mac 13.3.0 matched too, from the Mac App Store and from Telegram's site, but six
+      of its core files are not in the public source: <a href="https://github.com/niddhogg/telegram-macos-appstore-repro">we
+      reconstructed them</a>. A MATCH covers what the store
+      ships, not code an app downloads later, as MetaMask can.</p>
     <p class="caption">Sources read 2026-12-10 to 2026-12-13, from the vendors' repositories and the web; corrections welcome.</p>
 </div></section>
 
@@ -419,7 +425,7 @@
           </g>
           <text x="30" y="122" font-size="12.5" fill="#9aa1b8">some or all code pages encrypted</text>
 
-          <rect x="30" y="150" width="420" height="200" rx="14" fill="#141823" stroke="#2a2f40"/>
+          <rect x="30" y="150" width="456" height="200" rx="14" fill="#141823" stroke="#2a2f40"/>
           <text x="50" y="178" font-size="13.5" font-weight="700" fill="#eceef6">Apple's signature (CodeDirectory v0x20500, signed by Apple)</text>
           <text x="50" y="208" font-size="12.5" fill="#9aa1b8">hashes of the pages as delivered (encrypted)</text>
           <g fill="#0d0f16" stroke="#55607e"><rect x="50" y="218" width="58" height="26" rx="5"/><rect x="114" y="218" width="58" height="26" rx="5"/><rect x="178" y="218" width="58" height="26" rx="5"/><rect x="242" y="218" width="58" height="26" rx="5"/><rect x="306" y="218" width="58" height="26" rx="5"/><rect x="370" y="218" width="58" height="26" rx="5"/></g>
@@ -438,7 +444,7 @@
           <text x="782" y="130" font-size="12.5" fill="#9aa1b8">SHA-256 of each 4 KB page</text>
           <g fill="#1b2150" stroke="#8ea0ff"><rect x="600" y="150" width="50" height="26" rx="5"/><rect x="656" y="150" width="50" height="26" rx="5"/><rect x="712" y="150" width="50" height="26" rx="5"/><rect x="768" y="150" width="50" height="26" rx="5"/><rect x="824" y="150" width="50" height="26" rx="5"/><rect x="880" y="150" width="50" height="26" rx="5"/></g>
           <g font-family="ui-monospace, Menlo, monospace" font-size="10.5" fill="#8ea0ff"><text x="605" y="168">5b07..</text><text x="661" y="168">d91a..</text><text x="717" y="168">0c4e..</text><text x="773" y="168">a8f3..</text><text x="829" y="168">3e21..</text><text x="885" y="168">96bd..</text></g>
-          <path d="M600 163 C 520 170, 520 290, 452 297" fill="none" stroke="#7cff9e" stroke-width="2.5" stroke-dasharray="7 5" marker-end="url(#arg)"/>
+          <path d="M600 163 C 535 170, 545 290, 490 297" fill="none" stroke="#7cff9e" stroke-width="2.5" stroke-dasharray="7 5" marker-end="url(#arg)"/>
           <defs><marker id="arg" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#7cff9e"/></marker></defs>
           <rect x="560" y="228" width="370" height="122" rx="14" fill="#0f2a1a"/>
           <text x="745" y="262" text-anchor="middle" font-size="16" font-weight="800" fill="#7cff9e">every page equal: MATCH</text>
@@ -453,9 +459,9 @@
     <p>Apple does not describe it in its developer documentation. Three things establish it:</p>
     <div class="grid3" style="margin-top:18px">
       <div class="card"><div class="n">1 · APPLE'S OWN SOURCE</div><h3>Declared and used by Apple</h3>
-        <p>The XNU kernel declares the field (<code>cs_blobs.h</code>, <code>preEncryptOffset</code>). Apple's code-signing
-          library names it "pre-encrypt hash slots", and its <code>validateSlot(..., preEncrypt)</code> makes exactly
-          this comparison.</p></div>
+        <p>The iOS and macOS kernel <a href="https://github.com/apple-oss-distributions/xnu/blob/xnu-12377.121.6/osfmk/kern/cs_blobs.h#L251">declares the field</a>. Apple's code-signing library names it
+          <a href="https://github.com/apple-oss-distributions/Security/blob/Security-61901.120.67/OSX/libsecurity_codesigning/lib/codedirectory.h#L216">"pre-encrypt hash slots"</a> and has <a href="https://github.com/apple-oss-distributions/Security/blob/Security-61901.120.67/OSX/libsecurity_codesigning/lib/StaticCode.cpp#L1325">a check</a> that hashes every page of an
+          app and compares it with this table. This tool makes the same comparison.</p></div>
       <div class="card"><div class="n">2 · MEASUREMENT</div><h3>Over a million pages, no mismatch</h3>
         <p>We compared the table with real code wherever that code can be read: the unencrypted pages of 100+ popular
           apps, and the Mac copies of 22 of them, where almost nothing is encrypted. Every page matched.</p></div>
@@ -478,7 +484,7 @@
       <tr><td>What is compared</td><td>the decrypted files; Telegram's guide lists its extensions and Watch app as not checked</td><td class="new">every file byte for byte, every code page by Apple's signed hashes; asset catalogs by content</td></tr>
       <tr><td>Platforms</td><td>iPhone</td><td class="new">iPhone, Apple Watch, Mac App Store, Mac apps from the developer's site</td></tr>
       <tr><td>Apple Watch apps</td><td>left unchecked (Telegram's guide)</td><td class="new">checked, inside the iPhone app, both slices</td></tr>
-      <tr><td>Your own phone's copy</td><td>yes, as the phone's iOS shows it, if you can jailbreak it</td><td class="new">no: the copy the App Store serves for that version</td></tr>
+      <tr><td>The copy on your own phone</td><td>yes, if the phone is jailbroken; tools without a jailbreak work on a downloaded copy</td><td class="new">no: the copy the App Store serves. On a Mac, yes: the iPhone app you installed</td></tr>
     </table>
     <p class="caption">We found no earlier check against source without decryption, no checked Apple Watch app, and no Mac
       App Store app checked byte for byte. "Not found" is not "never done"; corrections welcome.</p>
@@ -518,47 +524,15 @@
           <li><b>For developers:</b> publish a manifest with every release, and your users get the one-minute check.</li>
           <li>Everything Apple may change in a copy is a closed list of fixed rules (<code>reproducible-ipa --rules</code>);
             any other difference is <span class="badge bad">NO MATCH</span>. Asset catalogs are opened and compared
-            entry by entry; only icons actool renders at build time may differ, by a random name and rendering noise of at
-            most 4/255.</li>
+            entry by entry; only icons and pictures Xcode draws at build time may differ, within fixed limits
+            (experimental).</li>
         </ul>
       </div>
     </div>
   </div>
 </section>
 
-<section id="apps" class="alt">
-  <div class="wrap">
-    <div class="kicker">Tested on five apps</div>
-    <h2>Five iPhone apps, rebuilt from source: all MATCH</h2>
-    <div class="grid3" style="margin-top:20px">
-      <div class="card"><span class="badge ok">MATCH</span><h3 style="margin-top:12px">Telegram 13.5 + Apple Watch</h3>
-        <p>913 files identical, all 16 executables: 14 in the iPhone app, 2 in the Watch app (arm64_32, arm64);
-          48,980 encrypted pages matched Apple's pre-encryption hashes, 14,864 of them in the Watch app. The Watch app's
-          prebuilt TDLib rebuilt from its own source too.</p></div>
-      <div class="card"><span class="badge ok">MATCH</span><h3 style="margin-top:12px">Signal 8.40</h3>
-        <p>21 of 21 executables: the app, its two extensions, and the Swift packages Xcode embeds as frameworks. The four
-          libraries Signal ships prebuilt, libsignal, RingRTC, WebRTC and MobileCoin, rebuilt from source too.</p></div>
-      <div class="card"><span class="badge ok">MATCH</span><h3 style="margin-top:12px">Bitwarden 2026.11.0 + Apple Watch</h3>
-        <p>13 executables, the Watch app and its widget in both slices. Its Rust SDK rebuilt from source too: identical to
-          the one Bitwarden publishes.</p></div>
-      <div class="card"><span class="badge ok">MATCH</span><h3 style="margin-top:12px">Firefox 162.0</h3>
-        <p>21 executables, page by page. Images actool derives from PDFs depend on the build machine's JPEG decoder and
-          anti-aliasing: compared within fixed rules. NSS and NSPR taken as Mozilla publishes them.</p></div>
-      <div class="card"><span class="badge ok">MATCH</span><h3 style="margin-top:12px">MetaMask 8.23.0</h3>
-        <p>9 executables and the JavaScript bundle, byte for byte. <b>But</b> three closed libraries inside (Braze,
-          Veriff, Sumsub) that nobody outside can rebuild, and the app can replace its JavaScript after install: the MATCH
-          covers what the store ships.</p></div>
-      <div class="card"><span class="badge ok">MATCH</span><h3 style="margin-top:12px">And Telegram for Mac</h3>
-        <p>13.3.0, from the Mac App Store and from Telegram's site. Mac apps are not encrypted, so that check needs no
-          Apple hash at all: <a href="https://github.com/OWNER/telegram-macos-appstore-repro">what it took</a>.</p></div>
-    </div>
-    <p style="margin-top:26px">Every executable compared page by page, every other file byte for byte, asset catalogs by
-      content. Recipe published: <a href="https://github.com/OWNER/telegram-ios-repro">telegram-ios-repro</a>; the other four are being
-      prepared.</p>
-  </div>
-</section>
-
-<section id="trust">
+<section id="trust" class="alt">
   <div class="wrap">
     <div class="kicker">Can Apple's hash be trusted?</div>
     <h2>We played a developer trying to cheat it</h2>
@@ -600,7 +574,7 @@
   </div>
 </section>
 
-<section class="alt">
+<section>
   <div class="wrap">
     <div class="kicker">Does it catch a change?</div>
     <h2>One number in the source, and the check fails</h2>
@@ -621,7 +595,7 @@
   </div>
 </section>
 
-<section>
+<section class="alt">
   <div class="wrap">
     <div class="kicker">What a MATCH proves</div>
     <h2>Trust Apple, verify the developer</h2>
@@ -632,8 +606,8 @@
           <text x="44" y="56" font-size="16" font-weight="800" fill="#eceef6">Apple: trusted</text>
           <text x="44" y="84" font-size="13.5" fill="#9aa1b8">controls the hardware, the operating system and delivery.</text>
           <text x="44" y="106" font-size="13.5" fill="#9aa1b8">It could give one person another app, or another iOS.</text>
-          <text x="44" y="128" font-size="13.5" fill="#9aa1b8">Nothing running on Apple's hardware rules that out,</text>
-          <text x="44" y="150" font-size="13.5" fill="#9aa1b8">a decrypted copy on a jailbroken phone included.</text>
+          <text x="44" y="128" font-size="13.5" fill="#9aa1b8">A jailbreak lets experts look for that, but not rule it out:</text>
+          <text x="44" y="150" font-size="13.5" fill="#9aa1b8">they look through the same iOS they are checking.</text>
           <text x="44" y="186" font-size="13.5" fill="#6b7290">Every app on Apple's platforms is in this position.</text>
           <rect x="500" y="20" width="440" height="190" rx="16" fill="#0f2a1a"/>
           <text x="524" y="56" font-size="16" font-weight="800" fill="#7cff9e">The developer: verified</text>
@@ -645,19 +619,16 @@
         </g>
       </svg>
     </div>
-    <p>So decrypting a copy adds nothing against the developer that Apple's pre-encryption hashes do not already give, and
-      nothing against Apple one could rely on. Decrypting your own copy, the way Telegram's
-      guide describes, is another route to the same answer: it compares the plain bytes instead of their hashes. It is
-      not more independent, though: Apple's own code on the phone does the decrypting, the jailbreak changes the system
-      being checked, and it breaks Apple's terms. But the copy installed on one particular phone cannot be
-      checked by anyone today, with or without a jailbreak, without relying on that phone's operating system, which is
-      Apple's. That part stays with Apple, for every app on its platforms.</p>
+    <p>Decrypting the App Store copy answers the same question by another route: it compares plain bytes instead of their
+      hashes. Against the developer it adds nothing, and it is no more independent of Apple, whose system does the
+      decrypting. What is really running on one particular phone is another question: on a current iPhone you have
+      to take its own iOS's word for it.</p>
     <div class="card easier">
       <div class="ez-t">
         <div class="n">ONE MORE CHECK, IF YOU HAVE A MAC</div>
         <h3>The copy you installed</h3>
-        <p>On an iPhone you cannot read the installed app without a jailbreak. On an Apple Silicon Mac you can: install the
-          iPhone app there, and Apple encrypts at most one 4 KB page per executable. The rest is compared byte for byte.</p>
+        <p>Without a jailbreak, iOS does not let you read an installed app. macOS does: install the iPhone app on an Apple Silicon Mac,
+          and Apple encrypts at most one 4 KB page per executable. The rest is compared byte for byte.</p>
         <p class="ez-c">Only if the developer offers the iPhone app on Macs. Telegram and Signal do not.</p>
       </div>
       <div class="ez-v">
@@ -692,13 +663,14 @@
   </div>
 </section>
 
-<section id="try" class="alt">
+<section id="try">
   <div class="wrap">
     <div class="kicker">Check it yourself</div>
     <h2>One command: the App Store copy against a build</h2>
     <p>Python 3.8 or newer, standard library only; the tool only reads its inputs. Tested on macOS and Linux, not yet on
       Windows. The App Store copy can be a bundle id (downloaded with ipatool, your own Apple Account), an .ipa, or the
-      iPhone app installed on your Mac.</p>
+      iPhone app installed on your Mac. ipatool is not Apple's software, and Apple's terms allow access to the store only
+      with Apple's; the copy macOS installed needs no other tool.</p>
 <pre><span class="c"># the App Store copy of Telegram 13.5 against your own build from source</span>
 <span class="k">./reproducible-ipa</span> ph.telegra.Telegraph my-build.ipa --version-id 896515099
 
@@ -709,6 +681,17 @@
        except only the differences RULES allow.</pre>
     <p>Your build's signature does not matter: a build signed for development, or by another team, passes, with the
       differences its profile makes named in a note. To trust nobody but Apple, rebuild with a recipe.</p>
+    <h3 style="margin-top:34px">What matters most: the code</h3>
+    <table class="vs">
+      <tr><th>What</th><th>How it is checked</th><th>Weight</th></tr>
+      <tr><td>Code: every page of every executable, the Watch app included</td><td>by the hashes in Apple's signature</td><td class="new"><b>The main check.</b> This is what the tool is for</td></tr>
+      <tr><td>Other files: texts, settings, data</td><td>byte for byte</td><td>a bonus</td></tr>
+      <tr><td>Images and asset catalogs</td><td>by content, some within a tolerance</td><td>a bonus, experimental</td></tr>
+    </table>
+    <p class="caption">Xcode draws some images anew on every build, a little differently on another Mac, so the image check can
+      be wrong either way: refuse a harmless image, or miss a faint change. The output lists every executable on its own.
+      One exception: React Native apps such as MetaMask ship their JavaScript as a file, and there the byte-for-byte
+      comparison is part of the main check.</p>
     <h3 style="margin-top:34px">For developers: make your app cheap to check</h3>
     <ul class="clean">
       <li>Publish the source of each release, every submodule included, no later than the release.</li>
@@ -717,7 +700,7 @@
       <li>Build twice and compare; if the compiler varies for a file, say so and publish which variant shipped.</li>
       <li>Publish a manifest per release (<code>reproducible-ipa manifest</code>), and avoid closed binary SDKs, or say
         which ones you ship.</li>
-      <li>Ship app icons as finished images where you can: icons actool renders at build time are the one part compared with a tolerance (everything else in asset catalogs, nib files and storyboards compares exactly).</li>
+      <li>Ship app icons as finished images where you can: icons and pictures Xcode draws at build time are the one part compared with a tolerance (everything else in asset catalogs, nib files and storyboards compares exactly).</li>
     </ul>
   </div>
 </section>
@@ -725,10 +708,10 @@
 <footer>
   <div class="wrap">
     <div class="repos">
-      <a href="https://github.com/OWNER/reproducible-ipa">reproducible-ipa<small>the tool, docs, examples</small></a>
-      <a href="https://github.com/OWNER/telegram-ios-repro">telegram-ios-repro<small>iPhone 13.5 + Watch, TDLib</small></a>
-      <a href="https://github.com/OWNER/telegram-macos-appstore-repro">telegram-macos-appstore-repro<small>Mac App Store 13.3.0</small></a>
-      <a href="https://github.com/OWNER/telegram-macos-direct-repro">telegram-macos-direct-repro<small>Mac site download 13.3.0</small></a>
+      <a href="https://github.com/niddhogg/reproducible-ipa">reproducible-ipa<small>the tool, docs, examples</small></a>
+      <a href="https://github.com/niddhogg/telegram-ios-repro">telegram-ios-repro<small>iPhone 13.5 + Watch, TDLib</small></a>
+      <a href="https://github.com/niddhogg/telegram-macos-appstore-repro">telegram-macos-appstore-repro<small>Mac App Store 13.3.0</small></a>
+      <a href="https://github.com/niddhogg/telegram-macos-direct-repro">telegram-macos-direct-repro<small>Mac site download 13.3.0</small></a>
     </div>
     <p>Built and tested by Volodymyr Duchenchuk; not affiliated with Apple, Telegram, Signal, Mozilla, Bitwarden or MetaMask. Corrections and reports welcome.
       MIT license.</p>

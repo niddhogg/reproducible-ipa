@@ -1,7 +1,7 @@
 # Checking a new release
 
 Steps for a person or an agent checking that a new App Store release matches its public source. Use a rebuild repository
-([telegram-ios-repro](../../telegram-ios-repro)) as the model and an example folder
+([telegram-ios-repro](https://github.com/niddhogg/telegram-ios-repro)) as the model and an example folder
 ([examples/telegram-ios-13.5](../examples/telegram-ios-13.5)) for what to publish.
 
 **Never claim a result that a command did not print.** A difference that no rule allows is a finding: stop and find its
@@ -43,7 +43,7 @@ Plant one changed line in the source, rebuild, make a manifest and check the rea
 
 ## 5. Publishing
 
-- Publish the manifest, the full output of `check`, and the recipe. Never publish app files (`.ipa`, `.app`), account data
+- Publish the manifest, the full output of the check, and the recipe. Never publish app files (`.ipa`, `.app`), account data
   (`iTunesMetadata.plist`, receipts), credentials, build arguments that are secret, or local user names and paths:
   search the outputs for them before committing.
 - Wording: a MATCH shows that the developer shipped exactly the build the published source produces. It says nothing about

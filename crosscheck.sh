@@ -3,9 +3,9 @@
 # An independent second opinion on reproducible-ipa, with Apple's own tools only (codesign, lipo, otool) and shasum:
 # no code of this project reads the signature. For every executable and architecture it takes the page hashes that the
 # signature of the CHECKED copy (Mac App Store, Developer ID) carries, as codesign prints them, and compares them with
-# shasum of the same pages of the REFERENCE build (your build from source). Page 0 holds the header; for it, the
-# load-command fields that differ are checked: a re-signed copy may differ only in the signature's size fields (and in
-# LC_UUID, the build identifier, which is noted).
+# shasum of the same pages of the REFERENCE build (your build from source). Page 0 holds the header, and code may follow
+# it on the same page: everything after the load commands must be equal byte for byte, and of the load commands only the
+# signature's size fields may differ (and LC_UUID, the build identifier, which is noted).
 # First, codesign --verify --deep --strict checks that the CHECKED copy's signatures are valid, so the page hashes read
 # from them are the signed ones. Every other file is compared with shasum; this script does not judge non-code
 # differences (it points to reproducible-ipa's rules for them). macOS only. Pages Apple encrypted (iPhone apps) cannot
@@ -33,9 +33,16 @@ header_end() {                 # THIN_FILE -> end of the Mach-O header and load 
   otool -h "$1" | awk 'NR == 4 { print $7 + 32 }'
 }
 
-# the only load-command fields a re-signed copy may differ in: the signature's size and the segment that holds it
-SIGNATURE_FIELDS="datasize filesize vmsize"
-not_signature_field() { case " $SIGNATURE_FIELDS uuid " in *" $1 "*) return 1;; esac; return 0; }
+load_commands() {              # THIN_FILE -> one line per field: "LC_SEGMENT_64/__TEXT/__text.size 0x10"
+  otool -l "$1" | awk '
+    $1 == "Load" { cmd = seg = sect = ""; next }
+    $1 == "cmd" { cmd = $2 } $1 == "sectname" { sect = $2 } $1 == "segname" { seg = $2 }
+    NF > 1 { f = $1; $1 = ""; print cmd "/" seg "/" sect "." f $0 }'
+}
+
+# the only load-command fields a re-signed copy may differ in: the size of the signature and of the segment that holds it
+SIGNATURE_FIELDS="LC_CODE_SIGNATURE//.datasize LC_SEGMENT_64/__LINKEDIT/.filesize LC_SEGMENT_64/__LINKEDIT/.vmsize"
+not_signature_field() { case " $SIGNATURE_FIELDS LC_UUID//.uuid " in *" $1 "*) return 1;; esac; return 0; }
 
 while IFS= read -r -d '' f; do
   rel="${f#$C/}"
@@ -46,7 +53,9 @@ while IFS= read -r -d '' f; do
     if cmp -s "$f" "$R/$rel"; then same=$((same + 1)); else echo "differs (not code; see reproducible-ipa rules): $rel"; fi
     continue
   fi
-  for arch in $(lipo -archs "$f"); do
+  archs=$(lipo -archs "$f" 2>&1); rarchs=$(lipo -archs "$R/$rel" 2>&1)
+  if [ "$archs" != "$rarchs" ]; then echo "$rel: architectures $archs, the reference has $rarchs"; bad=$((bad + 1)); continue; fi
+  for arch in $archs; do
     lipo -thin "$arch" "$f" -output "$T/c" 2>/dev/null || cp "$f" "$T/c"
     lipo -thin "$arch" "$R/$rel" -output "$T/r" 2>/dev/null || cp "$R/$rel" "$T/r"
     page_hashes_of_signature "$f" "$arch" > "$T/sig"
@@ -60,21 +69,28 @@ while IFS= read -r -d '' f; do
     if [ "$m" != "$n" ]; then echo "$rel [$arch]: $n pages signed, the reference has $m"; bad=$((bad + 1)); continue; fi
     he=$(header_end "$T/r"); last_header_page=$(( (he - 1) / ps ))
     beyond=$(for p in $diffpages; do [ "$p" -gt "$last_header_page" ] && printf "%d " "$p"; done)
-    fields=$(diff <(otool -l "$T/c" | tail -n +2) <(otool -l "$T/r" | tail -n +2) | grep '^[<>]' | sed -E 's/^[<>] +//' \
-             | awk '{ print $1 }' | sort -u | tr '\n' ' ')
+    fields=$(diff <(load_commands "$T/c") <(load_commands "$T/r") | awk '/^[<>]/ { print $2 }' | sort -u | tr '\n' ' ')
     other=$(for x in $fields; do not_signature_field "$x" && printf "%s " "$x"; done)
+    cmp -s <(head -c 32 "$T/c") <(head -c 32 "$T/r") || other="${other}mach_header "
+    # what follows the load commands on the header pages: code or padding, equal byte for byte
+    end=$(( (last_header_page + 1) * ps )); [ "$end" -gt "$lim" ] && end=$lim
+    cmp -s <(head -c "$end" "$T/c" | tail -c +$((he + 1))) <(head -c "$end" "$T/r" | tail -c +$((he + 1))) || other="${other}bytes_after_the_load_commands "
     if [ -z "$diffpages" ]; then echo "$rel [$arch]: all $n pages equal"
     elif [ -z "$beyond" ] && [ -z "$other" ]; then
-      note=""; case " $fields " in *" uuid "*) note=" (and LC_UUID, the build identifier: reproducible-ipa rule 4)";; esac
+      note=""; case " $fields " in *" LC_UUID//.uuid "*) note=" (and LC_UUID, the build identifier: reproducible-ipa rule 4)";; esac
       echo "$rel [$arch]: $n pages; all code pages equal; header pages ${diffpages}differ only in the signature size fields$note"
     else
       if [ -n "$beyond" ]; then
         what="$(echo $beyond | wc -w | tr -d ' ') of $n, first: $(echo $beyond | cut -d' ' -f1-8)"
       else what="header only"; fi
-      echo "$rel [$arch]: PAGES DIFFER: $what${other:+; header fields beyond the signature: $other}"; bad=$((bad + 1))
+      echo "$rel [$arch]: PAGES DIFFER: $what${other:+; differs beyond the signature: $other}"; bad=$((bad + 1))
     fi
   done
 done < <(find "$C" -type f -print0)
+while IFS= read -r -d '' f; do
+  rel="${f#$R/}"; case "$rel" in */_CodeSignature/*|*/embedded.provisionprofile) continue;; esac
+  [ -f "$C/$rel" ] || { echo "MISSING in the checked copy: $rel"; bad=$((bad + 1)); }
+done < <(find "$R" -type f -print0)
 echo "files: $total, non-code files identical: $same"
 [ "$bad" -eq 0 ] && echo "crosscheck: every code page equal; headers differ only in the signature size fields (and LC_UUID where noted)" || echo "crosscheck: $bad problem(s)"
 [ "$bad" -eq 0 ]
