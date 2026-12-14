@@ -12,8 +12,8 @@ the shipped code does exactly what our reconstruction says. Only the source ther
 | Mac 13.3.0, Mac App Store | MATCH, six core files reconstructed, SharedCore's `LC_UUID` differs | much harder | source not on GitHub, a mix of toolchains, random orders, a Swift compiler that varies |
 | Mac 13.3.0, osx.telegram.org | MATCH, the same six files reconstructed, one function from two compiler runs, SharedCore's `LC_UUID` differs | a little more on top | a second build of the same version, its own varying files |
 
-Recipes: [telegram-ios-repro](https://github.com/niddhogg/telegram-ios-repro), [telegram-macos-appstore-repro](https://github.com/niddhogg/telegram-macos-appstore-repro),
-[telegram-macos-direct-repro](https://github.com/niddhogg/telegram-macos-direct-repro).
+Recipes: [reproducible-telegram-ios](https://github.com/niddhogg/reproducible-telegram-ios), [reproducible-telegram-macos-appstore](https://github.com/niddhogg/reproducible-telegram-macos-appstore),
+[reproducible-telegram-macos-direct](https://github.com/niddhogg/reproducible-telegram-macos-direct).
 
 ## iPhone 13.5 (37946): nearly deterministic, but tied to Telegram's machine
 

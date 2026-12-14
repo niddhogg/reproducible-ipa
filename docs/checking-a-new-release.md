@@ -1,7 +1,7 @@
 # Checking a new release
 
 Steps for a person or an agent checking that a new App Store release matches its public source. Use a rebuild repository
-([telegram-ios-repro](https://github.com/niddhogg/telegram-ios-repro)) as the model and an example folder
+([reproducible-telegram-ios](https://github.com/niddhogg/reproducible-telegram-ios)) as the model and an example folder
 ([examples/telegram-ios-13.5](../examples/telegram-ios-13.5)) for what to publish.
 
 **Never claim a result that a command did not print.** A difference that no rule allows is a finding: stop and find its

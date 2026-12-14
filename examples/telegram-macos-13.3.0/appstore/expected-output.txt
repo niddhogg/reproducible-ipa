@@ -1,5 +1,5 @@
 Checked copy:   ru.keepcoder.Telegram 13.3.0 (283611)
-Reference:      ru.keepcoder.Telegram 13.3.0 (283611)  telegram-macos 7dde3d61f186f17a62daf8cefd0a431f800992e8 + telegram-ios 30eae38cf988f4c560f4b9e5c9401ef0b0bc530d (public) + six core files written by us to match the shipped app (the release pins f58daae7060b, not found on GitHub); recipe: telegram-macos-appstore-repro
+Reference:      ru.keepcoder.Telegram 13.3.0 (283611)  telegram-macos 7dde3d61f186f17a62daf8cefd0a431f800992e8 + telegram-ios 30eae38cf988f4c560f4b9e5c9401ef0b0bc530d (public) + six core files written by us to match the shipped app (the release pins f58daae7060b, not found on GitHub); recipe: reproducible-telegram-macos-appstore
 
 Files identical byte for byte: 267; asset catalogs compared by content: 1; symbolic links identical: 3
 Asset catalogs: 2872 renditions, 2865 identical; actool-rendered icons: 7 with the same pixels under a random temporary name, 0 within the pixel tolerance of rule 6
@@ -200,5 +200,5 @@ Notes:
   Contents/XPCServices/WidgetService.xpc/Contents/MacOS/WidgetService [x86_64]: Apple Mac App Store signature valid (chain to Apple Root CA b0b1730e...)
   Contents/XPCServices/WidgetService.xpc/Contents/Resources/WidgetSandbox_WidgetSandboxResources.bundle/Contents/Info.plist: ['BuildMachineOSBuild'] differs: another build machine (rule 5)
 
-MATCH: the App Store copy is the reference build 13.3.0 (283611) telegram-macos 7dde3d61f186f17a62daf8cefd0a431f800992e8 + telegram-ios 30eae38cf988f4c560f4b9e5c9401ef0b0bc530d (public) + six core files written by us to match the shipped app (the release pins f58daae7060b, not found on GitHub); recipe: telegram-macos-appstore-repro
+MATCH: the App Store copy is the reference build 13.3.0 (283611) telegram-macos 7dde3d61f186f17a62daf8cefd0a431f800992e8 + telegram-ios 30eae38cf988f4c560f4b9e5c9401ef0b0bc530d (public) + six core files written by us to match the shipped app (the release pins f58daae7060b, not found on GitHub); recipe: reproducible-telegram-macos-appstore
        except only the differences RULES allow.

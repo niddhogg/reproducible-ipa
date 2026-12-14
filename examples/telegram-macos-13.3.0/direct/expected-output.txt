@@ -1,5 +1,5 @@
 Checked copy:   ru.keepcoder.Telegram 13.3.0 (283611)
-Reference:      ru.keepcoder.Telegram 13.3.0 (283611)  telegram-macos 7dde3d61f186f17a62daf8cefd0a431f800992e8 + telegram-ios 30eae38cf988f4c560f4b9e5c9401ef0b0bc530d (public) + six core files written by us to match the shipped app (the release pins f58daae7060b, not found on GitHub); site download (Stable); recipe: telegram-macos-direct-repro
+Reference:      ru.keepcoder.Telegram 13.3.0 (283611)  telegram-macos 7dde3d61f186f17a62daf8cefd0a431f800992e8 + telegram-ios 30eae38cf988f4c560f4b9e5c9401ef0b0bc530d (public) + six core files written by us to match the shipped app (the release pins f58daae7060b, not found on GitHub); site download (Stable); recipe: reproducible-telegram-macos-direct
 
 Files identical byte for byte: 297; asset catalogs compared by content: 1; symbolic links identical: 8
 Asset catalogs: 2872 renditions, 2865 identical; actool-rendered icons: 7 with the same pixels under a random temporary name, 0 within the pixel tolerance of rule 6
@@ -188,5 +188,5 @@ Notes:
   Contents/XPCServices/WidgetService.xpc/Contents/Resources/WidgetSandbox_WidgetSandboxResources.bundle/Contents/Info.plist: ['BuildMachineOSBuild'] differs: another build machine (rule 5)
   Developer ID: every executable is signed by team 6N38VWS5BX (--team); outside the App Store the developer signs, not Apple
 
-MATCH: the downloaded copy (Developer ID) is the reference build 13.3.0 (283611) telegram-macos 7dde3d61f186f17a62daf8cefd0a431f800992e8 + telegram-ios 30eae38cf988f4c560f4b9e5c9401ef0b0bc530d (public) + six core files written by us to match the shipped app (the release pins f58daae7060b, not found on GitHub); site download (Stable); recipe: telegram-macos-direct-repro
+MATCH: the downloaded copy (Developer ID) is the reference build 13.3.0 (283611) telegram-macos 7dde3d61f186f17a62daf8cefd0a431f800992e8 + telegram-ios 30eae38cf988f4c560f4b9e5c9401ef0b0bc530d (public) + six core files written by us to match the shipped app (the release pins f58daae7060b, not found on GitHub); site download (Stable); recipe: reproducible-telegram-macos-direct
        except only the differences RULES allow.

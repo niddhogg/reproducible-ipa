@@ -11,5 +11,5 @@ still match Apple's pre-encryption hashes and one does not. Everything else in t
 without the change gives MATCH (the recipe's own result), and after restoring the source the rebuild was byte-identical
 to the build before the control.
 
-Script: `13.5/control.sh` in [telegram-ios-repro](https://github.com/niddhogg/telegram-ios-repro) (run `build.sh` once first; the control
+Script: `13.5/control.sh` in [reproducible-telegram-ios](https://github.com/niddhogg/reproducible-telegram-ios) (run `build.sh` once first; the control
 rebuild takes a few minutes from Bazel's cache). Run on 2026-12-10.

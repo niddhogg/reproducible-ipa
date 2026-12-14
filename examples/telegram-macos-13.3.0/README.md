@@ -22,8 +22,8 @@ names cannot be recovered from a stripped binary.
 [controls/](controls): one line (backdoor) and one word (subtle) of Telegram's source changed and rebuilt; the check says
 NO MATCH and names the executable, and so does crosscheck.sh (outputs next to each). Unchanged rebuild: MATCH.
 
-The recipes are in [telegram-macos-appstore-repro](https://github.com/niddhogg/telegram-macos-appstore-repro) and
-[telegram-macos-direct-repro](https://github.com/niddhogg/telegram-macos-direct-repro). The source of both manifests is telegram-macos
+The recipes are in [reproducible-telegram-macos-appstore](https://github.com/niddhogg/reproducible-telegram-macos-appstore) and
+[reproducible-telegram-macos-direct](https://github.com/niddhogg/reproducible-telegram-macos-direct). The source of both manifests is telegram-macos
 `7dde3d61f186f17a62daf8cefd0a431f800992e8` with telegram-ios `30eae38cf988f4c560f4b9e5c9401ef0b0bc530d`, plus six core
 files we wrote to match the shipped app, because the core commit the release pins (`f58daae7060b`) is not on
 GitHub. For those six files the MATCH is as strong about behavior as for the rest: the shipped code does exactly what our

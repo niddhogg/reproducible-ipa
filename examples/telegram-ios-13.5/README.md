@@ -22,4 +22,4 @@ gets exactly 13.5, also after newer versions are out; 13.5 was the current versi
 - The Watch app's API id and hash are in the manifest only as one hash of both values (`--private-plist-key`).
 
 The manifest comes from our rebuild. The recipe (environment, patches, build script) and the rebuild of the Watch app's
-TDLib package are in [telegram-ios-repro](https://github.com/niddhogg/telegram-ios-repro).
+TDLib package are in [reproducible-telegram-ios](https://github.com/niddhogg/reproducible-telegram-ios).

@@ -1,5 +1,5 @@
 Checked copy:   ph.telegra.Telegraph 13.5 (37946)
-Reference:      ph.telegra.Telegraph 13.5 (37946)  Telegram-iOS release-13.5 (4334a025cfdfcbf10ed5d98d5f07914797e7c19f), rebuilt from public source with the Apple Watch app; recipe: telegram-ios-repro 13.5/
+Reference:      ph.telegra.Telegraph 13.5 (37946)  Telegram-iOS release-13.5 (4334a025cfdfcbf10ed5d98d5f07914797e7c19f), rebuilt from public source with the Apple Watch app; recipe: reproducible-telegram-ios 13.5/
 
 Files identical byte for byte: 913; asset catalogs compared by content: 1
 Asset catalogs: 5867 renditions, 5861 identical; actool-rendered icons: 0 with the same pixels under a random temporary name, 6 within the pixel tolerance of rule 6; 2 PNG icon(s) within it
@@ -73,5 +73,5 @@ Notes:
   Watch/tgwatch Watch App.app/tgwatch Watch App [arm64]: Apple App Store signature valid (chain to Apple Root CA b0b1730e...)
   Watch/tgwatch Watch App.app/tgwatch Watch App [arm64_32]: Apple App Store signature valid (chain to Apple Root CA b0b1730e...)
 
-MATCH: the App Store copy is the reference build 13.5 (37946) Telegram-iOS release-13.5 (4334a025cfdfcbf10ed5d98d5f07914797e7c19f), rebuilt from public source with the Apple Watch app; recipe: telegram-ios-repro 13.5/
+MATCH: the App Store copy is the reference build 13.5 (37946) Telegram-iOS release-13.5 (4334a025cfdfcbf10ed5d98d5f07914797e7c19f), rebuilt from public source with the Apple Watch app; recipe: reproducible-telegram-ios 13.5/
        except only the differences RULES allow.

@@ -23,7 +23,7 @@ Full outputs: [expected-output/](expected-output). crosscheck.sh, with Apple's t
 ## How they were made
 
 1. Rebuild Telegram for Mac 13.3.0 from source so that it matches the Mac App Store copy (`MATCH`; recipe:
-   telegram-macos-appstore-repro).
+   reproducible-telegram-macos-appstore).
 2. Apply one patch to `packages/HiddenChats/Sources/HiddenChats/HiddenChatsVisibility.swift`, recompile that one file for
    arm64 and x86_64 with the exact compiler command of the archive build, and relink `Telegram`.
 3. `reproducible-ipa manifest` of the changed app, then the check of the Mac App Store copy against it.

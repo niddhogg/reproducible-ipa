@@ -33,14 +33,14 @@ key-recovery tool, against Apple's terms, and sometimes with parts left out.
 
 | App | Before | Now |
 |---|---|---|
-| <img src="docs/img/telegram.png" width="44" alt=""><br>**Telegram** 13.5 + Apple Watch | An official guide, but only through a jailbroken phone. Its own example of success lists the Watch app and five extensions as "can't be checked currently". | **MATCH.** All 16 executables, the Watch app included. Its prebuilt TDLib rebuilt from source too. [Recipe](https://github.com/niddhogg/telegram-ios-repro) |
+| <img src="docs/img/telegram.png" width="44" alt=""><br>**Telegram** 13.5 + Apple Watch | An official guide, but only through a jailbroken phone. Its own example of success lists the Watch app and five extensions as "can't be checked currently". | **MATCH.** All 16 executables, the Watch app included. Its prebuilt TDLib rebuilt from source too. [Recipe](https://github.com/niddhogg/reproducible-telegram-ios) |
 | <img src="docs/img/signal.png" width="44" alt=""><br>**Signal** 8.40 | No official guide for the iPhone app. A community project does check it, starting from decrypted App Store copies. | **MATCH.** All 21 executables. The four libraries Signal ships prebuilt (libsignal, RingRTC, WebRTC, MobileCoin), rebuilt from source too. |
 | <img src="docs/img/bitwarden.png" width="44" alt=""><br>**Bitwarden** 2026.11.0 + Apple Watch | No reproducible-build guide for the iPhone app, and no community check. It does build on public CI and publish the IPA it uploads to Apple. | **MATCH.** All 13 executables, the Watch app included. Its Rust SDK rebuilt from source too. |
 | <img src="docs/img/firefox.png" width="44" alt=""><br>**Firefox** 162.0 | No reproducible-build guide for the iPhone app, and no community check. Mozilla does keep the IPA it uploads to Apple public. | **MATCH.** All 21 executables. NSS and NSPR taken as Mozilla publishes them. |
 | <img src="docs/img/metamask.png" width="44" alt=""><br>**MetaMask** 8.23.0 | No guide for the iPhone app. [WalletScrutiny](https://walletscrutiny.com/iphone/io.metamask.MetaMask/), the project that checks wallets against their source, says it plainly: "Several years passed. Nobody could reproduce any iPhone app." | **MATCH.** All 9 executables and the JavaScript. Three closed SDKs inside cannot be rebuilt: Braze, Veriff, Sumsub. |
 
-Telegram for Mac 13.3.0 matched too, both [from the Mac App Store](https://github.com/niddhogg/telegram-macos-appstore-repro) and
-[from Telegram's site](https://github.com/niddhogg/telegram-macos-direct-repro), with one reservation: six of its core files are not in the public
+Telegram for Mac 13.3.0 matched too, both [from the Mac App Store](https://github.com/niddhogg/reproducible-telegram-macos-appstore) and
+[from Telegram's site](https://github.com/niddhogg/reproducible-telegram-macos-direct), with one reservation: six of its core files are not in the public
 source, so we reconstructed them. The recipes for the other four iPhone apps are being prepared.
 Sources for "before" read 2026-12-10 to 2026-12-13; corrections welcome.
 
@@ -268,8 +268,8 @@ More: [docs/for-developers.md](docs/for-developers.md). What it took for Telegra
 ## Repositories
 
 - **reproducible-ipa** (this one): the tool, its docs, the [website](https://reproducible-ipa.com) ([source](docs/index.html))
-- **[telegram-ios-repro](https://github.com/niddhogg/telegram-ios-repro)**: Telegram for iPhone 13.5 with its Apple Watch app, rebuilt from source
-- **[telegram-macos-appstore-repro](https://github.com/niddhogg/telegram-macos-appstore-repro)**, **[telegram-macos-direct-repro](https://github.com/niddhogg/telegram-macos-direct-repro)**:
+- **[reproducible-telegram-ios](https://github.com/niddhogg/reproducible-telegram-ios)**: Telegram for iPhone 13.5 with its Apple Watch app, rebuilt from source
+- **[reproducible-telegram-macos-appstore](https://github.com/niddhogg/reproducible-telegram-macos-appstore)**, **[reproducible-telegram-macos-direct](https://github.com/niddhogg/reproducible-telegram-macos-direct)**:
   Telegram for Mac 13.3.0, from the Mac App Store and from Telegram's site, rebuilt from source
 
 Built and tested by Volodymyr Duchenchuk; not affiliated with Apple, Telegram, Signal, Mozilla, Bitwarden or MetaMask. App icons

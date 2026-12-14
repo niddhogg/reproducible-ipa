@@ -2,3 +2,9 @@ dl/
 *.ipa
 __pycache__/
 my-manifest.json
+
+# never publish decrypted copies or downloaded store packages
+ipa_decrypted/
+*_decrypted/
+*.decrypted
+decrypted/
