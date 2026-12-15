@@ -102,6 +102,10 @@ RULES = """Allowed differences (each checked, nothing else is):
      the build machine anti-aliases shape edges differently. The alpha plane must equal the reference build's; the colours must equal it
      everywhere but the anti-aliased rim (pixels with alpha 1..254 or next to a pixel of other alpha), where they must
      be valid premultiplied colours. Fails with --strict.
+ 16. Siri intent definitions (*.intentdefinition, an XML property list): Xcode writes the build machine's macOS build
+     into the top-level key INIntentDefinitionSystemVersion. Only that value may differ, and only to another macOS build
+     number (like 25G83); the key must be there once, the file must be a valid property list, every other byte is exact.
+     A note; fails with --strict.
 Every executable must carry Apple's App Store signature, or, in a copy the developer signed (a Mac app from their site,
 Developer ID; their own .ipa before upload, iPhone Distribution), the developer's: then nothing may be encrypted, every
 page is compared byte for byte, and the result names the team (--team requires one). Checked in pure Python on any OS (chain to the pinned Apple Root
@@ -2198,6 +2202,22 @@ def actions_canon(x):
     return x
 
 
+INTENT_KEY = b'INIntentDefinitionSystemVersion'
+INTENT_VALUE = re.compile(rb'(<key>INIntentDefinitionSystemVersion</key>\s*<string>)([0-9]{2}[A-Z][0-9]{1,5}[a-z]?)(</string>)')
+
+
+def intent_masked(data):
+    """Rule 16: (sha256 of the file with the macOS build blanked, that build), or None when the file is not exactly one
+    XML property list whose top-level dictionary holds the key once with a macOS build number."""
+    if data.count(INTENT_KEY) != 1 or not data.lstrip().startswith(b'<?xml'): return None
+    m = list(INTENT_VALUE.finditer(data))
+    if len(m) != 1: return None
+    try: top = load_plist(data)
+    except Exception: return None
+    if not isinstance(top, dict) or top.get(INTENT_KEY.decode()) != m[0].group(2).decode(): return None
+    return sha(data[:m[0].start(2)] + data[m[0].end(2):]), m[0].group(2).decode()
+
+
 def actions_sha(data):
     """Hash of the canonical form, or None if the file is not JSON without duplicate keys."""
     try:
@@ -2599,6 +2619,9 @@ def build_manifest(path, source='', entitlements=None, team=None, private_keys=N
             if rel.endswith(ACTIONS_SUFFIX):
                 h = actions_sha(data)
                 if h: e['actions'] = h
+            if rel.endswith('.intentdefinition'):
+                k = intent_masked(data)
+                if k: e['intent'] = k[0]
             files[rel] = e
         for rel, e in files.items():                   # app icons actool rendered from the catalog next to them
             cat = files.get(catalog_next_to(rel), {})
@@ -2806,6 +2829,12 @@ def cmd_check(a):
                 if a.strict or h != ref['actions']:
                     failures.append(f'{rel}: differs' + (' (--strict)' if a.strict and h == ref['actions'] else ' beyond rule 11'))
                 else: cs['actions'] += 1; notes.append(f'{rel}: the same App Intents metadata, two Swift collections in another order (rule 11)')
+                continue
+            if 'intent' in ref:                        # rule 16
+                k = intent_masked(data)
+                if not k or k[0] != ref['intent']: failures.append(f'{rel}: differs beyond rule 16'); continue
+                if a.strict: failures.append(f'{rel}: built on macOS {k[1]}, the reference elsewhere (rule 16, --strict)'); continue
+                notes.append(f'{rel}: differs only in the build machine\'s macOS ({k[1]}), INIntentDefinitionSystemVersion (rule 16)')
                 continue
             failures.append(f'{rel}: differs')
         if cs['nlu']: notes.append(f'{cs["nlu"]} App Intents phrase index file(s) (nlu.lzfse): equal but for the build time (rule 10)')

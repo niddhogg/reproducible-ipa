@@ -378,6 +378,35 @@ class Check(unittest.TestCase):
             self.assertRefused(self.app('c3' + ref[-4:], self.store(executable(extra=rpath))), 'NOT ALLOWED: header field',
                                reference=ref)
 
+    # rule 16: a Siri intent definition records the build machine's macOS
+
+    def intent(self, version=b'25G83', name=b'Quick Action', extra=b''):
+        return (b'<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0">\n<dict>\n\t<key>INIntentDefinitionModelVersion</key>\n'
+                b'\t<string>1.2</string>\n\t<key>INIntentDefinitionSystemVersion</key>\n\t<string>' + version +
+                b'</string>\n\t<key>INIntentTitle</key>\n\t<string>' + name + b'</string>\n' + extra + b'</dict>\n</plist>\n')
+
+    def intent_reference(self):
+        build = self.app('ibuild', signed(executable()), **{'Base.lproj__W.intentdefinition': self.intent()})
+        manifest = os.path.join(self.tmp, 'intent.json')
+        self.run_tool('manifest', build, '-o', manifest)
+        return manifest
+
+    def test_intent_definition_built_on_another_macos(self):
+        manifest = self.intent_reference()
+        copy = self.app('copy', self.store(executable()), **{'Base.lproj__W.intentdefinition': self.intent(b'26C62')})
+        out = self.assertMatch(copy, reference=manifest)
+        self.assertIn("build machine's macOS (26C62)", out)
+        self.assertRefused(copy, 'rule 16, --strict', '--strict', reference=manifest)
+
+    def test_intent_definition_changed(self):
+        manifest = self.intent_reference()
+        for i, data in enumerate((self.intent(b'26C62', name=b'Quick Evil'),               # another value
+                                  self.intent(b'evil'),                                     # not a macOS build
+                                  self.intent(b'26C62', extra=b'\t<key>INIntentDefinitionSystemVersion</key>\n'
+                                                              b'\t<string>25G83</string>\n'))):  # the key twice
+            copy = self.app(f'copy{i}', self.store(executable()), **{'Base.lproj__W.intentdefinition': data})
+            self.assertRefused(copy, 'differs beyond rule 16', reference=manifest)
+
     # the developer's own .ipa (e.g. attached to a GitHub release): signed by the developer, not encrypted, not Apple's word
 
     def test_developers_own_copy(self):
