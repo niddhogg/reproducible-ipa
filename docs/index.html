@@ -673,10 +673,10 @@
       iPhone app installed on your Mac. ipatool is not Apple's software, and Apple's terms allow access to the store only
       with Apple's; the copy macOS installed needs no other tool.</p>
 <pre><span class="c"># the App Store copy of Telegram 13.5 against your own build from source</span>
-<span class="k">./reproducible-ipa</span> ph.telegra.Telegraph my-build.ipa --version-id 896515099
+<span class="k">./reproducible-ipa</span> ph.telegra.Telegraph my-build.ipa
 
 <span class="c"># no time to rebuild: against our published manifest</span>
-<span class="k">./reproducible-ipa</span> ph.telegra.Telegraph examples/telegram-ios-13.5/manifest.json --version-id 896515099
+<span class="k">./reproducible-ipa</span> ph.telegra.Telegraph examples/telegram-ios-13.5/manifest.json
 ...
 <span class="ok">MATCH</span>: the App Store copy is the reference build 13.5 (37946) ...
        except only the differences RULES allow.</pre>

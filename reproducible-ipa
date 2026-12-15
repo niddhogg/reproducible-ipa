@@ -8,7 +8,8 @@ SHA-256 of every 4 KB page BEFORE encryption. Open pages are compared byte for b
 Usage
   reproducible-ipa COPY REFERENCE        compare the App Store copy with the reference build: MATCH or NO MATCH
       COPY       the App Store copy: an .ipa, an installed /Applications/X.app, or a bundle id / App Store id
-                 (then it is downloaded first with ipatool; you log in to ipatool yourself)
+                 (then the version the reference is gets downloaded first with ipatool; you log in to ipatool
+                 yourself); also the developer's own signed .ipa (e.g. a GitHub release), compared without Apple
       REFERENCE  your build from source (.ipa or .app), or a published manifest (.json) of such a build
   reproducible-ipa manifest BUILD -o manifest.json
                  the fingerprint of a build from source, to publish with a release: hashes of every file and code page
@@ -30,7 +31,9 @@ PAGE = 4096
 
 RULES = """Allowed differences (each checked, nothing else is):
   1. Mach-O header: LC_ENCRYPTION_INFO(_64) cryptid/cryptsize (Apple encrypts code), LC_CODE_SIGNATURE size and
-     __LINKEDIT size (Apple re-signs). The bytes before the signature are otherwise identical. Every architecture
+     __LINKEDIT size (Apple re-signs). The bytes before the signature are otherwise identical. A reference build left
+     unsigned (CODE_SIGNING_ALLOWED=NO) is compared as codesign lays it out: LC_CODE_SIGNATURE appended after the load
+     commands, in their zero padding, and zeros up to the next multiple of 16 bytes, where the signature starts. Every architecture
      slice of a universal file is checked (arm64, and arm64_32 for Apple Watch); the universal header must list the
      same slices with the same alignment, only their offsets and sizes may move, and no bytes may sit outside them
      or after the signature.
@@ -98,11 +101,13 @@ RULES = """Allowed differences (each checked, nothing else is):
      luma and chroma within the footprint's (+30% of its range, +-2.5 luma, +-2 chroma). A pixel may take any value
      between the source pixels under it: detail thinner than that footprint is not required to be there. Needs
      --source-root; fails with --strict.
- 15. Bitmaps actool rasterizes from vector PDFs, named at manifest time with --image-fingerprint: the build machine
-     anti-aliases shape edges differently. The alpha plane must equal the reference build's; the colours must equal it
+ 15. Bitmaps actool rasterizes from vector PDFs (the catalog names the rendition NAME.pdf; found by itself, no flag):
+     the build machine anti-aliases shape edges differently. The alpha plane must equal the reference build's; the colours must equal it
      everywhere but the anti-aliased rim (pixels with alpha 1..254 or next to a pixel of other alpha), where they must
      be valid premultiplied colours. Fails with --strict.
-Every executable must carry Apple's App Store signature, checked in pure Python on any OS (chain to the pinned Apple Root
+Every executable must carry Apple's App Store signature, or, in a copy the developer signed (a Mac app from their site,
+Developer ID; their own .ipa before upload, iPhone Distribution), the developer's: then nothing may be encrypted, every
+page is compared byte for byte, and the result names the team (--team requires one). Checked in pure Python on any OS (chain to the pinned Apple Root
 CA, Apple's store marker on the leaf certificate: 1.2.840.113635.100.6.1.3 for the App Store, .6.1.9 for the Mac App
 Store, one store per app; RSA signatures; the CodeDirectory with the pre-encrypt hashes covered by it). Apple signs
 iPhone code in 4 KB pages and Mac arm64 code in 16 KB pages; both are checked against the copy's own bytes.
@@ -125,12 +130,15 @@ TEAM_KEY = 'com.apple.developer.team-identifier'
 # the extension Apple puts on the leaf certificate of its App Store signatures, per store
 APP_STORE_MARKERS = {'1.2.840.113635.100.6.1.3': 'App Store',          # "Apple iPhone OS Application Signing": iPhone, iPad, Watch
                      '1.2.840.113635.100.6.1.9': 'Mac App Store',      # "Apple Mac OS Application Signing"
-                     '1.2.840.113635.100.6.1.13': 'Developer ID'}      # the developer's own certificate (downloads outside the store)
+                     '1.2.840.113635.100.6.1.13': 'Developer ID',      # the developer's own certificate (downloads outside the store)
+                     '1.2.840.113635.100.6.1.4': 'iPhone Distribution'} # the developer's own .ipa before upload (e.g. a GitHub release)
+# copies the developer signed, not Apple: nothing in them is Apple's word, so they are compared byte for byte (no encrypted pages)
+DEVELOPER_SIGNED = {'Developer ID', 'iPhone Distribution'}
 # Apple's own code (e.g. the Swift runtime libraries Xcode copies into an app unchanged): accepted only when the file is
 # byte-identical to the reference build's, never as a store signature
 APPLE_OWN_MARKERS = {'1.2.840.113635.100.6.22': 'Apple Software Signing'}
 STORES_SEEN = set()
-DEVELOPER_TEAMS = set()          # teams of the Developer ID certificates seen; check --team must name the expected one
+DEVELOPER_TEAMS = set()          # teams of the developers' certificates seen; named in the result, --team requires one
 
 
 def store_requirement(store, team=None):
@@ -638,10 +646,10 @@ def apple_signature(macho, markers=APP_STORE_MARKERS):
         return True, f'{markers[marker]} signature valid (chain to Apple Root CA {APPLE_ROOT_CA_SHA256[:8]}...)', covered
     macho.store = APP_STORE_MARKERS[marker]
     STORES_SEEN.add(macho.store)
-    if APP_STORE_MARKERS[marker] == 'Developer ID':
+    if macho.store in DEVELOPER_SIGNED:
         team = leaf.team()
         DEVELOPER_TEAMS.add(team)
-        return True, f'Developer ID signature of team {team} valid (certificate by Apple, chain to Apple Root CA {APPLE_ROOT_CA_SHA256[:8]}...)', covered
+        return True, f'{macho.store} signature of team {team} valid (the developer signs, Apple issued the certificate; chain to Apple Root CA {APPLE_ROOT_CA_SHA256[:8]}...)', covered
     return True, f'Apple {APP_STORE_MARKERS[marker]} signature valid (chain to Apple Root CA {APPLE_ROOT_CA_SHA256[:8]}...)', covered
 
 
@@ -765,7 +773,37 @@ def source_entitlements(path, team, bundle_id, mac=False):
     return jsonable(e)
 
 
+def as_if_signed(data):
+    """An unsigned build (CODE_SIGNING_ALLOWED=NO) as codesign lays it out when it signs it (rule 1): LC_CODE_SIGNATURE
+    appended after the load commands (in their zero padding), the file padded with zeros to a multiple of 16 bytes where
+    the signature starts, __LINKEDIT grown to it. Only the size of the signature is left open, as for any signed build.
+    A file that does not have that room, or whose __LINKEDIT does not end the file, is returned as it is."""
+    m = MachO(data)
+    if m.sig: return data
+    hs = 32 if m.is64 else 28
+    ncmds, sizeofcmds = struct.unpack('<2I', data[16:24])
+    end = hs + sizeofcmds
+    first = min([fo for _, size, fo in m.sects.values() if fo and size] or [len(data)])
+    if end + 16 > first or data[end:end + 16].strip(b'\0'): return data
+    le = None
+    for off, cs, cmd in m.cmds:
+        if cmd in (0x19, 0x1) and data[off+8:off+24].split(b'\0')[0] == b'__LINKEDIT': le = (off, cmd)
+    if not le: return data
+    off, cmd = le
+    if cmd == 0x19: fileoff, filesize = struct.unpack('<2Q', data[off+40:off+56])
+    else: fileoff, filesize = struct.unpack('<2I', data[off+32:off+40])
+    if fileoff + filesize != len(data): return data
+    dataoff = (len(data) + 15) & ~15
+    b = bytearray(data) + bytes(dataoff - len(data))
+    struct.pack_into('<2I', b, 16, ncmds + 1, sizeofcmds + 16)
+    struct.pack_into('<4I', b, end, 0x1D, 16, dataoff, 0)
+    if cmd == 0x19: struct.pack_into('<Q', b, off + 48, dataoff - fileoff)
+    else: struct.pack_into('<I', b, off + 36, dataoff - fileoff)
+    return bytes(b)
+
+
 def macho_manifest(data):
+    data = as_if_signed(data)
     m = MachO(data)
     code = data[:m.code_limit]
     pages = [sha(code[p*PAGE:(p+1)*PAGE]) for p in range((len(code) + PAGE - 1) // PAGE)]
@@ -1959,11 +1997,35 @@ def source_index(root):
     return idx
 
 
-def car_images(data, root, index, fingerprints=()):
-    """Manifest entries for renditions derived from PDFs: rule 13 (rewritten PDFs with JPEG images), rule 14 (bitmaps of
-    image-only pages), rule 15 (vector bitmaps named in --image-fingerprint). Small: paths, hashes, the image mapping."""
-    import fnmatch
-    bom = BOM(data); out = {}
+def _rim_entry(v):
+    """Rule 15 entry of one bitmap rendition (decoded in pure Python: about a second each), or None."""
+    fixed, name, tlv, body = csi_parts(v)
+    w, h = struct.unpack('<II', v[12:20])
+    try:
+        px = rendition_pixels(body, w, h)
+        if len(px) != 4 * w * h: return None             # not plain RGBA rows: compared exactly
+        al, col, n, _ = rim_fingerprint(px, w, h)
+        return dict(rule=15, alpha=al, colour=col, rim=n, fixed=sha(fixed + tlv))
+    except (ImageRuleError, LZFSEError, ValueError, IndexError, struct.error): return None
+
+
+def _map(f, items):
+    """f over items on every CPU core where the OS can fork (pure Python decoding is slow), else one by one."""
+    import multiprocessing
+    if len(items) > 4 and 'fork' in multiprocessing.get_all_start_methods() and (os.cpu_count() or 1) > 1:
+        try:
+            with multiprocessing.get_context('fork').Pool(min(os.cpu_count(), 16)) as pool:
+                return pool.map(f, items, chunksize=1)
+        except OSError: pass
+    return [f(x) for x in items]
+
+
+def car_images(data, root, index, rim=True):
+    """Manifest entries for renditions derived from PDFs (the catalog names them NAME.pdf): rule 13 (rewritten PDFs with
+    JPEG images) and rule 14 (bitmaps of image-only pages), both only with the build tree (--source-root); rule 15 for
+    every other bitmap rasterized from a PDF (rim=False leaves those for the check to work out when one differs).
+    Small: paths, hashes, the image mapping."""
+    bom = BOM(data); out = {}; todo = []
     for k, v in bom.tree('RENDITIONS'):
         parts = csi_parts(v)
         if not parts: continue
@@ -1972,6 +2034,7 @@ def car_images(data, root, index, fingerprints=()):
         e = None
         cands = [(rel, open(os.path.join(root, rel), 'rb').read()) for rel in index.get(name, [])]
         if body[:4] == b'DWAR' and body[12:17] == b'%PDF-':
+            if not cands: continue
             try:
                 pdf = body[12:12 + struct.unpack('<I', body[8:12])[0]]; _, ours = pdf_strict(pdf)
                 rgb = pdf_rgb_images(ours)
@@ -1995,13 +2058,14 @@ def car_images(data, root, index, fingerprints=()):
                 if pg and abs(w - pg[0] * scale) <= 1 and abs(h - pg[1] * scale) <= 1:
                     e = dict(rule=14, source=rel, source_sha256=sha(src), page=[pg[0], pg[1]], ctm=pg[2], image=pg[3],
                              scale=scale, fixed=sha(fixed + tlv)); break
-            if e is None and any(fnmatch.fnmatch(name, p) for p in fingerprints):
-                try:
-                    al, col, n, _ = rim_fingerprint(rendition_pixels(body, w, h), w, h)
-                    e = dict(rule=15, alpha=al, colour=col, rim=n, fixed=sha(fixed + tlv))
-                except (ImageRuleError, LZFSEError, ValueError, struct.error): pass
+            if e is None and rim: todo.append((k.hex(), v))
         if e: out[k.hex()] = e
+    for (kh, _), e in zip(todo, _map(_rim_entry, [v for _, v in todo])):
+        if e: out[kh] = e
     return out
+
+
+REF_CARS = {}      # catalogs of a reference BUILD (not a manifest): rule 15 worked out for the renditions that differ
 
 
 # -- check side
@@ -2167,7 +2231,7 @@ ATTR_PART, ATTR_IDENTIFIER = 2, 17
 
 def car_manifest(data, images=None):
     """Everything in a catalog, for an exact comparison; rendered icons also get a pixel fingerprint (rule 6); images
-    derived from PDFs get where they come from (rules 13-15, only with manifest --source-root / --image-fingerprint)."""
+    derived from PDFs get rule 15, or where they come from with --source-root (rules 13, 14)."""
     bom = BOM(data)
     out = dict(blocks={}, trees={}, facets={}, renditions={}, grids={})
     for name in sorted(bom.vars):
@@ -2228,6 +2292,10 @@ def check_car(rel, data, ref, strict, notes, failures, stats):
         if sha(v) == e['sha256']: stats['identical'] += 1; continue
         parts = csi_parts(v)
         img = ref.get('images', {}).get(kh)
+        if img is None and parts and parts[1].lower().endswith('.pdf') and rel in REF_CARS:
+            if REF_CARS.get('_tree', (None,))[0] != rel: REF_CARS['_tree'] = (rel, dict(BOM(REF_CARS[rel]).tree('RENDITIONS')))
+            ov = REF_CARS['_tree'][1].get(bytes.fromhex(kh))
+            if ov is not None and csi_parts(ov) and csi_parts(ov)[3][:4] == b'MLEC': img = _rim_entry(ov)
         if img and parts:                              # rules 13-15: images actool derives from PDFs
             why = check_image(v, img)
             if why is None and not strict:
@@ -2502,7 +2570,7 @@ def cmd_manifest(a):
 
 
 def build_manifest(path, source='', entitlements=None, team=None, private_keys=None, source_root=None,
-                   image_fingerprint=None):
+                   image_fingerprint=None, keep_cars=False):
     """The manifest (fingerprint) of a build: every file's hash, every code page's hash, entitlements, links."""
     a = argparse.Namespace(app=path, source=source, entitlements=entitlements, team=team,
                            private_plist_key=private_keys, source_root=source_root, image_fingerprint=image_fingerprint)
@@ -2524,8 +2592,9 @@ def build_manifest(path, source='', entitlements=None, team=None, private_keys=N
                 k = plist_keys(data, set(a.private_plist_key or ()))
                 if k is not None: e['plist'] = k
             if rel.endswith('.car'):
-                imgs = car_images(data, a.source_root, index, a.image_fingerprint or ()) if (index or a.image_fingerprint) else None
-                e['car'] = car_manifest(data, imgs)
+                # every bitmap actool rasterized from a PDF gets rule 15 (or 13/14 with --source-root): no flag to know
+                e['car'] = car_manifest(data, car_images(data, a.source_root, index or {}, rim=not keep_cars))
+                if keep_cars: REF_CARS[rel] = data
             if rel.endswith(NLU_SUFFIX):
                 try: n = nlu_manifest(data)
                 except (LZFSEError, IndexError, struct.error): n = None
@@ -2631,7 +2700,8 @@ def load_reference(ref, a):
         if why: die(f'{ref}: {why}')
         return man
     man = build_manifest(ref, source=f'(build {os.path.basename(ref.rstrip("/"))})',
-                         entitlements=getattr(a, 'entitlements', None), team=a.team, source_root=a.source_root)
+                         entitlements=getattr(a, 'entitlements', None), team=a.team, source_root=a.source_root,
+                         keep_cars=True)
     return man
 
 
@@ -2761,16 +2831,20 @@ def cmd_check(a):
                 # --all-architectures: without it codesign checks one slice of a universal file (a Watch binary has
                 # arm64 and arm64_32, and each watch runs only its own); --deep: every nested app, extension, framework
                 r = subprocess.run(['codesign', '--verify', '--no-strict', '--deep', '--all-architectures',
-                                    f'-R={store_requirement(store, a.team if store == "Developer ID" else None)}', app],
+                                    f'-R={store_requirement(store, a.team if store in DEVELOPER_SIGNED else None)}', app],
                                    capture_output=True, text=True)
                 if r.returncode == 0: notes.append(f'codesign (macOS) agrees: Apple {store} signature valid')
                 else: failures.append(f"codesign says {r.stderr.strip()[:200]}")
     if len(STORES_SEEN) > 1: failures.append(f'signatures from different stores in one app: {sorted(STORES_SEEN)}')
     if 'Developer ID' in STORES_SEEN and not mac: failures.append('signed with Developer ID: iPhone apps come only from the App Store')
-    if 'Developer ID' in STORES_SEEN:
-        if not a.team: failures.append(f'signed with Developer ID by team {sorted(DEVELOPER_TEAMS)}: give --team with the developer you expect')
-        elif DEVELOPER_TEAMS != {a.team}: failures.append(f'Developer ID team {sorted(DEVELOPER_TEAMS)}, expected {a.team}')
-        else: notes.append(f'Developer ID: every executable is signed by team {a.team} (--team); outside the App Store the developer signs, not Apple')
+    if 'iPhone Distribution' in STORES_SEEN and mac: failures.append('signed with an iPhone Distribution certificate: not a Mac app')
+    dev = STORES_SEEN & DEVELOPER_SIGNED
+    if dev:
+        teams = ', '.join(sorted(map(str, DEVELOPER_TEAMS)))
+        if a.team and DEVELOPER_TEAMS != {a.team}: failures.append(f'signed by team {teams}, expected {a.team} (--team)')
+        else: notes.append(f'{"/".join(sorted(dev))}: every executable is signed by the developer, team {teams}, not by Apple: '
+                           f'its code is compared byte for byte, no Apple hashes are involved'
+                           + ('' if a.team else '; the team is not checked against an expected one (--team TEAM does)'))
     for i, n in sorted(skipped.items()): notes.append(f'{i}: NOT CHECKED (--ignore), {n} file(s)')
     print(f'\nFiles identical byte for byte: {same}; asset catalogs compared by content: {cs["catalogs"]}'
           + (f'; symbolic links identical: {links_same}' if links_same else ''))
@@ -2785,7 +2859,8 @@ def cmd_check(a):
     if notes: print('Notes:'); [print('  ' + esc(n)) for n in notes]
     if failures:
         print('\nNO MATCH'); [print('  - ' + esc(f)) for f in failures]; return 1
-    where = 'the downloaded copy (Developer ID)' if 'Developer ID' in STORES_SEEN else 'the App Store copy'
+    where = (f'the developer\'s own copy (signed by team {", ".join(sorted(map(str, DEVELOPER_TEAMS)))}, not by Apple)'
+             if STORES_SEEN & DEVELOPER_SIGNED else 'the App Store copy')
     print('\n' + esc(f'MATCH: {where} is the reference build {man["version"]} ({man["build"]}) {man.get("source", "")}'))
     print('       except only the differences RULES allow.' + (' Some things were NOT checked (see Notes).' if unchecked else ''))
     if any(on for _, _, on in ota):
@@ -2815,6 +2890,44 @@ def cmd_fetch(a):
     return target
 
 
+def reference_version(ref):
+    """CFBundleShortVersionString of a reference (manifest .json, .ipa or .app), or None."""
+    try:
+        if os.path.isdir(ref): return app_info(ref).get('CFBundleShortVersionString')
+        if zipfile.is_zipfile(ref):
+            with zipfile.ZipFile(ref) as z:
+                n = [x for x in z.namelist() if re.fullmatch(r'Payload/[^/]+\.app/Info\.plist', x)]
+                return load_plist(z.read(n[0])).get('CFBundleShortVersionString') if len(n) == 1 else None
+        return json.load(open(ref)).get('version')
+    except (OSError, ValueError, KeyError, zipfile.BadZipFile, plistlib.InvalidFileException): return None
+
+
+def _ipatool_json(exe, *args):
+    r = subprocess.run([exe, *args, '--format', 'json', '--non-interactive'], capture_output=True, text=True)
+    for line in reversed((r.stdout + r.stderr).splitlines()):
+        try: d = json.loads(line)
+        except ValueError: continue
+        if isinstance(d, dict) and d.get('level') != 'error': return d
+    die(f'ipatool {args[0]} failed: {(r.stderr or r.stdout).strip()[-300:]} '
+        '(not logged in? `ipatool auth login`; or give --version-id)')
+
+
+def find_version_id(copy, want, ipatool=None, newest=40):
+    """The ipatool external version id of the App Store version `want` of app `copy` (bundle id or App Store id): the
+    newest version first, one metadata request each, at most `newest` of them."""
+    exe = shutil.which(ipatool or 'ipatool')
+    if not exe: return None                                    # cmd_fetch explains how to get ipatool
+    who = ['-i', copy] if copy.isdigit() else ['-b', copy]
+    ids = _ipatool_json(exe, 'list-versions', *who).get('externalVersionIdentifiers') or []
+    print(f'looking for version {want} of {copy} in the App Store ({len(ids)} versions, newest first)')
+    for vid in list(reversed(ids))[:newest]:
+        d = _ipatool_json(exe, 'get-version-metadata', *who, '--external-version-id', str(vid))
+        if d.get('displayVersion') == want:
+            print(f'  {want}: version id {vid} ({d.get("releaseDate", "")[:10]})'); return str(vid)
+    die(f'version {want} is not among the {min(newest, len(ids))} newest versions of {copy} in the App Store: '
+        'give --version-id (ipatool list-versions shows them)')
+
+
 STORE_ID = re.compile(r'(\d+|[A-Za-z0-9][A-Za-z0-9-]*(\.[A-Za-z0-9-]+)+)')
 
 
@@ -2831,7 +2944,7 @@ def cmd_default(argv):
                     help='an unsigned reference build: the project .entitlements file of this executable (path inside the app), so entitlements are compared too')
     ap.add_argument('--source-root', help='the build tree (same commit as the reference): needed for rules 13 and 14')
     ap.add_argument('--codesign', action='store_true', help="macOS only: also ask codesign to verify Apple's signature")
-    ap.add_argument('--version-id', help='downloading: the ipatool external version id of an older version')
+    ap.add_argument('--version-id', help='downloading: the ipatool external version id (found by itself from the reference version)')
     ap.add_argument('--download-dir', default='.', help='downloading: where to keep the .ipa (default: here)')
     ap.add_argument('--ipatool', help='downloading: path to the ipatool binary if it is not on PATH')
     a = ap.parse_args(argv)
@@ -2841,6 +2954,9 @@ def cmd_default(argv):
                 (not a.copy.isdigit() and a.copy.count('.') < 2):
             die(f'{a.copy}: no such file (give the App Store copy: an .ipa, /Applications/X.app, or a bundle id to download)')
         num = a.copy.isdigit()
+        if not a.version_id:                                    # the version the reference is, not the newest one
+            want = reference_version(a.reference)
+            if want: a.version_id = find_version_id(a.copy, want, a.ipatool)
         a.copy = cmd_fetch(argparse.Namespace(bundle_id=None if num else a.copy, app_id=a.copy if num else None,
                                               out=a.download_dir, version_id=a.version_id, ipatool=a.ipatool,
                                               then_check=True))
@@ -2864,8 +2980,8 @@ def main():
                    help='an Info.plist key whose value must not be recoverable from the manifest (e.g. an API id); '
                         'all such keys of a plist are hashed together')
     m.add_argument('--source-root', help='the build tree: images actool derived from its PDFs get rules 13 and 14 (path and sha256 of the source PDF go into the manifest)')
-    m.add_argument('--image-fingerprint', action='append', metavar='NAME',
-                   help='a bitmap actool rasterized from a vector PDF (file name, wildcards allowed): record its alpha and its colours outside the anti-aliased rim (rule 15); repeatable')
+    m.add_argument('--image-fingerprint', action='append', metavar='NAME',   # older recipes pass it: every PDF bitmap gets rule 15 now
+                   help=argparse.SUPPRESS)
     c = sub.add_parser('check'); c.add_argument('app'); c.add_argument('--manifest', required=True)
     c.add_argument('--source-root', help='the build tree (same commit as the manifest): needed for rules 13 and 14')
     c.add_argument('--strict', action='store_true', help='allow nothing a note would explain: another LC_UUID, build machine, rendered icons, entitlements not checked')

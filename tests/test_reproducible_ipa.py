@@ -35,6 +35,7 @@ CERTIFICATES = {   # name: (issuer, extensions)
     'apple-ca': ('root', 'basicConstraints=critical,CA:TRUE,pathlen:0\nkeyUsage=critical,keyCertSign\n'),
     'store': ('apple-ca', 'basicConstraints=critical,CA:FALSE\n1.2.840.113635.100.6.1.3=DER:0500\n'),
     'developer-id': ('apple-ca', 'basicConstraints=critical,CA:FALSE\n1.2.840.113635.100.6.1.13=DER:0500\n'),
+    'distribution': ('apple-ca', 'basicConstraints=critical,CA:FALSE\n1.2.840.113635.100.6.1.4=DER:0500\n'),
     'developer': ('apple-ca', 'basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\n'),
     'forged-store': ('developer', 'basicConstraints=critical,CA:FALSE\n1.2.840.113635.100.6.1.3=DER:0500\n'),
 }
@@ -69,9 +70,11 @@ def stub(i, slot, register):
                        0xd61f0200)
 
 
-def executable(plain=b'good', hidden=b'good', slots=(0, 1), register=16, subtype=0):
+def executable(plain=b'good', hidden=b'good', slots=(0, 1), register=16, subtype=0, unsigned=False, extra=b''):
     """The bytes before the signature: a header page, four code pages (`plain` starts the first, which stays open, `hidden`
-    the third, which the store encrypts), a page of stubs, the GOT (two slots for one symbol), linker data."""
+    the third, which the store encrypts), a page of stubs, the GOT (two slots for one symbol), linker data. unsigned: as
+    Xcode leaves it with CODE_SIGNING_ALLOWED=NO (no LC_CODE_SIGNATURE, __LINKEDIT ends the file). extra: one more load
+    command."""
     def section(name, segment_name, off, size):
         return struct.pack('<16s16s2Q8I', name, segment_name, BASE + off, size, off, 0, 0, 0, 0, 0, 0, 0)
 
@@ -82,11 +85,11 @@ def executable(plain=b'good', hidden=b'good', slots=(0, 1), register=16, subtype
     commands = [segment(b'__TEXT', 0, GOT, section(b'__text', b'__TEXT', TEXT, STUBS - TEXT),
                         section(b'__stubs', b'__TEXT', STUBS, len(stubs))),
                 segment(b'__DATA_CONST', GOT, PAGE, section(b'__got', b'__DATA_CONST', GOT, 16)),
-                segment(b'__LINKEDIT', LINKEDIT, PAGE + SIGNATURE_SIZE),
+                segment(b'__LINKEDIT', LINKEDIT, PAGE + (0 if unsigned else SIGNATURE_SIZE)),
                 struct.pack('<4I', 0x80000034, 16, LINKEDIT, 64),                       # LC_DYLD_CHAINED_FIXUPS
                 struct.pack('<6I', 0x2C, 24, ENCRYPTED[0] * PAGE, len(ENCRYPTED) * PAGE, 0, 0),     # LC_ENCRYPTION_INFO_64
-                struct.pack('<2I', 0x1B, 24) + b'U' * 16,                               # LC_UUID
-                struct.pack('<4I', 0x1D, 16, SIGNATURE, SIGNATURE_SIZE)]                # LC_CODE_SIGNATURE
+                struct.pack('<2I', 0x1B, 24) + b'U' * 16] + ([extra] if extra else []) + \
+               ([] if unsigned else [struct.pack('<4I', 0x1D, 16, SIGNATURE, SIGNATURE_SIZE)])    # LC_CODE_SIGNATURE
     header = struct.pack('<8I', 0xfeedfacf, 0x100000c, subtype, 2, len(commands), sum(map(len, commands)), 0, 0)
     nops = b'\x1f\x20\x03\xd5' * (PAGE // 4)
     imports = struct.pack('<7I', 0, 0, 28, 32, 1, 1, 0) + struct.pack('<I', 1) + b'_f\0'
@@ -95,14 +98,15 @@ def executable(plain=b'good', hidden=b'good', slots=(0, 1), register=16, subtype
     return b''.join(p.ljust(PAGE, b'\0') for p in pages)
 
 
-def signed(code, certificates=None, signer='store', table=None, entitlements=ENTITLEMENTS, leave_out_entitlements=False):
+def signed(code, certificates=None, signer='store', table=None, entitlements=ENTITLEMENTS, leave_out_entitlements=False,
+           encrypt=True):
     """`code` with a signature. certificates: the folder of the chain; with it the code pages are encrypted first, as the
-    App Store does (None: an ad-hoc signature, as a build has). table: another build whose page hashes go into the table
-    of hashes before encryption: a lie about this one."""
+    App Store does (None: an ad-hoc signature, as a build has; encrypt=False: signed by the developer, nothing encrypted).
+    table: another build whose page hashes go into the table of hashes before encryption: a lie about this one."""
     def pages(b): return [bytes(b[i:i + PAGE]) for i in range(0, SIGNATURE, PAGE)]
     before = b''.join(map(sha256, pages(table or code)))
     code = bytearray(code)
-    if certificates:
+    if certificates and encrypt:
         info = code.index(struct.pack('<2I', 0x2C, 24))
         struct.pack_into('<I', code, info + 16, 1)                                        # cryptid
         for p in ENCRYPTED: code[p * PAGE:(p + 1) * PAGE] = bytes(x ^ 0x5a for x in code[p * PAGE:(p + 1) * PAGE])
@@ -348,6 +352,54 @@ class Check(unittest.TestCase):
     def test_strict_leaves_nothing_out(self):
         self.assertRefused(self.app('copy', self.store(executable())), 'exclude each other', '--strict', '--ignore', 'Example', code=2)
 
+    # a build left unsigned (CODE_SIGNING_ALLOWED=NO): compared as codesign lays it out, nothing else is given away
+
+    def unsigned_build(self):
+        build = self.app('unsigned', executable(unsigned=True))
+        manifest = os.path.join(self.tmp, 'unsigned.json')
+        self.run_tool('manifest', build, '-o', manifest)
+        return build, manifest
+
+    def test_unsigned_build(self):
+        build, manifest = self.unsigned_build()
+        copy = self.app('copy', self.store(executable()))
+        out = self.assertMatch(copy, reference=build)
+        self.assertIn('3 encrypted page(s) match', out)
+        self.assertMatch(copy, reference=manifest)
+        self.assertRefused(copy, 'entitlements NOT CHECKED', '--strict', reference=manifest)   # an unsigned build has none
+
+    def test_unsigned_build_and_a_changed_copy(self):
+        build, manifest = self.unsigned_build()
+        for ref in (build, manifest):
+            self.assertRefused(self.app('c1' + ref[-4:], self.store(executable(plain=b'evil'))), 'page 1 differs', reference=ref)
+            self.assertRefused(self.app('c2' + ref[-4:], self.store(executable(hidden=b'evil'))),
+                               'encrypted page 3 does NOT match', reference=ref)
+            rpath = struct.pack('<3I', 0x8000001C, 24, 12) + b'/evil\0'.ljust(12, b'\0')     # one more load command
+            self.assertRefused(self.app('c3' + ref[-4:], self.store(executable(extra=rpath))), 'NOT ALLOWED: header field',
+                               reference=ref)
+
+    # the developer's own .ipa (e.g. attached to a GitHub release): signed by the developer, not encrypted, not Apple's word
+
+    def test_developers_own_copy(self):
+        copy = self.app('copy', self.store(executable(), signer='distribution', encrypt=False))
+        out = self.assertMatch(copy)
+        self.assertIn("the developer's own copy (signed by team TEAM123456, not by Apple)", out)
+        self.assertIn('no Apple hashes are involved', out)
+        self.assertNotIn('encrypted page', out)
+        self.assertMatch(copy, '--team', 'TEAM123456')
+        self.assertRefused(copy, 'expected OTHER12345', '--team', 'OTHER12345')
+
+    def test_developers_own_copy_changed(self):
+        self.assertRefused(self.app('copy', self.store(executable(plain=b'evil'), signer='distribution', encrypt=False)),
+                           'page 1 differs')
+        exe = bytearray(self.store(executable(), signer='distribution', encrypt=False)); exe[TEXT:TEXT + 4] = b'evil'
+        self.assertRefused(self.app('copy2', bytes(exe)), 'does not match its own signature')
+
+    def test_developers_own_copy_with_a_false_table(self):
+        # the developer writes the table of hashes before encryption: an encrypted page must never pass by it
+        exe = self.store(executable(hidden=b'evil'), signer='distribution', table=executable())
+        self.assertRefused(self.app('copy', exe), 'not an App Store one')
+
 
 class AssetCatalog(unittest.TestCase):
     """The tree of a .car is read the way CoreUI looks a key up: through the index."""
@@ -404,6 +456,43 @@ class Formats(unittest.TestCase):
     def test_slot_beyond_the_file(self):
         m = tool.MachO(executable()); m.segs.append((b'__X', BASE + (1 << 24), PAGE, 1 << 24))
         self.assertTrue(m.slot_token(BASE + (1 << 24)).startswith('unmapped'))
+
+
+class AntiAliasedRim(unittest.TestCase):
+    """Rule 15: only the colour of the anti-aliased rim may differ; alpha and every other colour are exact."""
+    W = H = 16
+
+    def disc(self, colour=(200, 40, 40), rim_colour=None, centre=None, alpha_at=None):
+        """A premultiplied RGBA disc: opaque inside, alpha 128 on its edge, transparent outside."""
+        px = bytearray()
+        for y in range(self.H):
+            for x in range(self.W):
+                d = ((x - 7.5) ** 2 + (y - 7.5) ** 2) ** 0.5
+                a = 255 if d < 5 else 128 if d < 6 else 0
+                if alpha_at == (x, y): a = 255 - a if a in (0, 255) else 255
+                c = colour if a == 255 else (rim_colour or tuple(v * a // 255 for v in colour)) if a else (0, 0, 0)
+                if centre and (x, y) == (8, 8): c = centre
+                px += bytes(c) + bytes([a])
+        return bytes(px)
+
+    def setUp(self):
+        al, col, n, _ = tool.rim_fingerprint(self.disc(), self.W, self.H)
+        self.e = dict(rule=15, alpha=al, colour=col, rim=n)
+
+    def why(self, px):
+        return tool.check_rim(px, self.W, self.H, self.e)
+
+    def test_other_rim_colours_pass(self):
+        self.assertIsNone(self.why(self.disc(rim_colour=(90, 30, 30))))
+
+    def test_colour_inside_the_rim_fails(self):
+        self.assertIn('colours differ outside the anti-aliased rim', self.why(self.disc(centre=(10, 200, 10))))
+
+    def test_alpha_fails(self):
+        self.assertIn('alpha differs', self.why(self.disc(alpha_at=(8, 8))))
+
+    def test_rim_colour_brighter_than_its_alpha_fails(self):
+        self.assertIn('not a valid premultiplied colour', self.why(self.disc(rim_colour=(200, 0, 0))))
 
 
 if __name__ == '__main__':

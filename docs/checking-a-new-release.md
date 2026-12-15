@@ -9,8 +9,8 @@ cause, do not explain it away.
 
 ## 1. The copy to check
 
-- iPhone (with its Apple Watch app): `reproducible-ipa fetch --bundle-id ID -o dl/`, or give the bundle id straight to
-  the check in step 3 (ipatool, your own Apple Account; for an older version add `--version-id`). Mac: install the app from the Mac App Store, or download it from the
+- iPhone (with its Apple Watch app): give the bundle id straight to the check in step 3 (ipatool, your own Apple
+  Account; the version that matches your build is found by itself), or `reproducible-ipa fetch --bundle-id ID -o dl/`. Mac: install the app from the Mac App Store, or download it from the
   developer's site (Developer ID).
 - Read its `Info.plist`: `CFBundleShortVersionString` and `CFBundleVersion` name the release; `DTXcodeBuild` names the
   Xcode that built it (Mac: `BuildMachineOSBuild` names the build machine's macOS).
@@ -21,15 +21,17 @@ cause, do not explain it away.
   the rebuild repository's README lists what Telegram's CI records: source path, build root, Xcode versions, tools absent).
 - Build with exactly the Xcode of `DTXcodeBuild`. A library that ships prebuilt is a separate question: rebuild it from its
   own source, or say in the result that it was taken on trust.
-- `reproducible-ipa manifest BUILD -o manifest.json --source "repo@commit, recipe"`, with `--entitlements` for each
-  executable when the build is unsigned, and `--private-plist-key` for every build argument that must not become public
+- The build may stay unsigned (`CODE_SIGNING_ALLOWED=NO`); there is nothing to sign by hand.
+- `reproducible-ipa manifest BUILD -o manifest.json --source "repo@commit, recipe"`, optionally `--entitlements` for each
+  executable of an unsigned build (else its entitlements are not checked, and the result says so), and `--private-plist-key` for every build argument that must not become public
   (Telegram: `TG_API_ID`, `TG_API_HASH`).
 
 ## 3. The check
 
-- `reproducible-ipa COPY manifest.json`, or straight against the build: `reproducible-ipa COPY BUILD.ipa` (an unsigned
-  build: add `--entitlements EXECUTABLE=FILE --team TEAMID`; a build signed for development passes, with the profile's
-  differences named in a note, rule 8). Developer ID: add `--team TEAMID`. For Mac apps, also
+- `reproducible-ipa COPY manifest.json`, or straight against the build: `reproducible-ipa COPY BUILD.ipa`. No flags: an
+  unsigned build, a build signed for development (rule 8), images rasterized from PDFs (rule 15) and the developer's own
+  signed `.ipa` are all recognised. The result names the team of a copy the developer signed (Developer ID, or their own
+  `.ipa`); `--team TEAMID` makes the check require that team. For Mac apps, also
   `crosscheck.sh COPY BUILD` for a second opinion that uses Apple's tools only.
 - `MATCH`: done. `NO MATCH`: every line names a file and why. Typical causes, in the order to try: a different path or
   Xcode, a library built by another toolchain, a compiler that is not deterministic for one file (recompile it; compare

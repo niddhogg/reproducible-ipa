@@ -123,24 +123,30 @@ Python 3.8 or newer, standard library only; the tool only reads its inputs. Test
 ```
 git clone https://github.com/niddhogg/reproducible-ipa && cd reproducible-ipa
 
-# the App Store copy of Telegram 13.5 against your own build from source
-./reproducible-ipa ph.telegra.Telegraph my-build.ipa --version-id 896515099
+# the App Store copy of Telegram 13.5 against your own build from source (the version your build is)
+./reproducible-ipa ph.telegra.Telegraph my-build.ipa
 
 # no time to rebuild: against our published manifest
-./reproducible-ipa ph.telegra.Telegraph examples/telegram-ios-13.5/manifest.json --version-id 896515099
+./reproducible-ipa ph.telegra.Telegraph examples/telegram-ios-13.5/manifest.json
 
-# a copy you already have: an .ipa, or an app installed on your Mac
+# a copy you already have: an .ipa, an app installed on your Mac, or the developer's own .ipa (a GitHub release)
 ./reproducible-ipa Signal.ipa my-build.ipa
 ./reproducible-ipa /Applications/NAME.app my-build.ipa
+./reproducible-ipa Bitwarden.ipa my-build.ipa
 ```
 
-- **First argument, the App Store copy:** a bundle id or App Store id (downloaded with
-  [ipatool](https://github.com/majd/ipatool) and your own Apple Account; `--version-id` picks an older version), an `.ipa`, or
-  an app installed on your Mac.
+One command, always: no flags to know about images, signing or versions. `--strict` is the only switch you may want.
+
+- **First argument, the copy to check:** a bundle id or App Store id (downloaded with
+  [ipatool](https://github.com/majd/ipatool) and your own Apple Account; the tool picks the App Store version that matches
+  the reference by itself), an `.ipa`, or an app installed on your Mac. The developer's own `.ipa` (signed by them, not
+  encrypted, e.g. attached to a GitHub release) is compared byte for byte, and the result says it was signed by the
+  developer's team, not by Apple.
 - **Second argument, the reference:** your build from source (`.ipa` or `.app`), or a published manifest (`.json`).
-- **Your build's signature does not matter.** Signed for development, or by another team: it passes, with the differences
-  the profile makes named in a note. Not signed at all: give `--entitlements EXECUTABLE=FILE --team TEAMID`, or the note says
-  entitlements were not checked. `--strict` allows none of the differences a note explains.
+- **Your build's signature does not matter.** Not signed at all (`CODE_SIGNING_ALLOWED=NO`): compared as codesign would
+  lay it out, nothing to sign by hand; the note says its entitlements were not checked (an unsigned build has none).
+  Signed ad hoc, for development, or by another team: it passes, with the differences the profile makes named in a note.
+  `--strict` allows none of the differences a note explains.
 - **Exit code:** 0 `MATCH`, 1 `NO MATCH`, 2 the check could not be made.
 
 **About ipatool.** It is not Apple's software, and [Apple's terms](https://www.apple.com/legal/internet-services/itunes/us/terms.html)

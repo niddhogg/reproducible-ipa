@@ -70,7 +70,7 @@ Each is allowed only by a fixed rule; anything else is `NO MATCH` (`reproducible
 | App Intents metadata `Metadata.appintents/extract.actionsdata` | Xcode writes two Swift collections (a Set and a Dictionary) in random order | only `resolvableInputTypes` compared as a set and `typeSpecificMetadata` as key/value pairs; every other list in order; duplicate JSON keys fail (rule 11; fails with `--strict`) |
 | JPEG images inside PDFs of a catalog | actool decodes them with the build machine's JPEG decoder (hardware or software) and stores the pixels losslessly | the rewritten PDF identical but for those image streams; every pixel a possible decoding of the source JPEG from the build tree (rule 13, below; needs `--source-root`; fails with `--strict`) |
 | bitmaps actool rasterizes from such a PDF page (one JPEG image) | the same decoder difference, plus resampling | every pixel within what the source pixels under it can give (rule 14, below; needs `--source-root`; fails with `--strict`) |
-| bitmaps actool rasterizes from vector PDFs, named with `manifest --image-fingerprint` | the build machine anti-aliases shape edges differently | alpha identical, colours identical but in the anti-aliased rim (rule 15, below; fails with `--strict`) |
+| bitmaps actool rasterizes from vector PDFs (the catalog names them `NAME.pdf`; found without a flag) | the build machine anti-aliases shape edges differently | alpha identical, colours identical but in the anti-aliased rim (rule 15, below; fails with `--strict`) |
 | entitlements | Apple drops `get-task-allow`, `beta-reports-active` | everything else identical, in both encodings. A reference build signed for development, or entitlements from a project file, may differ only as the App Store profile makes them: `get-task-allow` dropped, `aps-environment`, `icloud-container-environment`, `appattest-environment` development to production, and another team's id; each named in a note (rule 8; fails with `--strict`) |
 | the DRM files in `SC_Info/`, the signature files in `_CodeSignature/`, the Mac App Store receipt, `embedded.mobileprovision`, `embedded.provisionprofile` | DRM, signing | not compared, by exact file name (rule 7); an executable is never skipped, and any other file in those folders is compared |
 
@@ -151,8 +151,8 @@ this is decided by a tolerance against the reference build:
   real one. What it does not catch: a pixel may take any value between the source pixels under it, so detail thinner
   than that footprint (about 4 to 6 source pixels) need not be there; a bitmap of the real source also passes against
   a source with thin extra text.
-- Rule 15 (a bitmap rasterized from a vector PDF, named at manifest time with `--image-fingerprint NAME`): the manifest
-  records a hash of the alpha plane and a hash of the colours with the anti-aliased rim (pixels with alpha 1..254 or
+- Rule 15 (a bitmap rasterized from a vector PDF: every bitmap rendition the catalog names `NAME.pdf`, found by the
+  tool itself): the manifest records a hash of the alpha plane and a hash of the colours with the anti-aliased rim (pixels with alpha 1..254 or
   next to a pixel of other alpha) blanked. The check requires both equal and the rim pixels to be valid premultiplied
   colours. Only the 1-pixel rim of existing shapes can change colour: 0.1 to 1.3% of the pixels in the bitmaps seen.
 
@@ -184,8 +184,10 @@ Many Mac apps also ship from the developer's site (Telegram does, with Sparkle u
 the developer signs with a Developer ID certificate that Apple issued (leaf marker `1.2.840.113635.100.6.1.13`), and Apple
 only notarizes (a ticket stapled as `Contents/CodeResources`, not code). Nothing is encrypted.
 
-- `reproducible-ipa APP M --team TEAMID`: every executable must be signed by that team's Developer ID; the team is
-  mandatory, otherwise anyone with a Developer ID of their own would pass. codesign writes these signatures in BER with
+- `reproducible-ipa APP M`: every executable must be signed by one team's Developer ID, and the result names that team:
+  anyone with a Developer ID of their own could sign the same code, so read the team (or give `--team TEAMID` to require
+  it). A copy someone else signed can still carry other entitlements; they are compared when the reference build has
+  them, and named as not checked when it does not. codesign writes these signatures in BER with
   indefinite lengths; the parser reads both encodings.
 - Apple's own code that Xcode copies into the app unchanged (the Swift runtime libraries of apps that support older macOS)
   keeps Apple's signature ("Software Signing", marker `1.2.840.113635.100.6.22`). Such a file passes only when it is
