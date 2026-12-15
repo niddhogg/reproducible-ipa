@@ -9,8 +9,8 @@ cause, do not explain it away.
 
 ## 1. The copy to check
 
-- iPhone (with its Apple Watch app): give the bundle id straight to the check in step 3 (ipatool, your own Apple
-  Account; the version that matches your build is found by itself), or `reproducible-ipa fetch --bundle-id ID -o dl/`. Mac: install the app from the Mac App Store, or download it from the
+- iPhone (with its Apple Watch app): the `.ipa` of that version, however you get it (the README lists ways; the tool
+  itself does not download), or the iPhone app installed on an Apple Silicon Mac (no Watch app there). Mac: install the app from the Mac App Store, or download it from the
   developer's site (Developer ID).
 - Read its `Info.plist`: `CFBundleShortVersionString` and `CFBundleVersion` name the release; `DTXcodeBuild` names the
   Xcode that built it (Mac: `BuildMachineOSBuild` names the build machine's macOS).

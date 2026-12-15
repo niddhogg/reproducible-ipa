@@ -1,13 +1,14 @@
 # Example: Telegram for iPhone 13.5 (37946) with the Apple Watch app
 
-**MATCH.** The App Store copy is the build Telegram's public source produces, the Watch app included. (`--version-id`
-gets exactly 13.5, also after newer versions are out; 13.5 was the current version on 2026-12-10.)
+**MATCH.** The App Store copy is the build Telegram's public source produces, the Watch app included.
 [expected-output.txt](expected-output.txt) is the full output.
 
 ```
-../../reproducible-ipa fetch --bundle-id ph.telegra.Telegraph --version-id 896515099 -o dl/
-../../reproducible-ipa dl/ph.telegra.Telegraph.ipa manifest.json 
+../../reproducible-ipa Telegram.ipa manifest.json
 ```
+
+`Telegram.ipa`: the App Store copy of 13.5 (37946) with its Watch app, however you get it (App Store id 686449807; its
+external version id for 13.5 is 896515099, which downloaders such as ipatool accept to fetch this exact version).
 
 - 913 files byte-identical; all 16 executables match, 14 in the iPhone app and 2 in the Watch app (plain pages byte for
   byte, encrypted pages by Apple's pre-encryption hashes; TelegramUI alone has 26,733 encrypted pages).

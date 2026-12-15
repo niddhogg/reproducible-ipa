@@ -123,25 +123,22 @@ Python 3.8 or newer, standard library only; the tool only reads its inputs. Test
 ```
 git clone https://github.com/niddhogg/reproducible-ipa && cd reproducible-ipa
 
-# the App Store copy of Telegram 13.5 against your own build from source (the version your build is)
-./reproducible-ipa ph.telegra.Telegraph my-build.ipa
+# the App Store copy of Telegram 13.5 against your own build from source
+./reproducible-ipa Telegram.ipa my-build.ipa
 
 # no time to rebuild: against our published manifest
-./reproducible-ipa ph.telegra.Telegraph examples/telegram-ios-13.5/manifest.json
+./reproducible-ipa Telegram.ipa examples/telegram-ios-13.5/manifest.json
 
-# a copy you already have: an .ipa, an app installed on your Mac, or the developer's own .ipa (a GitHub release)
-./reproducible-ipa Signal.ipa my-build.ipa
+# the iPhone app installed on your Mac, or the developer's own .ipa (a GitHub release)
 ./reproducible-ipa /Applications/NAME.app my-build.ipa
 ./reproducible-ipa Bitwarden.ipa my-build.ipa
 ```
 
-One command, always: no flags to know about images, signing or versions. `--strict` is the only switch you may want.
+One command, always: no flags to know about images or signing. `--strict` is the only switch you may want.
 
-- **First argument, the copy to check:** a bundle id or App Store id (downloaded with
-  [ipatool](https://github.com/majd/ipatool) and your own Apple Account; the tool picks the App Store version that matches
-  the reference by itself), an `.ipa`, or an app installed on your Mac. The developer's own `.ipa` (signed by them, not
-  encrypted, e.g. attached to a GitHub release) is compared byte for byte, and the result says it was signed by the
-  developer's team, not by Apple.
+- **First argument, the copy to check:** an `.ipa`, or an app installed on your Mac. The developer's own `.ipa` (signed by
+  them, not encrypted, e.g. attached to a GitHub release) is compared byte for byte, and the result says it was signed by
+  the developer's team, not by Apple.
 - **Second argument, the reference:** your build from source (`.ipa` or `.app`), or a published manifest (`.json`).
 - **Your build's signature does not matter.** Not signed at all (`CODE_SIGNING_ALLOWED=NO`): compared as codesign would
   lay it out, nothing to sign by hand; the note says its entitlements were not checked (an unsigned build has none).
@@ -149,10 +146,15 @@ One command, always: no flags to know about images, signing or versions. `--stri
   `--strict` allows none of the differences a note explains.
 - **Exit code:** 0 `MATCH`, 1 `NO MATCH`, 2 the check could not be made.
 
-**About ipatool.** It is not Apple's software, and [Apple's terms](https://www.apple.com/legal/internet-services/itunes/us/terms.html)
-allow access to the store only with Apple's. It signs in with your Apple Account and adds the (free) app to your purchases.
-If you would rather not use it, give the tool a copy that macOS installed (`/Applications/NAME.app`). The check itself
-never talks to Apple.
+**Getting the App Store copy is up to you; the tool only reads files and never talks to Apple.** Ways we know:
+- On an Apple Silicon Mac, install the iPhone app from the Mac App Store ("iPhone & iPad Apps") and give
+  `/Applications/NAME.app`. Most code is checked byte for byte there (one page per executable is encrypted), but this
+  copy has no Watch app, and many apps are not offered for Mac.
+- A Mac app: install it from the Mac App Store.
+- The iPhone `.ipa` with its Watch app: third-party downloaders such as [ipatool](https://github.com/majd/ipatool) fetch it
+  with your own Apple Account, and can pick an older version. They are not Apple's software, and
+  [Apple's terms](https://www.apple.com/legal/internet-services/itunes/us/terms.html) allow access to the store only with
+  Apple's; whether to use one is your decision.
 
 **A manifest** is the fingerprint of a build: one JSON file with the hash of every file and every page of code. Build secrets
 stay out of it (`--private-plist-key`). Whoever checks against a manifest relies on the one who made it; whoever rebuilds
