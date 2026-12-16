@@ -22,8 +22,10 @@ cause, do not explain it away.
 - Build with exactly the Xcode of `DTXcodeBuild`. A library that ships prebuilt is a separate question: rebuild it from its
   own source, or say in the result that it was taken on trust.
 - The build may stay unsigned (`CODE_SIGNING_ALLOWED=NO`); there is nothing to sign by hand.
-- `reproducible-ipa manifest BUILD -o manifest.json --source "repo@commit, recipe"`, optionally `--entitlements` for each
-  executable of an unsigned build (else its entitlements are not checked, and the result says so), and `--private-plist-key` for every build argument that must not become public
+- `reproducible-ipa manifest BUILD -o manifest.json --source "repo@commit, recipe"`, optionally `--team TEAMID --entitlements EXECUTABLE=FILE` for each
+  executable of an unsigned build that has a `.entitlements` file in the project (else its entitlements are not checked, and
+  the result says so; with them, apps and extensions without a file may carry only the app and team identifiers), with
+  `--build-setting NAME=VALUE` for every build setting the files use (take them from `xcodebuild -showBuildSettings`), and `--private-plist-key` for every build argument that must not become public
   (Telegram: `TG_API_ID`, `TG_API_HASH`).
 
 ## 3. The check

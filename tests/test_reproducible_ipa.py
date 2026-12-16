@@ -378,6 +378,64 @@ class Check(unittest.TestCase):
             self.assertRefused(self.app('c3' + ref[-4:], self.store(executable(extra=rpath))), 'NOT ALLOWED: header field',
                                reference=ref)
 
+    # rule 8 from the project: entitlements files, build settings, executables without a file, iCloud environment
+
+    EXT = 'PlugIns/Ext.appex/'
+    IDS = {'application-identifier': 'TEAM123456.com.example.app', 'com.apple.developer.team-identifier': 'TEAM123456'}
+    EXT_IDS = {'application-identifier': 'TEAM123456.com.example.app.ext', 'com.apple.developer.team-identifier': 'TEAM123456'}
+
+    def two_executables(self, name, main, ext, signer=None):
+        """An app with an extension; main/ext: entitlements dicts of a store copy, or None for an unsigned build."""
+        sign = (lambda e: self.store(executable(), entitlements=plistlib.dumps(e))) if signer else (lambda e: executable(unsigned=True))
+        info = plistlib.dumps({'CFBundleExecutable': 'Ext', 'CFBundleIdentifier': 'com.example.app.ext'})
+        return self.app(name, sign(main), **{self.EXT.replace('/', '__') + 'Ext': sign(ext),
+                                             self.EXT.replace('/', '__') + 'Info.plist': info})
+
+    def project_file(self, entitlements):
+        path = os.path.join(self.tmp, 'App.entitlements')
+        with open(path, 'wb') as f: f.write(plistlib.dumps(entitlements))
+        return path
+
+    def from_project(self, copy, file_entitlements, *extra):
+        if not getattr(self, '_pbuild', None): self._pbuild = self.two_executables('pbuild', None, None)
+        build = self._pbuild
+        return self.check(copy, '--team', 'TEAM123456', '--entitlements', 'Example=' + self.project_file(file_entitlements),
+                          *extra, reference=build)
+
+    def test_project_entitlements_and_an_extension_without_a_file(self):
+        copy = self.two_executables('copy', {'com.example.right': True, **self.IDS}, self.EXT_IDS, signer=True)
+        code, out = self.from_project(copy, {'com.example.right': True})
+        self.assertEqual(code, 0, out); self.assertIn('(no .entitlements file)', out); self.assertNotIn('NOT CHECKED', out)
+        # the extension carries a right its project never asked for
+        evil = self.two_executables('evil', {'com.example.right': True, **self.IDS},
+                                    {**self.EXT_IDS, 'com.apple.security.get-task-allow': True}, signer=True)
+        code, out = self.from_project(evil, {'com.example.right': True})
+        self.assertEqual(code, 1, out); self.assertIn('Ext: entitlements differ', out)
+
+    def test_build_settings_in_the_entitlements_file(self):
+        group = {'com.apple.security.application-groups': ['group.com.example.shared']}
+        copy = self.two_executables('copy', {**group, **self.IDS}, self.EXT_IDS, signer=True)
+        file = {'com.apple.security.application-groups': ['group.$(BASE_BUNDLE_ID).shared']}
+        code, out = self.from_project(copy, file)
+        self.assertEqual(code, 2, out); self.assertIn('give its value with --build-setting', out)
+        code, out = self.from_project(copy, file, '--build-setting', 'BASE_BUNDLE_ID=com.example')
+        self.assertEqual(code, 0, out)
+        code, out = self.from_project(copy, file, '--build-setting', 'BASE_BUNDLE_ID=com.other')
+        self.assertEqual(code, 1, out); self.assertIn('Example: entitlements differ', out)
+
+    def test_icloud_environment_added_by_the_profile(self):
+        containers = {'com.apple.developer.ubiquity-container-identifiers': ['iCloud.com.example.app']}
+        env = {'com.apple.developer.icloud-container-environment': 'Production'}
+        copy = self.two_executables('copy', {**containers, **env, **self.IDS}, self.EXT_IDS, signer=True)
+        code, out = self.from_project(copy, containers)
+        self.assertEqual(code, 0, out); self.assertIn('Production added (the file declares iCloud containers)', out)
+        code, out = self.from_project(copy, containers, '--strict')
+        self.assertEqual(code, 1, out)
+        # without iCloud containers in the project the key has no business being there
+        bare = self.two_executables('bare', {**env, **self.IDS}, self.EXT_IDS, signer=True)
+        code, out = self.from_project(bare, {})
+        self.assertEqual(code, 1, out); self.assertIn('icloud-container-environment', out)
+
     # rule 16: a Siri intent definition records the build machine's macOS
 
     def intent(self, version=b'25G83', name=b'Quick Action', extra=b''):

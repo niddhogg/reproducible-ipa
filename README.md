@@ -142,6 +142,9 @@ One command, always: no flags to know about images or signing. `--strict` is the
 - **Second argument, the reference:** your build from source (`.ipa` or `.app`), or a published manifest (`.json`).
 - **Your build's signature does not matter.** Not signed at all (`CODE_SIGNING_ALLOWED=NO`): compared as codesign would
   lay it out, nothing to sign by hand; the note says its entitlements were not checked (an unsigned build has none).
+  To check them too, give the project's files: `--team TEAMID --entitlements EXECUTABLE=FILE.entitlements` for each
+  executable that has one (apps and extensions without a file may then carry only their app and team identifiers), and
+  `--build-setting NAME=VALUE` for each build setting the files use, like `$(BASE_BUNDLE_ID)`.
   Signed ad hoc, for development, or by another team: it passes, with the differences the profile makes named in a note.
   `--strict` allows none of the differences a note explains.
 - **Exit code:** 0 `MATCH`, 1 `NO MATCH`, 2 the check could not be made.

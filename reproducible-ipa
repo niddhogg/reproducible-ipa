@@ -65,7 +65,11 @@ RULES = """Allowed differences (each checked, nothing else is):
      (an unsigned build; give --entitlements) leaves them NOT CHECKED with a note; fails with --strict.
      A reference build signed for development (get-task-allow true), or entitlements taken from a project file, may
      differ only as the App Store profile makes them: get-task-allow dropped, and the environment keys
-     aps-environment, icloud-container-environment and appattest-environment development -> production. A reference
+     aps-environment, icloud-container-environment and appattest-environment development -> production, and
+     icloud-container-environment added as Production where the file declares iCloud containers. With --entitlements,
+     every app and extension of the build given no file is taken to have none in its project: it may carry only the
+     app and team identifiers. Build settings the file uses, like $(BASE_BUNDLE_ID), come from --build-setting
+     NAME=VALUE (a recipe takes them from xcodebuild -showBuildSettings); an unknown one stops the check. A reference
      build signed by another team is compared with its team id replaced by the App Store copy's. Each such difference
      is named in a note; --strict fails on them.
   9. Symbolic links (Mac frameworks: Versions/Current, the framework's own binary, Resources): the same links, pointing
@@ -128,6 +132,8 @@ PROFILE_ENVIRONMENTS = {'aps-environment': ('development', 'production'),
                         'com.apple.developer.icloud-container-environment': ('Development', 'Production'),
                         'com.apple.developer.devicecheck.appattest-environment': ('development', 'production')}
 TEAM_KEY = 'com.apple.developer.team-identifier'
+ICLOUD_ENV = 'com.apple.developer.icloud-container-environment'
+ICLOUD_CONTAINERS = ('com.apple.developer.ubiquity-container-identifiers', 'com.apple.developer.icloud-container-identifiers')
 # the extension Apple puts on the leaf certificate of its App Store signatures, per store
 APP_STORE_MARKERS = {'1.2.840.113635.100.6.1.3': 'App Store',          # "Apple iPhone OS Application Signing": iPhone, iPad, Watch
                      '1.2.840.113635.100.6.1.9': 'Mac App Store',      # "Apple Mac OS Application Signing"
@@ -744,6 +750,9 @@ def entitlement_diff(theirs, ours, from_source=False):
         if (dev or from_source) and k in PROFILE_ENVIRONMENTS and \
                 (ours.get(k), theirs.get(k)) == PROFILE_ENVIRONMENTS[k]:
             profile.append(f'{k} {ours[k]} -> {theirs[k]}'); continue
+        if from_source and k == ICLOUD_ENV and k not in ours and theirs.get(k) == 'Production' and \
+                any(ours.get(c) for c in ICLOUD_CONTAINERS):     # the App Store profile adds it for iCloud containers
+            profile.append(f'{k} Production added (the file declares iCloud containers)'); continue
         bad.append(f'{k}: App Store {json.dumps(theirs.get(k, "<absent>"))[:80]}, ours {json.dumps(ours.get(k, "<absent>"))[:80]}')
     return allowed, bad, profile
 
@@ -753,16 +762,17 @@ def cd_covered(macho, cd_blob, covered):
     return hashlib.new(h, cd_blob).digest().hex() in covered
 
 
-def source_entitlements(path, team, bundle_id, mac=False):
+def source_entitlements(path, team, bundle_id, mac=False, settings=None):
     """Entitlements of an unsigned build from the project's .entitlements file, as an App Store profile signs them.
     iPhone apps get the app and team identifiers added; Mac App Store apps carry only what the file says."""
     e = plistlib.loads(open(path, 'rb').read())
     def expand(v):
         if isinstance(v, str):
-            for var, val in (('$(TeamIdentifierPrefix)', f'{team}.'), ('$(AppIdentifierPrefix)', f'{team}.'),
-                             ('$(CFBundleIdentifier)', bundle_id), ('$(PRODUCT_BUNDLE_IDENTIFIER)', bundle_id)):
-                v = v.replace(var, val)
-            if '$(' in v: die(f'{path}: unknown variable in {v!r}')
+            known = {'TeamIdentifierPrefix': f'{team}.', 'AppIdentifierPrefix': f'{team}.',
+                     'CFBundleIdentifier': bundle_id, 'PRODUCT_BUNDLE_IDENTIFIER': bundle_id, **(settings or {})}
+            v = re.sub(r'\$\(([A-Za-z_][A-Za-z0-9_]*)\)', lambda m: known.get(m.group(1), m.group(0)), v)
+            if '$(' in v or '${' in v:
+                die(f'{path}: unknown variable in {v!r} (give its value with --build-setting NAME=VALUE)')
             return v
         if isinstance(v, list): return [expand(x) for x in v]
         if isinstance(v, dict): return {k: expand(x) for k, x in v.items()}
@@ -2506,6 +2516,20 @@ def app_info(app):
     die(f'no Info.plist in {app}')
 
 
+def bundle_main(app, rel):
+    """True if rel is the main executable of an app or app extension (X.app/X, X.appex/X, Contents/MacOS/X): what
+    carries entitlements. Frameworks and libraries do not."""
+    d = os.path.dirname(rel)
+    if d.endswith('Contents/MacOS'): d = os.path.dirname(os.path.dirname(d)) or ''
+    elif d and not d.endswith(('.app', '.appex')): return False
+    for c in ('Info.plist', 'Contents/Info.plist'):
+        p = os.path.join(app, d, c)
+        if os.path.isfile(p):
+            try: return load_plist(open(p, 'rb').read()).get('CFBundleExecutable') == os.path.basename(rel)
+            except Exception: return False
+    return False
+
+
 def bundle_id_of(app, rel):
     """CFBundleIdentifier of the bundle that holds the executable rel (X.appex/X, Contents/MacOS/X, X.framework/Versions/A/X)."""
     d = os.path.dirname(rel)
@@ -2578,7 +2602,7 @@ def private_keys_of(ref_plist):
 def cmd_manifest(a):
     man = build_manifest(a.app, source=a.source or '', entitlements=a.entitlements, team=a.team,
                          private_keys=a.private_plist_key, source_root=a.source_root,
-                         image_fingerprint=a.image_fingerprint)
+                         image_fingerprint=a.image_fingerprint, build_settings=a.build_setting)
     with open(a.out, 'w') as f: json.dump(man, f, indent=None, separators=(',', ':'))
     files = man['files']
     print(esc(f'{a.out}: {len(files)} files, {sum(1 for e in files.values() if "slices" in e)} Mach-O '
@@ -2587,7 +2611,7 @@ def cmd_manifest(a):
 
 
 def build_manifest(path, source='', entitlements=None, team=None, private_keys=None, source_root=None,
-                   image_fingerprint=None, keep_cars=False):
+                   image_fingerprint=None, keep_cars=False, build_settings=None):
     """The manifest (fingerprint) of a build: every file's hash, every code page's hash, entitlements, links."""
     a = argparse.Namespace(app=path, source=source, entitlements=entitlements, team=team,
                            private_plist_key=private_keys, source_root=source_root, image_fingerprint=image_fingerprint)
@@ -2629,15 +2653,29 @@ def build_manifest(path, source='', entitlements=None, team=None, private_keys=N
                 data = open(os.path.join(app, rel), 'rb').read()
                 if rendered_png(rel, data, cat['car']):
                     w, h, px = cgbi_pixels(data); e['image'] = grid_of(px, w, h)
+        settings = {}
+        for spec in build_settings or []:
+            k, eq, v = spec.partition('=')
+            if not eq or not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', k): die(f'--build-setting {spec}: give NAME=VALUE')
+            settings[k] = v
+        given = set()
         for spec in a.entitlements or []:
             rel, _, path = spec.partition('=')
             if not path or 'slices' not in files.get(rel, {}): die(f'--entitlements {spec}: give EXECUTABLE=FILE.entitlements')
             if not a.team: die('--entitlements needs --team (the Apple team id, e.g. 58NVKP95C3)')
-            bid = bundle_id_of(app, rel)
+            bid = bundle_id_of(app, rel); given.add(rel)
             for s in files[rel]['slices'].values():
                 if 'entitlements' in s: die(f'{rel} is signed with entitlements already; drop --entitlements')
-                s['entitlements'] = source_entitlements(path, a.team, bid, mac=rel.startswith('Contents/'))
+                s['entitlements'] = source_entitlements(path, a.team, bid, mac=rel.startswith('Contents/'), settings=settings)
                 s['entitlements_from'] = os.path.basename(path)
+        # rule 8: with --entitlements, an app or extension given no file has none in its project: only the identifiers
+        for rel in sorted(files):
+            if not given or rel in given or 'slices' not in files[rel] or not bundle_main(app, rel): continue
+            if any('entitlements' in s for s in files[rel]['slices'].values()): continue
+            bid = bundle_id_of(app, rel); mac = rel.startswith('Contents/')
+            for s in files[rel]['slices'].values():
+                s['entitlements'] = {} if mac else {'application-identifier': f'{a.team}.{bid}', TEAM_KEY: a.team}
+                s['entitlements_from'] = '(no .entitlements file)'
         info = app_info(app)
         links = walk_links(app)
     return dict(format=FORMAT, app=os.path.basename(app), bundle_id=info.get('CFBundleIdentifier'),
@@ -2721,7 +2759,7 @@ def load_reference(ref, a):
         return man
     man = build_manifest(ref, source=f'(build {os.path.basename(ref.rstrip("/"))})',
                          entitlements=getattr(a, 'entitlements', None), team=a.team, source_root=a.source_root,
-                         keep_cars=True)
+                         keep_cars=True, build_settings=getattr(a, 'build_setting', None))
     return man
 
 
@@ -2906,6 +2944,8 @@ def cmd_default(argv):
     ap.add_argument('--team', help='the developer team id: needed with --entitlements; for Developer ID Mac apps, the team that must have signed it')
     ap.add_argument('--entitlements', action='append', metavar='EXECUTABLE=FILE',
                     help='an unsigned reference build: the project .entitlements file of this executable (path inside the app), so entitlements are compared too')
+    ap.add_argument('--build-setting', action='append', metavar='NAME=VALUE',
+                   help='a build setting the .entitlements files use, e.g. BASE_BUNDLE_ID=com.example.app (from xcodebuild -showBuildSettings); repeatable')
     ap.add_argument('--source-root', help='the build tree (same commit as the reference): needed for rules 13 and 14')
     ap.add_argument('--codesign', action='store_true', help="macOS only: also ask codesign to verify Apple's signature")
     a = ap.parse_args(argv)
@@ -2928,6 +2968,8 @@ def main():
     m.add_argument('--entitlements', action='append', metavar='EXECUTABLE=FILE',
                    help='unsigned build only: the project .entitlements file for this executable (path inside the app)')
     m.add_argument('--team', help='Apple team id, to expand $(TeamIdentifierPrefix) etc. in --entitlements')
+    m.add_argument('--build-setting', action='append', metavar='NAME=VALUE',
+                   help='a build setting the .entitlements files use, e.g. BASE_BUNDLE_ID=com.example.app (from xcodebuild -showBuildSettings); repeatable')
     m.add_argument('--private-plist-key', action='append', metavar='KEY',
                    help='an Info.plist key whose value must not be recoverable from the manifest (e.g. an API id); '
                         'all such keys of a plist are hashed together')
