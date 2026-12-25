@@ -1,6 +1,8 @@
 # Example: Telegram for iPhone 13.5 (37946) with the Apple Watch app
 
-**MATCH.** The App Store copy is the build Telegram's public source produces, the Watch app included.
+**MATCH WITH CLOSED LIBRARIES.** The App Store copy is the build Telegram's public source produces, the Watch app included, with
+one closed library inside: Google reCAPTCHA, byte for byte Google's official release. The open prebuilt code (TDLib and the Rust
+standard library) was rebuilt from source too; the proofs are in the manifest. Exit code 4.
 [expected-output.txt](expected-output.txt) is the full output.
 
 ```

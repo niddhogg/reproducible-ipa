@@ -4,6 +4,10 @@ Telegram ships its Mac app twice: through the Mac App Store, and from its own si
 signature, Sparkle updates). They are different builds of the same version: the channel switches compile flags, the
 updater and the entitlements. Each needs its own manifest.
 
+These outputs are from before the tool also asked for prebuilt code (libraries a build takes ready-made). The manifests carry no
+survey of it, so today's tool finds the same code pages matching and says `INCOMPLETE`: see
+[prebuilt-code.md](../../docs/prebuilt-code.md).
+
 | Channel | Check | Result |
 |---|---|---|
 | Mac App Store | `reproducible-ipa /Applications/Telegram.app appstore/manifest.json` | MATCH: [appstore/expected-output.txt](appstore/expected-output.txt) (the package as ipatool downloads it); the same output for a copy installed by the Mac App Store app: [appstore/installed-copy-check.txt](appstore/installed-copy-check.txt) |

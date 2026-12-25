@@ -1,25 +1,25 @@
 Checked copy:   ph.telegra.Telegraph 13.5 (37946)
-Reference:      ph.telegra.Telegraph 13.5 (37946)  Telegram-iOS release-13.5 (4334a025cfdfcbf10ed5d98d5f07914797e7c19f), rebuilt from public source with the Apple Watch app; recipe: reproducible-telegram-ios 13.5/
+Reference:      ph.telegra.Telegraph 13.5 (37946)  https://github.com/TelegramMessenger/Telegram-iOS@4334a025cfdfcbf10ed5d98d5f07914797e7c19f
 
 Files identical byte for byte: 913; asset catalogs compared by content: 1
-Asset catalogs: 5867 renditions, 5861 identical; actool-rendered icons: 0 with the same pixels under a random temporary name, 6 within the pixel tolerance of rule 6; 2 PNG icon(s) within it
+Asset catalogs: 5867 renditions, 5861 identical; actool-rendered icons: 2 with the same pixels under a random temporary name, 4 within the pixel tolerance of rule 6; 2 PNG icon(s) within it
 Executables:
-  Extensions/WidgetRuntime.appex/WidgetRuntime: 20 pages identical, 4 encrypted page(s) match Apple pre-encrypt hash, header: LC_CODE_SIGNATURE.datasize, LC_ENCRYPTION_INFO_64.cryptid, LC_SEGMENT_64(__LINKEDIT).filesize
-  Frameworks/MtProtoKitFramework.framework/MtProtoKitFramework: 54 pages identical, 140 encrypted page(s) match Apple pre-encrypt hash, header: LC_CODE_SIGNATURE.datasize, LC_ENCRYPTION_INFO_64.cryptid, LC_SEGMENT_64(__LINKEDIT).filesize
+  Extensions/WidgetRuntime.appex/WidgetRuntime: 20 pages identical, 4 encrypted page(s) match Apple pre-encrypt hash, header: LC_CODE_SIGNATURE.datasize, LC_ENCRYPTION_INFO_64.cryptid, LC_SEGMENT_64(__LINKEDIT).filesize, LC_SEGMENT_64(__LINKEDIT).vmsize
+  Frameworks/MtProtoKitFramework.framework/MtProtoKitFramework: 54 pages identical, 140 encrypted page(s) match Apple pre-encrypt hash, header: LC_CODE_SIGNATURE.datasize, LC_ENCRYPTION_INFO_64.cryptid, LC_SEGMENT_64(__LINKEDIT).filesize, LC_SEGMENT_64(__LINKEDIT).vmsize
   Frameworks/PostboxFramework.framework/PostboxFramework: 167 pages identical, 972 encrypted page(s) match Apple pre-encrypt hash, header: LC_CODE_SIGNATURE.datasize, LC_ENCRYPTION_INFO_64.cryptid, LC_SEGMENT_64(__LINKEDIT).filesize, LC_SEGMENT_64(__LINKEDIT).vmsize
   Frameworks/SwiftSignalKitFramework.framework/SwiftSignalKitFramework: 29 pages identical, 52 encrypted page(s) match Apple pre-encrypt hash, header: LC_CODE_SIGNATURE.datasize, LC_ENCRYPTION_INFO_64.cryptid, LC_SEGMENT_64(__LINKEDIT).filesize, LC_SEGMENT_64(__LINKEDIT).vmsize
   Frameworks/TelegramCoreFramework.framework/TelegramCoreFramework: 566 pages identical, 3716 encrypted page(s) match Apple pre-encrypt hash, header: LC_CODE_SIGNATURE.datasize, LC_ENCRYPTION_INFO_64.cryptid, LC_SEGMENT_64(__LINKEDIT).filesize, LC_SEGMENT_64(__LINKEDIT).vmsize
   Frameworks/TelegramUIFramework.framework/TelegramUIFramework: 3411 pages identical, 26733 encrypted page(s) match Apple pre-encrypt hash, 87 encrypted stub page(s) match it for the other GOT pick (rule 3), header: LC_CODE_SIGNATURE.datasize, LC_ENCRYPTION_INFO_64.cryptid, LC_SEGMENT_64(__LINKEDIT).filesize, LC_SEGMENT_64(__LINKEDIT).vmsize, LC_UUID.uuid
   Frameworks/WidgetRuntimeFramework.framework/WidgetRuntimeFramework: 232 pages identical, 2080 encrypted page(s) match Apple pre-encrypt hash, header: LC_CODE_SIGNATURE.datasize, LC_ENCRYPTION_INFO_64.cryptid, LC_SEGMENT_64(__LINKEDIT).filesize, LC_SEGMENT_64(__LINKEDIT).vmsize
-  PlugIns/BroadcastUploadExtension.appex/BroadcastUploadExtension: 30 pages identical, 8 encrypted page(s) match Apple pre-encrypt hash, header: LC_CODE_SIGNATURE.datasize, LC_ENCRYPTION_INFO_64.cryptid, LC_SEGMENT_64(__LINKEDIT).filesize
-  PlugIns/IntentsExtension.appex/IntentsExtension: 56 pages identical, 124 encrypted page(s) match Apple pre-encrypt hash, header: LC_CODE_SIGNATURE.datasize, LC_ENCRYPTION_INFO_64.cryptid, LC_SEGMENT_64(__LINKEDIT).filesize
+  PlugIns/BroadcastUploadExtension.appex/BroadcastUploadExtension: 30 pages identical, 8 encrypted page(s) match Apple pre-encrypt hash, header: LC_CODE_SIGNATURE.datasize, LC_ENCRYPTION_INFO_64.cryptid, LC_SEGMENT_64(__LINKEDIT).filesize, LC_SEGMENT_64(__LINKEDIT).vmsize
+  PlugIns/IntentsExtension.appex/IntentsExtension: 56 pages identical, 124 encrypted page(s) match Apple pre-encrypt hash, header: LC_CODE_SIGNATURE.datasize, LC_ENCRYPTION_INFO_64.cryptid, LC_SEGMENT_64(__LINKEDIT).filesize, LC_SEGMENT_64(__LINKEDIT).vmsize
   PlugIns/NotificationContentExtension.appex/NotificationContentExtension: 32 pages identical, 4 encrypted page(s) match Apple pre-encrypt hash, header: LC_CODE_SIGNATURE.datasize, LC_ENCRYPTION_INFO_64.cryptid, LC_SEGMENT_64(__LINKEDIT).filesize, LC_SEGMENT_64(__LINKEDIT).vmsize
-  PlugIns/NotificationServiceExtensionv1.appex/NotificationServiceExtensionv1: 49 pages identical, 52 encrypted page(s) match Apple pre-encrypt hash, header: LC_CODE_SIGNATURE.datasize, LC_ENCRYPTION_INFO_64.cryptid, LC_SEGMENT_64(__LINKEDIT).filesize
+  PlugIns/NotificationServiceExtensionv1.appex/NotificationServiceExtensionv1: 49 pages identical, 52 encrypted page(s) match Apple pre-encrypt hash, header: LC_CODE_SIGNATURE.datasize, LC_ENCRYPTION_INFO_64.cryptid, LC_SEGMENT_64(__LINKEDIT).filesize, LC_SEGMENT_64(__LINKEDIT).vmsize
   PlugIns/ShareExtension.appex/ShareExtension: 48 pages identical, 24 encrypted page(s) match Apple pre-encrypt hash, header: LC_CODE_SIGNATURE.datasize, LC_ENCRYPTION_INFO_64.cryptid, LC_SEGMENT_64(__LINKEDIT).filesize, LC_SEGMENT_64(__LINKEDIT).vmsize
   PlugIns/WidgetExtension.appex/WidgetExtension: 58 pages identical, 116 encrypted page(s) match Apple pre-encrypt hash, header: LC_CODE_SIGNATURE.datasize, LC_ENCRYPTION_INFO_64.cryptid, LC_SEGMENT_64(__LINKEDIT).filesize, LC_SEGMENT_64(__LINKEDIT).vmsize
-  Telegram: 27 pages identical, 4 encrypted page(s) match Apple pre-encrypt hash, header: LC_CODE_SIGNATURE.datasize, LC_ENCRYPTION_INFO_64.cryptid, LC_SEGMENT_64(__LINKEDIT).filesize
-  Watch/tgwatch Watch App.app/Frameworks/TDLibFramework.framework/TDLibFramework [arm64]: 4 pages identical, header: LC_CODE_SIGNATURE.datasize, LC_SEGMENT_64(__LINKEDIT).filesize
-  Watch/tgwatch Watch App.app/Frameworks/TDLibFramework.framework/TDLibFramework [arm64_32]: 4 pages identical, header: LC_CODE_SIGNATURE.datasize, LC_SEGMENT(__LINKEDIT).filesize
+  Telegram: 27 pages identical, 4 encrypted page(s) match Apple pre-encrypt hash, header: LC_CODE_SIGNATURE.datasize, LC_ENCRYPTION_INFO_64.cryptid, LC_SEGMENT_64(__LINKEDIT).filesize, LC_SEGMENT_64(__LINKEDIT).vmsize
+  Watch/tgwatch Watch App.app/Frameworks/TDLibFramework.framework/TDLibFramework [arm64]: 4 pages identical, header: LC_CODE_SIGNATURE.datasize, LC_SEGMENT_64(__LINKEDIT).filesize, LC_SEGMENT_64(__LINKEDIT).vmsize
+  Watch/tgwatch Watch App.app/Frameworks/TDLibFramework.framework/TDLibFramework [arm64_32]: 4 pages identical, header: LC_CODE_SIGNATURE.datasize, LC_SEGMENT(__LINKEDIT).filesize, LC_SEGMENT(__LINKEDIT).vmsize
   Watch/tgwatch Watch App.app/tgwatch Watch App [arm64]: 1096 pages identical, 7336 encrypted page(s) match Apple pre-encrypt hash, header: LC_CODE_SIGNATURE.datasize, LC_ENCRYPTION_INFO_64.cryptid, LC_SEGMENT_64(__LINKEDIT).filesize, LC_SEGMENT_64(__LINKEDIT).vmsize
   Watch/tgwatch Watch App.app/tgwatch Watch App [arm64_32]: 908 pages identical, 7528 encrypted page(s) match Apple pre-encrypt hash, header: LC_CODE_SIGNATURE.datasize, LC_ENCRYPTION_INFO.cryptid, LC_SEGMENT(__LINKEDIT).filesize, LC_SEGMENT(__LINKEDIT).vmsize
 Entitlements (what each executable may do):
@@ -34,7 +34,8 @@ Entitlements (what each executable may do):
   Watch/tgwatch Watch App.app/tgwatch Watch App [arm64]: 4 identical; Apple dropped beta-reports-active, get-task-allow (rule 8)
   Watch/tgwatch Watch App.app/tgwatch Watch App [arm64_32]: 4 identical; Apple dropped beta-reports-active, get-task-allow (rule 8)
 Notes:
-  Assets.car: 6 rendered icon(s) within rule 6 (largest block change 0.27/255, allowed 4)
+  Manifest: not signed (anyone could have made it; a signed one names its maker, see --signed-by)
+  Assets.car: 4 rendered icon(s) within rule 6 (largest block change 0.06/255, allowed 4); 1 icon name(s) point at another part of the same rendered icon (rule 6)
   Extensions/WidgetRuntime.appex/Info.plist: ['BuildMachineOSBuild'] differs: another build machine (rule 5)
   Extensions/WidgetRuntime.appex/WidgetRuntime: Apple App Store signature valid (chain to Apple Root CA b0b1730e...)
   Frameworks/MtProtoKitFramework.framework/Info.plist: ['BuildMachineOSBuild'] differs: another build machine (rule 5)
@@ -72,6 +73,20 @@ Notes:
   Watch/tgwatch Watch App.app/Info.plist: ['BuildMachineOSBuild'] differs: another build machine (rule 5)
   Watch/tgwatch Watch App.app/tgwatch Watch App [arm64]: Apple App Store signature valid (chain to Apple Root CA b0b1730e...)
   Watch/tgwatch Watch App.app/tgwatch Watch App [arm64_32]: Apple App Store signature valid (chain to Apple Root CA b0b1730e...)
+Prebuilt code (machine code the build took ready-made):
+  TDLibFramework (static, linked): rebuilt from https://github.com/Swiftgram/TDLibFramework at 8262abf1227a144c678ab706c8da70cfe6e26db9
+  27 files in external/rules_rust++rust+rust_macos_aarch64__aarch64-apple-ios__stable_tools/lib/rustlib/aarch64-apple-ios/lib (static, linked): rebuilt from https://github.com/rust-lang/rust at 48a229ceaefd4985c50990b14116b6d856af0985
+  RecaptchaEnterprise (static, linked): closed, = official release https://github.com/GoogleCloudPlatform/recaptcha-enterprise-mobile-sdk, signed by Developer ID Application: Google LLC (EQHXZ8M8AV) (EQHXZ8M8AV)
+    inside it: RecaptchaEnterprise (Google): closed, = official release https://github.com/GoogleCloudPlatform/recaptcha-enterprise-mobile-sdk
+  Watch/tgwatch Watch App.app/Frameworks/TDLibFramework.framework/TDLibFramework: no code inside (an empty stub): nothing linked into it
+  Extensions/WidgetRuntime.appex/WidgetRuntime: its link is the one named WidgetRuntimeExtension (the only link left whose name fits)
+  Apple code linked from Xcode (the trusted toolchain, like the compiler): 37 file(s), e.g. AVFAudio.tbd, Combine.tbd, CoreFoundation.tbd, CoreGraphics.tbd, CoreLocation.tbd, CoreMedia.tbd
+  (57 other prebuilt file(s) in the inputs are not in the app: not counted)
+  System frameworks (UIKit, Foundation, ...) are not inside the app: the operating system provides them.
 
-MATCH: the App Store copy is the reference build 13.5 (37946) Telegram-iOS release-13.5 (4334a025cfdfcbf10ed5d98d5f07914797e7c19f), rebuilt from public source with the Apple Watch app; recipe: reproducible-telegram-ios 13.5/
+MATCH WITH CLOSED LIBRARIES: the App Store copy is the reference build 13.5 (37946) https://github.com/TelegramMessenger/Telegram-iOS@4334a025cfdfcbf10ed5d98d5f07914797e7c19f
        except only the differences RULES allow.
+       Every open library inside was rebuilt from source. Closed libraries (1), each byte for byte the vendor's official release:
+         RecaptchaEnterprise (Google): https://github.com/GoogleCloudPlatform/recaptcha-enterprise-mobile-sdk, signed by Developer ID Application: Google LLC (EQHXZ8M8AV) (EQHXZ8M8AV)
+       This is not a plain MATCH: nobody outside the vendor can tell what closed code does. This tool does not check
+       whether it runs in a sandbox, so count it as having all of the app's rights.

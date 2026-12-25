@@ -8,7 +8,7 @@ Reproducible builds for iPhone, Apple Watch and Mac: one command checks that the
 build its published source produces.
 
 ```
-$ ./reproducible-ipa org.mozilla.ios.Firefox my-firefox-build.ipa
+$ ./reproducible-ipa Firefox.ipa my-firefox-build.ipa --prebuilt survey.json
 ...
 MATCH: the App Store copy is the reference build 162.0 (81547) (build my-firefox-build.ipa)
        except only the differences RULES allow.
@@ -33,21 +33,22 @@ key-recovery tool, against Apple's terms, and sometimes with parts left out.
 
 | App | Before | Now |
 |---|---|---|
-| <img src="docs/img/telegram.png" width="44" alt=""><br>**Telegram** 13.5 + Apple Watch | An official guide, but only through a jailbroken phone. Its own example of success lists the Watch app and five extensions as "can't be checked currently". | **MATCH.** All 16 executables, the Watch app included. Its prebuilt TDLib rebuilt from source too. [Recipe](https://github.com/niddhogg/reproducible-telegram-ios) |
+| <img src="docs/img/telegram.png" width="44" alt=""><br>**Telegram** 13.5 + Apple Watch | An official guide, but only through a jailbroken phone. Its own example of success lists the Watch app and five extensions as "can't be checked currently". | **MATCH WITH CLOSED LIBRARIES.** All 16 executables match, the Watch app included. Its prebuilt TDLib and the Rust standard library inside rebuilt from source too. One closed library, Google reCAPTCHA, is byte for byte Google's official release. [Recipe](https://github.com/niddhogg/reproducible-telegram-ios) |
 | <img src="docs/img/signal.png" width="44" alt=""><br>**Signal** 8.40 | No official guide for the iPhone app. A community project does check it, starting from decrypted App Store copies. | **MATCH.** All 21 executables. The four libraries Signal ships prebuilt (libsignal, RingRTC, WebRTC, MobileCoin), rebuilt from source too. |
 | <img src="docs/img/bitwarden.png" width="44" alt=""><br>**Bitwarden** 2026.11.0 + Apple Watch | No reproducible-build guide for the iPhone app, and no community check. It does build on public CI and publish the IPA it uploads to Apple. | **MATCH.** All 13 executables, the Watch app included. Its Rust SDK rebuilt from source too. |
-| <img src="docs/img/firefox.png" width="44" alt=""><br>**Firefox** 162.0 | No reproducible-build guide for the iPhone app, and no community check. Mozilla does keep the IPA it uploads to Apple public. | **MATCH.** All 21 executables. NSS and NSPR taken as Mozilla publishes them. |
-| <img src="docs/img/metamask.png" width="44" alt=""><br>**MetaMask** 8.23.0 | No guide for the iPhone app. [WalletScrutiny](https://walletscrutiny.com/iphone/io.metamask.MetaMask/), the project that checks wallets against their source, says it plainly: "Several years passed. Nobody could reproduce any iPhone app." | **MATCH.** All 9 executables and the JavaScript. Three closed SDKs inside cannot be rebuilt: Braze, Veriff, Sumsub. |
+| <img src="docs/img/firefox.png" width="44" alt=""><br>**Firefox** 162.0 | No reproducible-build guide for the iPhone app, and no community check. Mozilla does keep the IPA it uploads to Apple public. | **MATCH.** All 21 executables. The libraries it takes ready-made (Mozilla's Rust components, Glean, Sentry) rebuilt from source too. |
+| <img src="docs/img/metamask.png" width="44" alt=""><br>**MetaMask** 8.23.0 | No guide for the iPhone app. [WalletScrutiny](https://walletscrutiny.com/iphone/io.metamask.MetaMask/), the project that checks wallets against their source, says it plainly: "Several years passed. Nobody could reproduce any iPhone app." | **MATCH WITH CLOSED LIBRARIES.** All 9 executables and the JavaScript match, and its open prebuilt libraries were rebuilt from source too. Three closed SDKs inside cannot be rebuilt: Braze, Veriff, Sumsub; each is the vendor's official release. |
 
 Telegram for Mac 13.3.0 matched too, both [from the Mac App Store](https://github.com/niddhogg/reproducible-telegram-macos-appstore) and
 [from Telegram's site](https://github.com/niddhogg/reproducible-telegram-macos-direct), with one reservation: six of its core files are not in the public
-source, so we reconstructed them. The recipes for the other four iPhone apps are being prepared.
+source, so we reconstructed them. That check is older than the one of prebuilt libraries: the code matches, the libraries
+inside were not surveyed, so today's tool says `INCOMPLETE` for it. The recipes for the other four iPhone apps are being prepared.
 Sources for "before" read 2026-12-10 to 2026-12-13; corrections welcome.
 
 **One number in the source, and the check fails.** A check that never fails proves nothing. So we changed one number in
 Telegram for iPhone's source, in a framework the App Store encrypts (`granularity * 1.1` to `1.2` in SwiftSignalKit), rebuilt,
 and checked the real App Store copy against it: **NO MATCH**, an encrypted page no longer matches Apple's hash. The same
-rebuild without the change: **MATCH**. [Outputs](examples/telegram-ios-13.5/controls)
+rebuild without the change matched. [Outputs](examples/telegram-ios-13.5/controls)
 
 On Telegram for Mac two more planted changes, one word and one line, gave NO MATCH too.
 [Outputs](examples/telegram-macos-13.3.0/controls)
@@ -123,8 +124,8 @@ Python 3.8 or newer, standard library only; the tool only reads its inputs. Test
 ```
 git clone https://github.com/niddhogg/reproducible-ipa && cd reproducible-ipa
 
-# the App Store copy of Telegram 13.5 against your own build from source
-./reproducible-ipa Telegram.ipa my-build.ipa
+# the App Store copy of Telegram 13.5 against your own build from source (and its survey of prebuilt code)
+./reproducible-ipa Telegram.ipa my-build.ipa --prebuilt survey.json
 
 # no time to rebuild: against our published manifest
 ./reproducible-ipa Telegram.ipa examples/telegram-ios-13.5/manifest.json
@@ -147,7 +148,14 @@ One command, always: no flags to know about images or signing. `--strict` is the
   `--build-setting NAME=VALUE` for each build setting the files use, like `$(BASE_BUNDLE_ID)`.
   Signed ad hoc, for development, or by another team: it passes, with the differences the profile makes named in a note.
   `--strict` allows none of the differences a note explains.
-- **Exit code:** 0 `MATCH`, 1 `NO MATCH`, 2 the check could not be made.
+- **Prebuilt code:** libraries the build takes ready-made instead of compiling. `MATCH` means they were rebuilt from source
+  too, at every depth; otherwise the result is `INCOMPLETE` and lists them, or `MATCH WITH CLOSED LIBRARIES` when the only
+  ones left are closed code, each checked to be the vendor's official release. A closed library never gives a plain
+  `MATCH`, and the tool does not check whether closed code runs in a sandbox. How: [docs/prebuilt-code.md](docs/prebuilt-code.md).
+  This holds for a mismatch too: `NO MATCH` is given only when every library is accounted for. Before that the result is
+  `INCOMPLETE`, with the differences found so far listed next to the libraries still to rebuild.
+- **Exit code:** 0 `MATCH`, 4 `MATCH WITH CLOSED LIBRARIES`, 3 `INCOMPLETE` (nothing differs so far), 1 `NO MATCH` or
+  `INCOMPLETE` with differences, 2 the check could not be made.
 
 **Getting the App Store copy is up to you; the tool only reads files and never talks to Apple.** Ways we know:
 - On an Apple Silicon Mac, install the iPhone app from the Mac App Store ("iPhone & iPad Apps") and give
@@ -164,8 +172,11 @@ stay out of it (`--private-plist-key`). Whoever checks against a manifest relies
 relies only on Apple.
 
 ```
-./reproducible-ipa manifest my-build.ipa -o manifest.json --source "owner/repo@commit"
+./reproducible-ipa manifest my-build.ipa --prebuilt survey.json -o manifest.json --source "owner/repo@commit"
 ```
+
+A manifest also carries the survey of prebuilt code and the proofs for it. It can be signed (Sigstore, or a GitHub
+attestation from the developer's CI) and checked with `--signed-by`: [docs/prebuilt-code.md](docs/prebuilt-code.md#signed-manifests).
 
 What is inside, in short (Telegram for iPhone 13.5):
 
@@ -223,7 +234,8 @@ So a developer cannot put a false hash, or loose code, past Apple. Every attempt
 <p align="center"><img src="docs/img/trust.svg" alt="Apple is trusted: it controls the hardware, the operating system and delivery, and could give one person another app or another iOS. The developer is verified: a MATCH shows that the app in the App Store is exactly the build the published source produces."></p>
 
 A MATCH does not say the source is safe (that is an audit), nor anything about the developer's servers, nor about code the
-app downloads later, as MetaMask can (the tool names the update mechanisms it finds). Five apps matched at the versions
+app downloads later, as MetaMask can (the tool names the update mechanisms it finds). It does cover the libraries the app
+takes ready-made: a `MATCH` needs each of them rebuilt from source too ([docs/prebuilt-code.md](docs/prebuilt-code.md)). The five results hold for the versions
 above; the next release needs its own check.
 
 **One more check, if you have a Mac.** Without a jailbreak, iOS does not let you read an installed app. macOS does: install the
@@ -263,6 +275,8 @@ operating system is open and the same image for everyone.
 3. Build twice and compare.
 4. Publish a manifest with every release (`reproducible-ipa manifest`).
 5. Avoid closed binary SDKs, or say which ones you ship. Ship app icons as finished images where you can.
+6. Build with link maps (`LD_GENERATE_MAP_FILE=YES`), publish the survey of prebuilt code, and a recipe for each prebuilt
+   library you ship, or build them in the same CI. Sign the manifest in CI (`actions/attest`).
 
 More: [docs/for-developers.md](docs/for-developers.md). What it took for Telegram:
 [docs/telegram-findings.md](docs/telegram-findings.md).

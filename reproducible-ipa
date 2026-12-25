@@ -6,20 +6,37 @@ Why it works: Apple re-signs every executable and encrypts its code (FairPlay), 
 SHA-256 of every 4 KB page BEFORE encryption. Open pages are compared byte for byte, encrypted pages by that hash.
 
 Usage
-  reproducible-ipa COPY REFERENCE        compare the App Store copy with the reference build: MATCH or NO MATCH
+  reproducible-ipa COPY REFERENCE        compare the App Store copy with the reference build
       COPY       the App Store copy: an .ipa, or an installed /Applications/X.app; also the developer's own signed
                  .ipa (e.g. a GitHub release), compared without Apple
-      REFERENCE  your build from source (.ipa or .app), or a published manifest (.json) of such a build
-  reproducible-ipa manifest BUILD -o manifest.json
-                 the fingerprint of a build from source, to publish with a release: hashes of every file and code page
+      REFERENCE  your build from source (.ipa or .app, with --prebuilt SURVEY), or a published manifest (.json)
+  reproducible-ipa manifest BUILD --prebuilt SURVEY -o manifest.json
+                 the fingerprint of a build from source, to publish with a release: hashes of every file and code page,
+                 the prebuilt code in it and the proofs for that code
+  reproducible-ipa survey --inputs DIR --linkmaps DIR -o SURVEY
+                 list the prebuilt machine code a build took ready-made (libraries, frameworks, WASM) and what it linked
+  reproducible-ipa THEIR-FILE YOUR-BUILD --source URL@COMMIT
+                 a prebuilt library against your rebuild of it: writes a proof to ~/.reproducible-ipa/proofs
+                 (with --closed URL --vendor NAME: closed code against the vendor's official release)
   reproducible-ipa --rules               the differences the App Store may make
+
+Results
+  MATCH                        the app's code matches, and every prebuilt library inside was rebuilt from source
+  MATCH WITH CLOSED LIBRARIES  not a plain MATCH: some libraries are closed code, each the vendor's official release. The
+                               tool does not check whether closed code runs in a sandbox: count it as having the app's rights
+  INCOMPLETE                   no result yet: some prebuilt code is not accounted for (listed). If the app's own code
+                               already differs, the differences are listed too, and the exit code is 1
+  NO MATCH                     the app differs, and all prebuilt code inside is accounted for
+With your own build as the reference, only proofs you made yourself count; with a published manifest, the proofs in it.
 
 Where to get the App Store copy: the tool only reads files and never talks to Apple; getting the copy is up to you
 (the README lists ways: an iPhone app installed on an Apple Silicon Mac, a Mac app from the Mac App Store, or a
 third-party downloader of the .ipa, with the Watch app inside).
 
 Every difference the App Store makes is allowed only by a fixed rule (see RULES below); anything else is NO MATCH.
-Exit code: 0 MATCH, 1 NO MATCH, 2 the check could not be made. Python 3.8+, standard library only. Read-only on the inputs.
+Exit code: 0 MATCH, 4 MATCH WITH CLOSED LIBRARIES, 3 INCOMPLETE (nothing differs so far), 1 NO MATCH or INCOMPLETE with
+differences, 2 the check could not be made.
+Python 3.8+, standard library only. Read-only on the inputs (it writes only proofs, to ~/.reproducible-ipa).
 """
 import argparse, base64, hashlib, json, os, plistlib, re, shutil, struct, subprocess, sys, tempfile, unicodedata, zipfile, zlib
 
@@ -32,13 +49,15 @@ RULES = """Allowed differences (each checked, nothing else is):
      unsigned (CODE_SIGNING_ALLOWED=NO) is compared as codesign lays it out: LC_CODE_SIGNATURE appended after the load
      commands, in their zero padding, and zeros up to the next multiple of 16 bytes, where the signature starts. Every architecture
      slice of a universal file is checked (arm64, and arm64_32 for Apple Watch); the universal header must list the
-     same slices with the same alignment, only their offsets and sizes may move, and no bytes may sit outside them
-     or after the signature.
+     same slices, each aligned as in the reference build or as codesign lays it out (2^14; lipo of an unsigned build
+     may choose 2^15); their order, offsets and sizes may move (Apple reorders them), and no bytes may sit outside
+     them or after the signature.
   2. Encrypted pages (one page in the Mac variant, most of the code in the iPhone .ipa): compared by hash with
      Apple's pre-encrypt hash table in Apple's signature.
   3. Code that loads a pointer from the GOT may use another GOT slot if both slots bind the SAME symbol (the linker
      picks one of two identical slots at random): the stubs, and an adrp+ldr pair in __text that loads through one
-     register, in 64-bit and arm64_32 slices. Only the slot number may differ; registers and every other bit are
+     register, in 64-bit and arm64_32 slices, and a 32-bit relative pointer to the slot in __TEXT,__const or the
+     Swift metadata sections (Swift key paths). Only the slot number may differ; registers and every other bit are
      compared. For encrypted pages the manifest carries the hashes of both outputs, built from the reference build.
   4. LC_UUID: allowed with a note; fails with --strict. The linker computes it as a hash of the whole unstripped
      output (build paths, private symbol names, every byte of code), so it differs whenever anything there differs;
@@ -66,7 +85,9 @@ RULES = """Allowed differences (each checked, nothing else is):
      A reference build signed for development (get-task-allow true), or entitlements taken from a project file, may
      differ only as the App Store profile makes them: get-task-allow dropped, and the environment keys
      aps-environment, icloud-container-environment and appattest-environment development -> production, and
-     icloud-container-environment added as Production where the file declares iCloud containers. With --entitlements,
+     icloud-container-environment added as Production where the file declares iCloud containers; for iPhone and Watch,
+     the file's com.apple.security.* keys but application-groups are dropped, as Xcode does (a file shared with the
+     Mac build: app-sandbox, network.client, ...; measured with Xcode 26.6). With --entitlements,
      every app and extension of the build given no file is taken to have none in its project: it may carry only the
      app and team identifiers. Build settings the file uses, like $(BASE_BUNDLE_ID), come from --build-setting
      NAME=VALUE (a recipe takes them from xcodebuild -showBuildSettings); an unknown one stops the check. A reference
@@ -77,9 +98,11 @@ RULES = """Allowed differences (each checked, nothing else is):
  10. App Intents phrase index (*.lproj/nlu.appintents/nlu.lzfse): Xcode writes the build time into it. Decompressed,
      only that one field may differ (a FlatBuffer: root table field 1, its field 1, a 64-bit Unix time from 2020 to
      2100), and only to another such time at the same place; every other byte is exact. Fails with --strict.
- 11. App Intents metadata (Metadata.appintents/extract.actionsdata, JSON): Xcode writes two Swift collections in
-     random order. Only resolvableInputTypes is compared as a set and typeSpecificMetadata as key/value pairs (a
-     flattened dictionary, keys unique); every other list keeps its order, duplicate JSON keys fail. Fails with --strict.
+ 11. App Intents metadata (Metadata.appintents/extract.actionsdata, JSON): Xcode writes its Swift Sets and
+     Dictionaries in random order. Only resolvableInputTypes and systemProtocols (unique names) are compared as sets, and
+     typeSpecificMetadata, systemProtocolMetadata and systemProtocolMetadataV2 as key/value pairs (flattened
+     dictionaries, keys unique); every other list keeps its order, duplicate JSON keys fail. Its version.json
+     (toolsVersion, version) is written with its keys in random order too: compared as parsed JSON. Fails with --strict.
  12. Code that can change after install: an over-the-air update mechanism found in the app (Expo Updates, CodePush,
      Capacitor Live Updates or Capgo, Shorebird) is named with its server, channel and signing key. The check covers
      the code the store ships; such an app can run other code later. A note and a line under MATCH; fails with
@@ -105,11 +128,20 @@ RULES = """Allowed differences (each checked, nothing else is):
  15. Bitmaps actool rasterizes from vector PDFs (the catalog names the rendition NAME.pdf; found by itself, no flag):
      the build machine anti-aliases shape edges differently. The alpha plane must equal the reference build's; the colours must equal it
      everywhere but the anti-aliased rim (pixels with alpha 1..254 or next to a pixel of other alpha), where they must
-     be valid premultiplied colours. Fails with --strict.
+     be valid premultiplied colours. Against your own build (not a manifest) the colours may also differ elsewhere by at
+     most 1 in a channel (the build machine's rounding). Fails with --strict.
  16. Siri intent definitions (*.intentdefinition, an XML property list): Xcode writes the build machine's macOS build
      into the top-level key INIntentDefinitionSystemVersion. Only that value may differ, and only to another macOS build
      number (like 25G83); the key must be there once, the file must be a valid property list, every other byte is exact.
      A note; fails with --strict.
+ 17. Prebuilt static libraries (a proof of a rebuild): when two sources share a basename (a.cpp, a.mm), Xcode names
+     their objects <basename>-<32 hex>.o, and Xcode 15 takes the suffix from a random id. An object of their library
+     whose name has such a suffix may match one of yours with the same basename, another such suffix and the very same
+     bytes; it is named in the proof. Every other object must match by name and bytes.
+ 18. Prebuilt frameworks and dynamic libraries (a proof of a rebuild): the author's code signature may differ or be
+     missing on one side, since only its owner can make it: the signature itself, its size and the __LINKEDIT size that
+     includes it. It must be the last load command and end the file; every byte before it is compared (LC_UUID: rule 4),
+     an unsigned file as codesign lays it out (rule 1). The proof names what was allowed.
 Every executable must carry Apple's App Store signature, or, in a copy the developer signed (a Mac app from their site,
 Developer ID; their own .ipa before upload, iPhone Distribution), the developer's: then nothing may be encrypted, every
 page is compared byte for byte, and the result names the team (--team requires one). Checked in pure Python on any OS (chain to the pinned Apple Root
@@ -203,7 +235,7 @@ def cpu_name(cpu, sub):
     """One name per CPU type AND subtype: a system picks the slice by both."""
     sub &= 0xffffff                                          # the top byte holds capability bits (LIB64, pointer authentication)
     return {(0x100000c, 0): 'arm64', (0x100000c, 2): 'arm64e', (0x200000c, 1): 'arm64_32', (0x1000007, 3): 'x86_64',
-            (0xc, 9): 'armv7', (7, 3): 'i386'}.get((cpu, sub), f'cpu{cpu:x}.{sub:x}')
+            (0xc, 9): 'armv7', (0xc, 12): 'armv7k', (0xc, 11): 'armv7s', (7, 3): 'i386'}.get((cpu, sub), f'cpu{cpu:x}.{sub:x}')
 
 
 def fat_layout(d):
@@ -272,7 +304,7 @@ class MachO:
         self._imports = None
         self.ptr = 8 if self.is64 else 4                      # GOT slot size
         self.ldr_op = 0xf9400000 if self.is64 else 0xb9400000 # ldr Xt|Wt, [Xn, #imm] (unsigned offset)
-        self._dups = self._tpairs = None
+        self._dups = self._tpairs = self._dpairs = None
         self.store = None                                     # whose signature apple_signature() found valid
 
     def fo(self, vm):
@@ -404,8 +436,27 @@ class MachO:
                     if slot in dups: self._tpairs.append((fo + k, addr + k, slot))
         return self._tpairs
 
+    def data_pairs(self):
+        """(file offset, address, slot, low bit) for every 32-bit relative pointer in __TEXT,__const and the Swift
+        metadata sections that points at a GOT slot with a twin (rule 3): Swift key paths and metadata refer to a
+        symbol through a GOT slot this way (low bit 1: indirect), and the linker picks either twin."""
+        if self._dpairs is None:
+            self._dpairs = []
+            dups = self.dup_slots()
+            if dups:
+                lo, hi = min(dups), max(dups)
+                for name, (addr, size, fo) in self.sects.items():
+                    seg, _, sect = name.partition('.')
+                    if seg != '__TEXT' or not (sect == '__const' or sect.startswith('__swift5_')): continue
+                    start = (-addr) % 4
+                    for k, (v,) in enumerate(struct.iter_unpack('<i', self.raw[fo + start:fo + start + (size - start) // 4 * 4])):
+                        vm = addr + start + 4 * k; t = vm + (v & ~1)
+                        if lo <= t <= hi and t in dups: self._dpairs.append((fo + start + 4 * k, vm, t, v & 1))
+        return self._dpairs
+
     def text_got_pages(self):
-        return {o // PAGE for o, pc, slot in self.text_pairs()} | {(o + 7) // PAGE for o, pc, slot in self.text_pairs()}
+        return ({o // PAGE for o, pc, slot in self.text_pairs()} | {(o + 7) // PAGE for o, pc, slot in self.text_pairs()}
+                | {o // PAGE for o, vm, slot, bit in self.data_pairs()})
 
     def text_normalized(self):
         """The code bytes with each __text GOT load of a twinned slot replaced by a token of the bound symbol and the
@@ -415,6 +466,8 @@ class MachO:
             w0, w1 = struct.unpack('<2I', b[o:o+8])
             keep = struct.pack('<2I', w0 & 0x9f00001f, w1 & ~(0xfff << 10) & 0xffffffff)
             b[o:o+8] = hashlib.sha256(self.slot_token(slot).encode() + keep).digest()[:8]
+        for o, vm, slot, bit in self.data_pairs():
+            b[o:o+4] = hashlib.sha256(self.slot_token(slot).encode() + bytes([bit])).digest()[:4]
         return bytes(b)
 
     def _stub_pairs(self):
@@ -448,6 +501,8 @@ class MachO:
             if slot not in swap: continue
             w0, w1 = self._set_slot(*struct.unpack('<2I', b[o:o+8]), pc, swap[slot])
             b[o:o+8] = struct.pack('<2I', w0, w1)
+        for o, vm, slot, bit in self.data_pairs():
+            if slot in swap: struct.pack_into('<i', b, o, (swap[slot] - vm) | bit)
         return bytes(b)
 
     def normalized(self):
@@ -732,7 +787,10 @@ def replace_team(v, old, new):
     return v
 
 
-def entitlement_diff(theirs, ours, from_source=False):
+XCODE_KEEPS_SECURITY = {'com.apple.security.application-groups'}   # of com.apple.security.*, for iPhone and Watch
+
+
+def entitlement_diff(theirs, ours, from_source=False, mac=False):
     """(allowed_changes, not_allowed, profile_changes) between the App Store copy's entitlements and the reference
     build's. profile_changes: differences a development profile or a project .entitlements file explains (rule 8)."""
     allowed, bad, profile = [], [], []
@@ -750,6 +808,9 @@ def entitlement_diff(theirs, ours, from_source=False):
         if (dev or from_source) and k in PROFILE_ENVIRONMENTS and \
                 (ours.get(k), theirs.get(k)) == PROFILE_ENVIRONMENTS[k]:
             profile.append(f'{k} {ours[k]} -> {theirs[k]}'); continue
+        if from_source and not mac and k.startswith('com.apple.security.') and k not in XCODE_KEEPS_SECURITY and \
+                k in ours and k not in theirs:       # a file shared with the Mac (Catalyst) build: Xcode drops these for iOS
+            profile.append(f'{k} dropped (Xcode keeps only application-groups of com.apple.security.* for iPhone and Watch)'); continue
         if from_source and k == ICLOUD_ENV and k not in ours and theirs.get(k) == 'Production' and \
                 any(ours.get(c) for c in ICLOUD_CONTAINERS):     # the App Store profile adds it for iCloud containers
             profile.append(f'{k} Production added (the file declares iCloud containers)'); continue
@@ -826,7 +887,7 @@ def macho_manifest(data):
     hdr = data[:min(m.header_pages() * PAGE, m.code_limit)]
     out = dict(uuid=m.uuid, code_limit=m.code_limit, pages=pages, stub_pages=stub, stub_pages_alt=stub_alt,
                header=base64.b64encode(hdr).decode())
-    if m.text_pairs():
+    if m.text_pairs() or m.data_pairs():
         tn = m.text_normalized()
         out['text_got_pages'] = {str(p): sha(tn[p*PAGE:(p+1)*PAGE]) for p in sorted(m.text_got_pages())}
     ents, problem = entitlements(m, m.code_directory())
@@ -917,10 +978,10 @@ def check_macho(rel, data, ref, strict, out):
             (f', {stats["encrypted"]} encrypted page(s) match Apple pre-encrypt hash' if stats['encrypted'] else '') +
             (f', {stats["encrypted_alt"]} encrypted stub page(s) match it for the other GOT pick (rule 3)'
              if stats['encrypted_alt'] else '') +
-            (f', {stats["encrypted_alt_text"]} encrypted page(s) with a GOT load in __text match it for the other GOT pick (rule 3)'
+            (f', {stats["encrypted_alt_text"]} encrypted page(s) with a GOT reference outside the stubs match it for the other GOT pick (rule 3)'
              if stats['encrypted_alt_text'] else '') +
             (f', {stats["stub"]} stub page(s) equal by rule 3' if stats['stub'] else '') +
-            (f', {stats["text"]} page(s) with a GOT load in __text equal by rule 3' if stats['text'] else '') +
+            (f', {stats["text"]} page(s) with a GOT reference outside the stubs equal by rule 3' if stats['text'] else '') +
             (f', header: {", ".join(sorted(fields)) or "identical"}'))
     out.append(line)
     if bad:
@@ -1977,13 +2038,49 @@ def rim_fingerprint(px, w, h):
     return hashlib.sha256(a).hexdigest(), hashlib.sha256(col).hexdigest(), len(rim), rim
 
 
+def rim_colours(px, rim):
+    """The RGB of px with the rim zeroed, each row as differences from the pixel to its left, zlib-compressed: what rule 15
+    needs to allow +-1 outside the rim when the build machine rounds differently (smooth artwork compresses well)."""
+    col = bytearray(px)
+    for i in rim: col[4 * i:4 * i + 4] = b'\0\0\0\0'
+    del col[3::4]
+    d = bytearray(col)
+    for j in range(len(d) - 1, 2, -1): d[j] = (col[j] - col[j - 3]) & 0xff
+    return base64.b64encode(zlib.compress(bytes(d), 9)).decode()
+
+
+def _undelta(z, w):
+    d = bytearray(zlib.decompress(base64.b64decode(z)))
+    for j in range(3, len(d)): d[j] = (d[j] + d[j - 3]) & 0xff
+    return d
+
+
 def check_rim(px, w, h, e):
-    """Rule 15: None if px differs from the reference (alpha and colour hashes in e) only in the anti-aliased rim."""
+    """Rule 15: None if px differs from the reference only in the anti-aliased rim, and outside it by at most 1 in a
+    colour channel (the reference's colours in e['rgb']); alpha exact. IMAGE_CTX['detail'] names the +-1 pixels."""
     al, col, n, rim = rim_fingerprint(px, w, h)
     if al != e['alpha']: return 'alpha differs (rule 15 allows only the colour of the anti-aliased rim)'
-    if col != e['colour']: return 'colours differ outside the anti-aliased rim (rule 15)'
     if any(px[4 * i] > px[4 * i + 3] or px[4 * i + 1] > px[4 * i + 3] or px[4 * i + 2] > px[4 * i + 3] for i in rim):
         return 'a rim pixel is not a valid premultiplied colour (rule 15)'
+    IMAGE_CTX['detail'] = ''
+    if col == e['colour']: return None
+    if 'rgb' not in e: return 'colours differ outside the anti-aliased rim (rule 15; +-1 is allowed only against your own build)'
+    ref = _undelta(e['rgb'], w)
+    ours = bytearray(px)
+    for i in rim: ours[4 * i:4 * i + 4] = b'\0\0\0\0'
+    del ours[3::4]
+    if len(ref) != len(ours) or hashlib.sha256(ref).hexdigest() != e['colour']:
+        return 'the reference colours do not match their own hash (rule 15)'
+    off = 0; row = 3 * w
+    for y in range(h):
+        a, b = ours[y * row:(y + 1) * row], ref[y * row:(y + 1) * row]
+        if a == b: continue
+        for x in range(row):
+            dv = a[x] - b[x]
+            if dv:
+                if dv > 1 or dv < -1: return f'a colour differs by {abs(dv)} outside the anti-aliased rim at ({x // 3}, {y}) (rule 15 allows 1)'
+                off += 1
+    IMAGE_CTX['detail'] = f', {off} colour value(s) +-1 outside the rim'
     return None
 
 
@@ -2008,15 +2105,19 @@ def source_index(root):
     return idx
 
 
-def _rim_entry(v):
-    """Rule 15 entry of one bitmap rendition (decoded in pure Python: about a second each), or None."""
+def _rim_entry(v, colours=False):
+    """Rule 15 entry of one bitmap rendition (decoded in pure Python: about a second each), or None. colours: also the
+    reference colours outside the rim, for the +-1 allowance (only against your own build: in a manifest they would
+    make it as large as the pictures)."""
     fixed, name, tlv, body = csi_parts(v)
     w, h = struct.unpack('<II', v[12:20])
     try:
         px = rendition_pixels(body, w, h)
         if len(px) != 4 * w * h: return None             # not plain RGBA rows: compared exactly
-        al, col, n, _ = rim_fingerprint(px, w, h)
-        return dict(rule=15, alpha=al, colour=col, rim=n, fixed=sha(fixed + tlv))
+        al, col, n, rim = rim_fingerprint(px, w, h)
+        e = dict(rule=15, alpha=al, colour=col, rim=n, fixed=sha(fixed + tlv))
+        if colours: e['rgb'] = rim_colours(px, rim)
+        return e
     except (ImageRuleError, LZFSEError, ValueError, IndexError, struct.error): return None
 
 
@@ -2143,7 +2244,7 @@ def check_image(v, e):
 # ---------------------------------------------------------------- App Intents files Xcode writes nondeterministically
 
 NLU_SUFFIX = 'nlu.appintents/nlu.lzfse'
-ACTIONS_SUFFIX = 'Metadata.appintents/extract.actionsdata'
+ACTIONS_SUFFIX = ('Metadata.appintents/extract.actionsdata', 'Metadata.appintents/version.json')
 TIME_MIN, TIME_MAX = 1577836800, 4102444800      # 2020-01-01 .. 2100-01-01 UTC: a Unix time in seconds
 
 
@@ -2197,13 +2298,16 @@ def _no_dup_keys(pairs):
 
 
 def actions_canon(x):
-    """extract.actionsdata with its two Swift collections in a fixed order (rule 11); everything else as it is."""
+    """extract.actionsdata with its Swift Sets and Dictionaries in a fixed order (rule 11); everything else as it is."""
     if isinstance(x, dict):
         out = {}
         for k, v in x.items():
             if k == 'resolvableInputTypes' and isinstance(v, list):          # a Swift Set
                 out[k] = sorted((actions_canon(i) for i in v), key=lambda z: json.dumps(z, sort_keys=True))
-            elif (k == 'typeSpecificMetadata' and isinstance(v, list) and len(v) % 2 == 0
+            elif (k == 'systemProtocols' and isinstance(v, list) and all(isinstance(t, str) for t in v)
+                  and len(set(v)) == len(v)):                                 # a Swift Set of names
+                out[k] = {'set': sorted(v)}
+            elif (k in ('typeSpecificMetadata', 'systemProtocolMetadata', 'systemProtocolMetadataV2') and isinstance(v, list) and len(v) % 2 == 0
                   and all(isinstance(t, str) for t in v[0::2]) and len(set(v[0::2])) == len(v) // 2):
                 out[k] = {'flattened dictionary': {t: actions_canon(val) for t, val in zip(v[0::2], v[1::2])}}
             else: out[k] = actions_canon(v)
@@ -2322,11 +2426,11 @@ def check_car(rel, data, ref, strict, notes, failures, stats):
         if img is None and parts and parts[1].lower().endswith('.pdf') and rel in REF_CARS:
             if REF_CARS.get('_tree', (None,))[0] != rel: REF_CARS['_tree'] = (rel, dict(BOM(REF_CARS[rel]).tree('RENDITIONS')))
             ov = REF_CARS['_tree'][1].get(bytes.fromhex(kh))
-            if ov is not None and csi_parts(ov) and csi_parts(ov)[3][:4] == b'MLEC': img = _rim_entry(ov)
+            if ov is not None and csi_parts(ov) and csi_parts(ov)[3][:4] == b'MLEC': img = _rim_entry(ov, colours=True)
         if img and parts:                              # rules 13-15: images actool derives from PDFs
             why = check_image(v, img)
             if why is None and not strict:
-                stats['images'] += 1; stats['image_rules'].add(img['rule']); imgs_ok.append(f'{parts[1]} (rule {img["rule"]})'); continue
+                stats['images'] += 1; stats['image_rules'].add(img['rule']); imgs_ok.append(f'{parts[1]} (rule {img["rule"]}{IMAGE_CTX.get("detail", "") if img["rule"] == 15 else ""})'); continue
             bad.append(f'rendition {parts[1]} differs' + (f': {why}' if why else ' (--strict)')); continue
         m = RENDERED_ICON.match(parts[1]) if parts and 'icon' in e else None
         if not m or m.group(1) != e['icon'] or sha(parts[0] + parts[2]) != e['fixed']:
@@ -2599,10 +2703,1173 @@ def private_keys_of(ref_plist):
     return {k for name in ref_plist if name.startswith(PRIVATE_PREFIX) for k in name[len(PRIVATE_PREFIX):-1].split(',')}
 
 
+# ---------------------------------------------------------------- prebuilt code
+# Machine code a build takes ready-made (an .xcframework from a package, a static library in the repository, a WASM
+# blob) is not covered by rebuilding the app: the rebuild copies it. A survey lists it; a proof (a file written by this
+# tool when a rebuild of that file from its source matched) or a closed record (the file is byte for byte a vendor's
+# official release of closed code) accounts for each one. Proofs and records are in-toto statements about a sha256.
+
+VERSION = '0.3.0-dev'
+STATEMENT = 'https://in-toto.io/Statement/v1'
+REBUILT = 'https://reproducible-ipa.com/rebuilt/v1'       # this file was rebuilt from that source (MATCH or DIFFERS)
+CLOSED = 'https://reproducible-ipa.com/closed/v1'         # this file is byte for byte a vendor's official closed release
+SURVEY = 'reproducible-ipa/prebuilt-survey/1'
+BAD_TOOLS = {}                    # sha256 of tool versions whose proofs must not count: {sha256: why}
+PLATFORMS = {1: 'macos', 2: 'ios', 3: 'tvos', 4: 'watchos', 6: 'maccatalyst', 7: 'ios-simulator', 8: 'tvos-simulator',
+             9: 'watchos-simulator', 11: 'visionos', 12: 'visionos-simulator'}
+VERSION_MIN = {0x24: 'macos', 0x25: 'ios', 0x2f: 'tvos', 0x30: 'watchos'}
+DEVICE = {'ios', 'watchos', 'tvos', 'visionos'}
+AR_MAGIC, WASM_MAGIC = b'!<arch>\n', b'\0asm\x01\0\0\0'
+MAX_NESTING = 12
+
+
+def tool_sha():
+    try:
+        with open(os.path.abspath(__file__), 'rb') as f: return sha(f.read())
+    except (OSError, NameError): return None
+
+
+def ar_members(d):
+    """[(name, bytes)] of a static library (BSD ar, as Apple's tools write it)."""
+    if d[:8] != AR_MAGIC: raise ValueError('not a static library')
+    i, out = 8, []
+    while i < len(d):
+        if i + 60 > len(d) or d[i + 58:i + 60] != b'`\n': raise ValueError('a damaged static library')
+        h = d[i:i + 60]; name = h[:16].decode('latin-1').strip()
+        size = int(h[48:58].decode('latin-1').strip() or -1)
+        if size < 0 or i + 60 + size > len(d): raise ValueError('a damaged static library')
+        body = d[i + 60:i + 60 + size]
+        if name.startswith('#1/'):
+            n = int(name[3:]); name = body[:n].rstrip(b'\0').decode('utf-8', 'replace'); body = body[n:]
+        out.append((name, body)); i += 60 + size + (size & 1)
+    return out
+
+
+def code_slices(d):
+    """{arch: bytes} of a thin or universal file whose slices may be Mach-O or static libraries; {} if neither."""
+    lay = fat_layout(d) if d[:4] in FAT_MAGIC and int.from_bytes(d[4:8], 'big') <= MAX_ARCHITECTURES else None
+    if lay is not None:
+        out = {}
+        for name, off, size, _ in lay:
+            if name in out or off + size > len(d): raise ValueError('a damaged universal file')
+            out[name] = d[off:off + size]
+        return out
+    if d[:4] in THIN_MAGIC: return {cpu_name(*struct.unpack('<2I', d[4:12])): d}
+    if d[:8] == AR_MAGIC:
+        for n, b in ar_members(d):
+            if b[:4] in THIN_MAGIC: return {cpu_name(*struct.unpack('<2I', b[4:12])): d}
+        return {'?': d}
+    return {}
+
+
+def macho_platform(b):
+    """The platform a thin Mach-O was built for (LC_BUILD_VERSION or an older LC_VERSION_MIN_*), or None."""
+    is64 = b[:4] == THIN_MAGIC[0]
+    ncmds = struct.unpack_from('<I', b, 16)[0]; off = 32 if is64 else 28
+    for _ in range(min(ncmds, 10000)):
+        if off + 8 > len(b): break
+        cmd, size = struct.unpack_from('<2I', b, off)
+        if cmd == 0x32: return PLATFORMS.get(struct.unpack_from('<I', b, off + 8)[0], 'other')
+        if cmd in VERSION_MIN: return VERSION_MIN[cmd]
+        if size < 8: break
+        off += size
+    return None
+
+
+def code_kind(d):
+    """(kind, {arch: platform}) of a file of machine code, or None: kind is static, object, dylib, executable, wasm."""
+    if d[:8] == WASM_MAGIC: return 'wasm', {'wasm': 'wasm'}
+    sl = code_slices(d)
+    if not sl: return None
+    kind, plat = None, {}
+    for arch, b in sl.items():
+        if b[:8] == AR_MAGIC:
+            kind = 'static'
+            plat[arch] = next((macho_platform(m) for _, m in ar_members(b) if m[:4] in THIN_MAGIC), None)
+        else:
+            ft = struct.unpack_from('<I', b, 12)[0]
+            if ft == 10: return None                   # MH_DSYM: debug information only, no code
+            kind = {1: 'object', 2: 'executable', 6: 'dylib', 8: 'bundle'}.get(ft, 'mach-o')
+            plat[arch] = macho_platform(b)
+    return kind, plat
+
+
+def text_hashes(d):
+    """{arch: sha256 of the __TEXT segment's sections}: the same code although signing or stripping changed the rest
+    (the Mach-O header and load commands sit in __TEXT too, and signing changes them, so they are left out)."""
+    out = {}
+    for arch, b in code_slices(d).items():
+        if b[:4] not in THIN_MAGIC: continue
+        seg = segment(b, '__TEXT')
+        if seg: out[arch] = sha(b[max(seg[0], seg[2]):seg[0] + seg[1]])
+    return out
+
+
+def segment(b, want):
+    """(fileoff, filesize, offset of its first section's content) of a segment of a thin Mach-O, or None."""
+    is64 = b[:4] == THIN_MAGIC[0]; off = 32 if is64 else 28
+    try:
+        for _ in range(min(struct.unpack_from('<I', b, 16)[0], 10000)):
+            cmd, size = struct.unpack_from('<2I', b, off)
+            if cmd in (0x19, 0x1) and b[off + 8:off + 24].rstrip(b'\0') == want.encode():
+                fo, fs = struct.unpack_from('<2Q', b, off + 40) if cmd == 0x19 else struct.unpack_from('<2I', b, off + 32)
+                nsect = struct.unpack_from('<I', b, off + (64 if is64 else 48))[0]; so = off + (72 if is64 else 56)
+                first = []
+                for _ in range(min(nsect, 255)):
+                    s_off = struct.unpack_from('<I', b, so + (48 if is64 else 40))[0]
+                    if s_off: first.append(s_off)
+                    so += 80 if is64 else 68
+                return (fo, fs, min(first) if first else fo) if fo + fs <= len(b) else None
+            if size < 8: return None
+            off += size
+    except struct.error: return None
+    return None
+
+
+def member_hashes(d):
+    """sha256 of every object inside a static library (all architectures), or of the file itself."""
+    out = set()
+    for b in code_slices(d).values():
+        if b[:8] == AR_MAGIC: out |= {sha(m) for n, m in ar_members(b) if not n.startswith('__.SYMDEF')}
+        else: out.add(sha(b))
+    return out
+
+
+def linkmap_paths(path, outputs=None):
+    """The files a link loaded, from the linker's map file (-map, Xcode: LD_GENERATE_MAP_FILE=YES). outputs: a set that
+    gets the name of the file the link wrote."""
+    out, on = set(), False
+    with open(path, encoding='utf-8', errors='replace') as f:
+        for line in f:
+            if line.startswith('# Path:') and outputs is not None: outputs.add(os.path.basename(line[7:].strip()))
+            if line.startswith('# Object files:'): on = True; continue
+            if on and line.startswith('#'): break
+            mm = re.match(r'\[\s*\d+\]\s+(.*?)(\(([^()]*)\))?\s*$', line)
+            if on and mm and mm.group(1) not in ('linker synthesized',): out.add(mm.group(1))
+    return out
+
+
+BAZEL_SOLIB = re.compile(r'^bazel-out/[^/]+/bin/_solib_')   # Bazel's own links to libraries its actions made
+CODE_INPUT = re.compile(r'(\.a|\.o|\.dylib|\.so|\.rlib)$|\.framework/[^/.]+$')
+
+
+def json_stream(path, chunk=1 << 24):
+    """The JSON objects of a file that holds many, one after another (a Bazel execution log can be gigabytes)."""
+    dec, buf, i = json.JSONDecoder(), '', 0
+    with open(path, encoding='utf-8') as f:
+        while True:
+            while i < len(buf) and buf[i] in ' \t\r\n': i += 1
+            try:
+                obj, j = dec.raw_decode(buf, i)
+                yield obj; i = j; continue
+            except ValueError:
+                more = f.read(chunk)
+                if not more:
+                    if buf[i:].strip(): die(f'{path}: not a Bazel execution log (--execution_log_json_file)')
+                    return
+                buf = buf[i:] + more; i = 0
+
+
+def bazel_spawns(path):
+    """The actions of a Bazel execution log (bazel build --execution_log_json_file=FILE) that touch machine code:
+    [(mnemonic, [(input path, sha256)], [(output path, sha256)])]."""
+    out = []
+    for sp in json_stream(path):
+        if not isinstance(sp, dict): continue
+        ins = [(x.get('path', ''), (x.get('digest') or {}).get('hash')) for x in sp.get('inputs') or []
+               if CODE_INPUT.search(x.get('path', ''))]
+        outs = [(o.get('path', ''), (o.get('digest') or {}).get('hash')) for o in sp.get('actualOutputs') or []]
+        if ins or any(CODE_INPUT.search(p) for p, _ in outs) or 'Link' in str(sp.get('mnemonic', '')):
+            out.append((str(sp.get('mnemonic', '')), ins, outs))
+    return out
+
+
+def resolve_relative(p, roots):
+    """A path a link map gives relative to the linker's working folder, found under the surveyed folders by its tail
+    (the longest tail first); only when exactly one file fits."""
+    parts = [x for x in p.split('/') if x not in ('', '.', '..')]
+    for k in range(len(parts), 1, -1):
+        tail = os.path.join(*parts[-k:])
+        hits = {os.path.realpath(os.path.join(r, tail)) for r in roots if os.path.isfile(os.path.join(r, tail))}
+        if len(hits) == 1: return hits.pop()
+        if len(hits) > 1: return None
+    return None
+
+
+def under(path, dirs):
+    p = os.path.realpath(path)
+    return any(p == d or p.startswith(d.rstrip('/') + '/') for d in dirs)
+
+
+RUSTLIB = re.compile(r'(^|[ /])rustlib/')                 # a Rust toolchain's library folder
+RUSTC_PATH = re.compile(rb'/rustc/([0-9a-f]{40})/')      # Rust code: its compiler's commit, in panic locations
+RUST_STD = re.compile(r'^(std|core|alloc|compiler_builtins)-[0-9a-f]{16}\.')
+SYSTEM_LIB = re.compile(r'^/(usr/lib|System/Library)/')     # loaded from iOS at run time, never inside the app
+TOOLCHAIN = re.compile(r'/Contents/Developer/(Toolchains|Platforms)/|\.xctoolchain/|/Library/Developer/CommandLineTools/'
+                       r'|/third_party/llvm-build/Release\+Asserts/lib/clang/')   # Chromium's clang and its runtime
+
+
+def survey(inputs, linkmaps=(), builds=(), for_mac=False, outputs=(), link_logs=()):
+    """Every file of machine code for a device under the build's inputs (source tree, downloaded packages), and what the
+    link maps say the link actually loaded. A linked file that is neither from the inputs nor from the build itself
+    nor from Xcode is reported as of unknown origin."""
+    want = {'macos', 'maccatalyst'} if for_mac else DEVICE
+    items = {}; pins = package_pins(inputs)
+    skip_dirs = {os.path.realpath(b) for b in builds}     # the build's own output, even inside the source tree
+    skip_files = {os.path.realpath(o) for o in outputs}
+    where = {}                                            # sha256 -> one full path of it, while the survey runs
+    visited = set(); unreadable = []                      # a file the survey cannot read may hide code: never skipped
+    for root in inputs:
+        if not os.path.isdir(root): die(f'--inputs {root}: no such folder')
+        # symbolic links to folders are followed (Bazel's external repositories are links into its caches), each
+        # real folder once, so a cycle ends
+        for d, subdirs, names in os.walk(root, followlinks=True):
+            rd = os.path.realpath(d)
+            if rd in visited: subdirs[:] = []; continue
+            visited.add(rd)
+            subdirs[:] = sorted(x for x in subdirs if x != '.git' and os.path.realpath(os.path.join(d, x)) not in skip_dirs
+                                and os.path.realpath(os.path.join(d, x)) not in visited
+                                and not (x.startswith('bazel-') and os.path.islink(os.path.join(d, x)))   # Bazel's own output
+                                and '/execroot/' not in os.path.realpath(os.path.join(d, x)) + '/')
+            for n in sorted(names):
+                p = os.path.join(d, n)
+                if os.path.islink(p) or not os.path.isfile(p) or os.path.realpath(p) in skip_files: continue
+                try:
+                    with open(p, 'rb') as f: head = f.read(8)
+                    if not (is_macho(head) or head == AR_MAGIC or head == WASM_MAGIC): continue
+                    data = open(p, 'rb').read()
+                except OSError as ex:
+                    unreadable.append(dict(path=f'{os.path.basename(os.path.abspath(root))}/{os.path.relpath(p, root)}',
+                                           why=f'the survey cannot read it ({ex.strerror or ex}): it may hold code')); continue
+                try: k = code_kind(data)
+                except (ValueError, struct.error, IndexError): k = None
+                if not k: continue
+                kind, plat = k
+                if kind != 'wasm' and not (set(plat.values()) & want): continue
+                h = sha(data); rel = os.path.relpath(p, root); where.setdefault(h, p)
+                it = items.setdefault(h, dict(sha256=h, size=len(data), kind=kind, platforms=plat, paths=[],
+                                              name=guess_name(rel), linked=False))
+                it['paths'].append(f'{os.path.basename(os.path.abspath(root))}/{rel}')
+                if kind in ('dylib', 'executable', 'bundle'): it['text'] = text_hashes(data)
+                if kind in ('static', 'object'): it['members'] = len(member_hashes(data))
+                rc = RUSTC_PATH.search(data)
+                if rc: it['rustc'] = rc.group(1).decode()
+                if kind == 'wasm':                     # to find it later inside the app, even embedded in other code
+                    off = max(8, len(data) // 2 - 32); it['probe'] = [off, data[off:off + 64].hex()]
+                if 'origin' not in it:
+                    o = origin_of(rel, data, pins, p)
+                    rv = re.search(r'/toolchains/(\d+\.\d+\.\d+|nightly-\d{4}-\d\d-\d\d|beta[^/-]*)-[^/]*/lib/rustlib/', p)
+                    if '/rustlib/' in p:                 # the Rust standard library, as rustup downloads it
+                        o = dict(o, package='https://github.com/rust-lang/rust (the Rust standard library, from rustup)',
+                                 version=rv.group(1) if rv else None)
+                    if o: it['origin'] = o
+    overlap = {}
+    if outputs:                                        # a library build: what of the inputs went into its output
+        used = set(); outs = [(o, open(o, 'rb').read()) for o in outputs]
+        for o, d in outs: used |= member_hashes(d)
+        for it in items.values():
+            if it['kind'] == 'wasm' and find_wasm(it, outs): it['linked'] = True
+        # Rust code of compiler X in the output: X's standard library went in, also where LTO merged it into the
+        # library's own objects (then no object of it is there to match)
+        rc = {m.decode() for _, d in outs for m in RUSTC_PATH.findall(d)}
+        for it in items.values():
+            if it['kind'] == 'static' and it.get('rustc') in rc and RUSTLIB.search(' '.join(it['paths'])):
+                it['linked'] = True
+        for root in inputs:
+            for d, subdirs, names in os.walk(root):
+                subdirs[:] = [x for x in subdirs if x != '.git' and not os.path.islink(os.path.join(d, x))]
+                for n in names:
+                    p = os.path.join(d, n)
+                    if os.path.islink(p) or not os.path.isfile(p): continue
+                    try:
+                        with open(p, 'rb') as f: head = f.read(8)
+                        if not (is_macho(head) or head == AR_MAGIC): continue
+                        data = open(p, 'rb').read(); h = sha(data)
+                    except OSError: continue              # named once above as unreadable
+                    if h in items and h not in overlap:
+                        try:
+                            o = member_hashes(data) & used
+                            if o: items[h]['linked'] = True; overlap[h] = frozenset(o)
+                        except (ValueError, struct.error, IndexError): pass
+        # the same objects reached the output from two files (a thin library and a universal one holding it): one case,
+        # the smaller file counts, the other is named as the same objects
+        by = {}
+        for h, o in overlap.items(): by.setdefault(o, []).append(h)
+        for hs in by.values():
+            if len(hs) < 2: continue
+            hs.sort(key=lambda x: items[x]['size'])
+            for x in hs[1:]:
+                items[x]['linked'] = False; items[x]['same_objects_as'] = items[hs[0]]['name']
+    unknown, maps, from_xcode, linked_outputs, built_linked = list(unreadable), 0, set(), set(), []
+    inputs_r = [os.path.realpath(r) for r in inputs]; builds_r = [os.path.realpath(b) for b in builds]
+    seen = {}
+    for lm in linkmaps:
+        files = [lm] if os.path.isfile(lm) else [os.path.join(d, n) for d, _, ns in os.walk(lm) for n in ns
+                                                 if 'LinkMap' in n or n.endswith('.map') or n.endswith('-map.txt')]
+        for f in files:
+            maps += 1
+            for p in linkmap_paths(f, linked_outputs):
+                if p in seen: continue
+                if TOOLCHAIN.search(p):
+                    seen[p] = 'toolchain'; from_xcode.add(re.sub(r'^.*/(Toolchains|Platforms)/', '', p)); continue
+                if SYSTEM_LIB.match(p):
+                    seen[p] = 'system'; continue           # an OS library by its install name (re-exported by a .tbd)
+                if not os.path.isabs(p):                  # relative to the linker's folder: find it by its tail
+                    q = resolve_relative(p, list(inputs) + list(builds))
+                    if q: p = q
+                if not os.path.isfile(p):
+                    if os.path.isabs(p) and under(p, builds_r):
+                        seen[p] = 'built'; continue       # this build's own product, moved or deleted since (Xcode archive)
+                    seen[p] = 'gone'; unknown.append(dict(path=p, why='linked, but no longer on disk to identify')); continue
+                h = sha(open(p, 'rb').read())
+                if h in items: items[h]['linked'] = True; seen[p] = 'prebuilt'; continue
+                if under(p, builds_r):
+                    seen[p] = 'built'; built_linked.append(p); continue
+                if under(p, inputs_r): seen[p] = 'input'; continue
+                seen[p] = 'unknown'
+                unknown.append(dict(path=p, sha256=h, why='linked from outside the surveyed inputs and the build'))
+    # a library built here may still hold prebuilt objects: a Rust static library carries the standard library rustup
+    # downloaded ready-made. Match the objects of every library the link used against the prebuilt files' objects.
+    if built_linked:
+        member_sets = {}
+        for h, it in items.items():
+            if it['kind'] == 'static' and not it['linked']:
+                try: member_sets[h] = member_hashes(open(where[h], 'rb').read())
+                except (OSError, ValueError, struct.error, IndexError, KeyError): pass
+        for p in built_linked:
+            try: d = open(p, 'rb').read()
+            except OSError: continue
+            if d[:8] != AR_MAGIC and d[:4] not in FAT_MAGIC: continue
+            try: mine = member_hashes(d); names = {n for b in code_slices(d).values() if b[:8] == AR_MAGIC for n, _ in ar_members(b)}
+            except (ValueError, struct.error, IndexError): continue
+            hit = False
+            for h, ms in member_sets.items():
+                if ms & mine: items[h]['linked'] = True; items[h].setdefault('inside', []).append(os.path.basename(p)); hit = True
+            if not hit and any(RUST_STD.match(n) for n in names):
+                unknown.append(dict(path=p, why='the Rust standard library is inside it (rustup ships it ready-made): survey the '
+                                    'Rust toolchain too (--inputs RUSTUP_HOME/toolchains/VERSION)'))
+    for log in link_logs:                                # Bazel: every link action's inputs, with their sha256
+        spawns = bazel_spawns(log)
+        produced = {h for _, _, outs in spawns for _, h in outs if h}
+        # a file an action made out of prebuilt code (a thinned or copied library) is still that prebuilt code:
+        # carry it through every action but compiling
+        derived = {}
+        for _ in range(8):
+            changed = False
+            for mn, ins, outs in spawns:
+                if 'Compile' in mn: continue
+                src = {h for _, h in ins if h in items} | {x for _, h in ins for x in derived.get(h, ())}
+                if not src: continue
+                for _, h in outs:
+                    if h and not src <= derived.get(h, set()): derived.setdefault(h, set()).update(src); changed = True
+            if not changed: break
+        for mn, ins, outs in spawns:
+            if 'Link' not in mn: continue
+            maps += 1; linked_outputs.update(os.path.basename(p) for p, _ in outs if p)
+            for p, h in ins:
+                if h in items: items[h]['linked'] = True; seen[p] = 'prebuilt'; continue
+                if h in derived:
+                    for x in derived[h]: items[x]['linked'] = True
+                    seen[p] = 'prebuilt'; continue
+                if p in seen: continue
+                if h in produced or (not h and p.startswith('bazel-out/')) or BAZEL_SOLIB.search(p): seen[p] = 'built'; continue
+                if TOOLCHAIN.search(p) or p.startswith('external/local_config_xcode'):
+                    seen[p] = 'toolchain'; from_xcode.add(p); continue
+                seen[p] = 'unknown'
+                unknown.append(dict(path=p, sha256=h, why='linked, prebuilt, but not in the surveyed inputs '
+                                    '(Bazel: add the output base\'s external/ folder to --inputs)'))
+    return dict(format=SURVEY, for_platforms=sorted(want), inputs=[os.path.basename(os.path.abspath(r)) for r in inputs],
+                link_maps=maps, linked_outputs=sorted(linked_outputs), outputs=len(outputs), xcode=sorted(from_xcode), items=sorted(items.values(), key=lambda e: e['paths'][0]), unknown=unknown,
+                tool=dict(version=VERSION, sha256=tool_sha()))
+
+
+BUILD_PATH = re.compile(rb'/(?:Users/runner/work|builds/worker/checkouts|Users/distiller|Users/vagrant|Volumes/workspace|'
+                        rb'home/runner/work|opt/worker/tasks/[A-Za-z0-9_]+)/[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)?')
+
+
+def package_pins(inputs):
+    """{package identity: [(location, version, revision, file)]} from every Package.resolved (Swift packages) in the
+    inputs; one identity pinned differently by two projects of one tree keeps every pin."""
+    pins = {}
+    for root in inputs:
+        for d, subdirs, names in os.walk(root):
+            subdirs[:] = [x for x in subdirs if x != '.git' and not os.path.islink(os.path.join(d, x))]
+            if 'Package.resolved' not in names: continue
+            fp = os.path.join(d, 'Package.resolved')
+            try:
+                with open(fp) as f: j = json.load(f)
+            except (OSError, ValueError, UnicodeDecodeError): continue
+            for pin in (j.get('pins') or (j.get('object') or {}).get('pins') or []):
+                if not isinstance(pin, dict): continue
+                loc = pin.get('location') or pin.get('repositoryURL'); st = pin.get('state') or {}
+                ident = (pin.get('identity') or pin.get('package') or os.path.basename(str(loc)).replace('.git', '')).lower()
+                pin_ = (loc, st.get('version'), st.get('revision'), os.path.relpath(fp, root))
+                if loc and pin_[:3] not in [x[:3] for x in pins.get(ident, [])]: pins.setdefault(ident, []).append(pin_)
+    return pins
+
+
+def resolved_in_build(source_packages, ident):
+    """(location, version, revision) Xcode resolved for this build: SourcePackages/workspace-state.json, or None."""
+    try:
+        with open(os.path.join(source_packages, 'workspace-state.json')) as f: j = json.load(f)
+        for dep in (j.get('object') or {}).get('dependencies') or []:
+            ref = dep.get('packageRef') or {}
+            if str(ref.get('identity', '')).lower() != ident: continue
+            st = ((dep.get('state') or {}).get('checkoutState') or {})
+            return ref.get('location'), st.get('version'), st.get('revision')
+    except (OSError, ValueError, UnicodeDecodeError, AttributeError): pass
+    return None
+
+
+def origin_of(rel, data, pins, path=None):
+    """Where the source of a prebuilt file probably is: the Swift package that brought it, the build machine's paths
+    inside it. A hint for whoever rebuilds it; it proves nothing. The version comes from the build's own
+    SourcePackages/workspace-state.json if it is there, else from the tree's Package.resolved files (all of them, with
+    their files, when they disagree)."""
+    o = {}
+    parts = rel.split('/')
+    for key in ('artifacts', 'checkouts'):
+        if key in parts and parts.index(key) + 1 < len(parts):
+            i = parts.index(key); ident = parts[i + 1].lower()
+            built = resolved_in_build(os.path.join(path[:-len(rel)], *parts[:i]), ident) if path and path.endswith(rel) else None
+            if built and built[0]: o.update(package=built[0], version=built[1], revision=built[2], resolved_by='workspace-state.json')
+            elif len(pins.get(ident, [])) == 1:
+                loc, ver, rev, _ = pins[ident][0]; o.update(package=loc, version=ver, revision=rev)
+            elif ident in pins:
+                o.update(package=pins[ident][0][0], versions=[dict(version=v, revision=r, file=f) for _, v, r, f in pins[ident]])
+            else: o['package'] = ident
+            break
+    paths = sorted({m.decode('latin-1') for m in BUILD_PATH.findall(data[:200 << 20])})[:5]
+    if paths: o['built_at'] = paths
+    return o
+
+
+def guess_name(rel):
+    """A readable name for a prebuilt file: its .framework or .xcframework, else the file name."""
+    parts = rel.split('/')
+    for p in parts:
+        if p.endswith('.xcframework'): return p[:-len('.xcframework')]
+    for p in parts:
+        if p.endswith('.framework'): return p[:-len('.framework')]
+    n = parts[-1]
+    return re.sub(r'^lib|\.(a|o|dylib|wasm|rlib)$', '', n) or n
+
+
+def survey_problem(s):
+    if not isinstance(s, dict) or s.get('format') != SURVEY: return 'not a survey of prebuilt code (reproducible-ipa survey)'
+    if not isinstance(s.get('items'), list) or not isinstance(s.get('unknown'), list): return 'a damaged survey'
+    for it in s['items']:
+        if not isinstance(it, dict) or not re.fullmatch('[0-9a-f]{64}', str(it.get('sha256'))): return 'an item with no sha256'
+    return None
+
+
+def load_json(path, what):
+    try:
+        with open(path) as f: return json.load(f, object_pairs_hook=_no_dup_keys)
+    except (OSError, ValueError, UnicodeDecodeError, RecursionError) as ex: die(f'{what} {path}: {ex}')
+
+
+def home():
+    return os.environ.get('REPRODUCIBLE_IPA_HOME') or os.path.join(os.path.expanduser('~'), '.reproducible-ipa')
+
+
+def statement_problem(st):
+    """Why this proof or record must not count, or None."""
+    if not isinstance(st, dict) or st.get('_type') != STATEMENT: return 'not an in-toto statement'
+    subj = st.get('subject')
+    if not (isinstance(subj, list) and len(subj) == 1 and isinstance(subj[0], dict) and
+            re.fullmatch('[0-9a-f]{64}', str((subj[0].get('digest') or {}).get('sha256')))):
+        return 'no single subject with a sha256'
+    p = st.get('predicate')
+    if st.get('predicateType') not in (REBUILT, CLOSED) or not isinstance(p, dict): return 'an unknown kind of statement'
+    v = p.get('format')
+    if not isinstance(v, int): return 'no format version'
+    if v > 1: return f'format {v}, newer than this tool knows: update reproducible-ipa'
+    t = (p.get('tool') or {}).get('sha256')
+    if t in BAD_TOOLS: return f'made by a tool version with a known fault ({BAD_TOOLS[t]}): make it again'
+    if st['predicateType'] == REBUILT:
+        if p.get('result') not in ('MATCH', 'DIFFERS'): return 'no result'
+        if not isinstance((p.get('source') or {}).get('uri'), str): return 'no source'
+        if p.get('prebuilt') is not None and survey_problem(p['prebuilt']): return 'its survey: ' + survey_problem(p['prebuilt'])
+    elif not isinstance(p.get('official'), str) or not isinstance(p.get('vendor'), str): return 'no vendor or official release'
+    return None
+
+
+def subject_sha(st):
+    return st['subject'][0]['digest']['sha256']
+
+
+def load_store():
+    """Every statement in this machine's own store (~/.reproducible-ipa/proofs): [(path, statement, problem)]."""
+    out, root = [], os.path.join(home(), 'proofs')
+    for d, _, names in os.walk(root):
+        for n in sorted(names):
+            if not n.endswith('.json'): continue
+            p = os.path.join(d, n)
+            try:
+                with open(p) as f: st = json.load(f)
+            except (OSError, ValueError, UnicodeDecodeError, RecursionError) as ex:
+                out.append((p, None, f'unreadable: {ex}')); continue
+            out.append((p, st, statement_problem(st)))
+    return out
+
+
+def save_statement(st, name, version):
+    safe = lambda s: re.sub(r'[^A-Za-z0-9._+-]', '_', str(s or '-'))[:80] or '-'
+    d = os.path.join(home(), 'proofs', safe(name), safe(version)); os.makedirs(d, exist_ok=True)
+    base = subject_sha(st)[:8]; p = os.path.join(d, base + '.json'); i = 2
+    while os.path.exists(p): p = os.path.join(d, f'{base}-{i}.json'); i += 1
+    with open(p, 'w') as f: json.dump(st, f, indent=1)
+    return p
+
+
+def version_stub(name, b):
+    """None if b is exactly the version stub Xcode writes into NAME_vers.o when it packs a library into NAME.framework,
+    else why not. Only two constants: the text "@(#)PROGRAM:NAME  PROJECT:NAME-1" and the number 1.0; no code, no
+    relocations, no other symbols."""
+    if not name.endswith('_vers.o'): return 'not a version stub'
+    fw = name[:-len('_vers.o')]
+    if b[:4] not in THIN_MAGIC: return 'not a Mach-O object'
+    is64 = b[:4] == THIN_MAGIC[0]; off = 32 if is64 else 28
+    ncmds = struct.unpack_from('<I', b, 16)[0]; data = []; syms = None
+    for _ in range(min(ncmds, 64)):
+        cmd, size = struct.unpack_from('<II', b, off)
+        if cmd in (0x1, 0x19):
+            nsect = struct.unpack_from('<I', b, off + (64 if is64 else 48))[0]; so = off + (72 if is64 else 56)
+            for _ in range(min(nsect, 64)):
+                sect = b[so:so + 16].rstrip(b'\0').decode('latin-1'); seg = b[so + 16:so + 32].rstrip(b'\0').decode('latin-1')
+                if is64: _, sz, foff, _, reloff, nreloc = struct.unpack_from('<QQIIII', b, so + 32); so += 80
+                else: _, sz, foff, _, reloff, nreloc = struct.unpack_from('<IIIIII', b, so + 32); so += 68
+                if nreloc: return f'{seg},{sect} has relocations'
+                if sz and (seg, sect) != ('__TEXT', '__const'): return f'unexpected content in {seg},{sect}'
+                if sz: data.append(b[foff:foff + sz])
+        elif cmd == 0x2: syms = struct.unpack_from('<IIII', b, off + 8)
+        if size < 8: return 'a damaged load command'
+        off += size
+    text = f'@(#)PROGRAM:{fw}  PROJECT:{fw}-1\n'.encode() + b'\0'
+    want = text + b'\0' * (-len(text) % 8) + struct.pack('<d', 1.0)
+    if data != [want]: return 'its data is not the expected text and number'
+    if syms is None: return 'no symbol table'
+    symoff, nsyms, stroff, _ = syms; ent = 16 if is64 else 12; found = {}
+    for i in range(min(nsyms, 64)):
+        strx, ntype = struct.unpack_from('<IB', b, symoff + i * ent)
+        value = struct.unpack_from('<Q' if is64 else '<I', b, symoff + i * ent + 8)[0]
+        nm = b[stroff + strx:b.index(b'\0', stroff + strx)].decode('latin-1')
+        if (ntype & 0x0e) == 0: return f'undefined symbol {nm}'
+        if nm.startswith('ltmp'): continue
+        found[nm] = value
+    if found != {f'_{fw}VersionString': 0, f'_{fw}VersionNumber': len(want) - 8}: return f'unexpected symbols {sorted(found)}'
+    return None
+
+
+def uuid_masked(b):
+    """A thin Mach-O with the 16 bytes of its LC_UUID zeroed (None if it has none): nothing else may differ."""
+    is64 = b[:4] == THIN_MAGIC[0]; off = 32 if is64 else 28; out = bytearray(b); found = False
+    try:
+        for _ in range(min(struct.unpack_from('<I', b, 16)[0], 10000)):
+            cmd, size = struct.unpack_from('<2I', b, off)
+            if cmd == 0x1B: out[off + 8:off + 24] = b'\0' * 16; found = True
+            if size < 8: return None
+            off += size
+    except struct.error: return None
+    return bytes(out) if found else None
+
+
+def unsigned_view(b):
+    """A thin Mach-O without its code signature (rule 18), or None: the bytes up to where the signature starts, with the
+    signature's size and the __LINKEDIT size that includes it zeroed. An unsigned file is first laid out as codesign does.
+    None unless the signature is the last load command, ends the file and __LINKEDIT, and nothing follows it."""
+    try:
+        b = as_if_signed(b); m = MachO(b)
+        off, size, cmd = m.cmds[-1]
+        if cmd != 0x1D or size != 16 or sum(1 for c in m.cmds if c[2] == 0x1D) != 1: return None
+        at, n = struct.unpack_from('<2I', b, off + 8)
+        if at % 16 or at + n != len(b): return None
+        links = [(o, c) for o, _, c in m.cmds if c in (0x19, 0x1) and b[o+8:o+24].split(b'\0')[0] == b'__LINKEDIT']
+        if len(links) != 1: return None
+        o, c = links[0]; f, where = ('<4Q', o + 24) if c == 0x19 else ('<4I', o + 24)
+        addr, vmsize, fileoff, filesize = struct.unpack_from(f, b, where)
+        if not fileoff <= at or fileoff + filesize != len(b): return None
+        # as built: the size in memory is the size in the file, rounded up to a page (before or after signing)
+        if vmsize not in {(z + g - 1) // g * g for z in (filesize, at - fileoff) for g in (0x1000, 0x4000)}: return None
+        out = bytearray(b[:at])
+        struct.pack_into(f, out, where, addr, 0, fileoff, 0); struct.pack_into('<I', out, off + 12, 0)
+        return bytes(out)
+    except (struct.error, ValueError, IndexError): return None
+
+
+XCODE_UNIQUE_SUFFIX = re.compile(r'(.+)-[0-9a-f]{32}(\.o)')    # two sources with one basename (a.cpp, a.mm): a-<hex>.o
+
+
+def compare_library(theirs, ours_files):
+    """Their prebuilt file against our rebuild (one or more files: e.g. one thin library per architecture).
+    Returns (result, lines, details): result MATCH or DIFFERS."""
+    lines, details, bad = [], {}, 0
+    if theirs[:8] == WASM_MAGIC:
+        same = any(o == theirs for o in ours_files)
+        lines.append(f'WASM module: {"identical" if same else "differs"}')
+        return ('MATCH' if same else 'DIFFERS'), lines, dict(kind='wasm', identical=same)
+    tsl = code_slices(theirs)
+    if not tsl: die('their file is not machine code (a static library, a Mach-O file or a WASM module)')
+    pools = {}
+    for o in ours_files:
+        for arch, b in code_slices(o).items(): pools.setdefault(arch, []).append(b)
+    for arch, tb in sorted(tsl.items()):
+        mine = pools.get(arch, [])
+        if not mine:
+            lines.append(f'[{arch}] NOT REBUILT: your build has no {arch}'); bad += 1; details[arch] = dict(missing=True); continue
+        if tb[:8] != AR_MAGIC:
+            same = tb in mine
+            uuid_only = not same and any(uuid_masked(tb) == uuid_masked(m) for m in mine if len(m) == len(tb))
+            allowed = ['LC_UUID'] if uuid_only else []
+            if not same and not uuid_only:             # rule 18: their signature, which nobody else can make
+                bare = unsigned_view(tb); views = [v for v in map(unsigned_view, mine) if v is not None] if bare else []
+                if bare in views: allowed = ['code signature']
+                elif bare and uuid_masked(bare) and any(uuid_masked(v) == uuid_masked(bare) for v in views):
+                    allowed = ['code signature', 'LC_UUID']
+            lines.append(f'[{arch}] ' + ('identical byte for byte' if same else 'DIFFERS' if not allowed else
+                         'identical but for ' + ' and '.join(
+                             {'LC_UUID': 'LC_UUID (the linker computes it from debug information that strip removed)',
+                              'code signature': 'the code signature (rule 18: only its owner can make it)'}[x] for x in allowed)))
+            details[arch] = dict(kind='mach-o', identical=same, allowed=allowed)
+            bad += not (same or allowed); continue
+        pool = {}
+        for b in mine:
+            for n, m in (ar_members(b) if b[:8] == AR_MAGIC else [('(file)', b)]):
+                if n.startswith('__.SYMDEF'): continue
+                pool.setdefault((n, sha(m)), []).append(1)
+        names = {n for n, _ in pool}
+        same, stub, differ, missing, renamed = 0, [], [], [], []
+        tm = [(n, m) for n, m in ar_members(tb) if not n.startswith('__.SYMDEF')]
+        for n, m in tm:
+            k = (n, sha(m))
+            if pool.get(k): pool[k].pop(); same += 1; continue
+            twin = None
+            u = XCODE_UNIQUE_SUFFIX.fullmatch(n)
+            if u:                                      # rule 17: the same bytes under another random -<32 hex> suffix
+                twin = next((key for key, v in pool.items() if v and key[1] == k[1] and key[0] != n and
+                             (lambda w: w and w.group(1, 2) == u.group(1, 2))(XCODE_UNIQUE_SUFFIX.fullmatch(key[0]))), None)
+            if twin: pool[twin].pop(); renamed.append(f'{n} = your {twin[0]}')
+            elif n in names: differ.append(n)
+            else:
+                why = version_stub(n, m)
+                if why is None: stub.append(n)
+                else: missing.append(n + ('' if why == 'not a version stub' else f' ({why})'))
+        left = sum(len(v) for v in pool.values())
+        lines.append(f'[{arch}] {len(tm)} objects: identical {same}, Xcode version stub {len(stub)}, '
+                     + (f'identical under another random name {len(renamed)}, ' if renamed else '')
+                     + f'differ {len(differ)}, not in your build {len(missing)}; yours left over {left}')
+        lines += [f'   STUB    {n}: only the expected text and the number 1.0' for n in stub]
+        lines += [f'   RENAMED {r}: the same bytes; Xcode names objects of one basename with a random suffix (rule 17)' for r in renamed]
+        lines += [f'   DIFFERS {n}' for n in differ[:30]] + [f'   MISSING {n}' for n in missing[:30]]
+        details[arch] = dict(kind='static', objects=len(tm), identical=same, version_stub=stub, renamed=renamed, differ=len(differ),
+                             missing=len(missing))
+        bad += len(differ) + len(missing)
+    return ('MATCH' if not bad else 'DIFFERS'), lines, details
+
+
+def vendor_signature(xcf, file_sha):
+    """The vendor's signature on an .xcframework (Xcode 15+ signs them), checked by macOS codesign: {team, authority}.
+    The prebuilt file must be inside that .xcframework, so the signature covers it."""
+    if not shutil.which('codesign'): die('--xcframework: the vendor signature is checked with codesign (macOS only)')
+    if not os.path.isdir(xcf) or not xcf.rstrip('/').endswith('.xcframework'): die(f'{xcf}: not an .xcframework folder')
+    inside = any(sha(open(os.path.join(d, n), 'rb').read()) == file_sha for d, _, ns in os.walk(xcf) for n in ns
+                 if not os.path.islink(os.path.join(d, n)))
+    if not inside: die(f'{xcf}: the prebuilt file is not inside it, so its signature does not cover the file')
+    r = subprocess.run(['codesign', '--verify', '--strict', xcf], capture_output=True, text=True)
+    if r.returncode: die(f'{xcf}: the vendor signature does not verify: {r.stderr.strip()[:200]}')
+    r = subprocess.run(['codesign', '-dvvv', xcf], capture_output=True, text=True)
+    info = dict(l.split('=', 1) for l in (r.stdout + r.stderr).splitlines() if '=' in l)
+    auth = [l.split('=', 1)[1] for l in (r.stdout + r.stderr).splitlines() if l.startswith('Authority=')]
+    if not info.get('TeamIdentifier') or info['TeamIdentifier'] == 'not set': die(f'{xcf}: signed without a team (not a vendor signature)')
+    return dict(team=info['TeamIdentifier'], authority=auth[0] if auth else None, checked_with='codesign')
+
+
+def manifest_signature(path, want):
+    """(note, failure) about who signed a published manifest. want: github:OWNER/REPO, a Sigstore identity, or None."""
+    bundle = path + '.sigstore.json'
+    if not want:
+        if os.path.isfile(bundle): return f'Manifest: a Sigstore signature is next to it, NOT checked (give --signed-by IDENTITY)', None
+        return 'Manifest: not signed (anyone could have made it; a signed one names its maker, see --signed-by)', None
+    if want.startswith('github:'):
+        repo = want[len('github:'):]
+        if not re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+', repo): die('--signed-by github:OWNER/REPO')
+        if not shutil.which('gh'): die('--signed-by github:...: checked with the GitHub CLI (gh), which is not installed')
+        r = subprocess.run(['gh', 'attestation', 'verify', path, '--repo', repo, '--format', 'json'], capture_output=True, text=True)
+        if r.returncode: return None, f'manifest signature: no valid GitHub attestation by {repo}: {(r.stderr or r.stdout).strip()[:200]}'
+        try:
+            c = json.loads(r.stdout)[0]['verificationResult']['signature']['certificate']
+            who = f'{c.get("buildSignerURI", repo)} @ {str(c.get("sourceRepositoryDigest", ""))[:12]}'
+        except (ValueError, KeyError, IndexError, TypeError): who = repo
+        return f'Manifest: signed by GitHub Actions of {repo}: {who} (checked with gh)', None
+    if not os.path.isfile(bundle): return None, f'manifest signature: no {os.path.basename(bundle)} next to the manifest'
+    if not shutil.which('cosign'): die('--signed-by IDENTITY: checked with cosign (Sigstore), which is not installed')
+    r = subprocess.run(['cosign', 'verify-blob', path, '--bundle', bundle, '--certificate-identity', want,
+                        '--certificate-oidc-issuer-regexp', '.*'], capture_output=True, text=True)
+    if r.returncode: return None, f'manifest signature: not signed by {want}: {(r.stderr or r.stdout).strip()[:200]}'
+    return f'Manifest: signed by {want} (Sigstore, public log; checked with cosign)', None
+
+
+def cmd_library(a):
+    """reproducible-ipa THEIR-FILE YOUR-BUILD...: a prebuilt library against your rebuild of it (writes a proof), or with
+    --closed against the vendor's official release you downloaded (writes a closed record)."""
+    theirs = open(a.copy, 'rb').read(); h = sha(theirs)
+    ours = []
+    for p in a.reference:
+        if not os.path.isfile(p): die(f'{p}: no such file')
+        ours.append(open(p, 'rb').read())
+    name = a.name or guess_name(os.path.abspath(a.copy).replace(os.sep, '/'))
+    print(esc(f'Prebuilt file: {a.copy}  sha256 {h}'))
+    base = dict(format=1, name=name, version=a.version or None, tool=dict(name='reproducible-ipa', version=VERSION,
+                sha256=tool_sha()), time=__import__('datetime').datetime.now(__import__('datetime').timezone.utc)
+                .strftime('%Y-%m-%dT%H:%M:%SZ'), builder=a.builder or None)
+    if not ours and not (a.closed and a.xcframework): die('give your build of it (or, for closed code, --closed with the official release)')
+    if a.closed:
+        if not a.vendor: die('--closed needs --vendor (who makes the closed library)')
+        if ours and not (len(ours) == 1 and ours[0] == theirs):
+            print('\nNOT THE OFFICIAL RELEASE: the file differs from the one you downloaded from the vendor'); return 1
+        evidence = ('the same bytes as the official release downloaded' if ours else
+                    'the vendor\'s own signature on the .xcframework holding it (not compared with a download)')
+        pred = dict(base, vendor=a.vendor, official=a.closed, license=a.license or None, evidence=evidence,
+                    note='the vendor\'s release; closed code: not rebuilt, not rebuildable')
+        if a.xcframework:
+            pred['signature'] = vendor_signature(a.xcframework, h)
+            print(esc(f'Vendor signature: {pred["signature"]["authority"]} (team {pred["signature"]["team"]})'))
+        st = dict(_type=STATEMENT, subject=[dict(name=name, digest=dict(sha256=h))], predicateType=CLOSED, predicate=pred)
+        p = save_statement(st, name, a.version)
+        print('\n' + esc(f'CLOSED LIBRARY RECORDED ({evidence}): {a.closed}')); print('  ' + esc(p)); return 0
+    if not a.source: die('give the source you rebuilt from: --source URL@COMMIT (or --closed URL for closed code)')
+    uri, _, commit = a.source.rpartition('@') if '@' in a.source.split('/')[-1] else (a.source, '', '')
+    if not uri or not commit: die('--source URL@COMMIT: name the commit (or tag) you built')
+    nested = None
+    if a.prebuilt:
+        nested = load_json(a.prebuilt, 'survey'); why = survey_problem(nested)
+        if why: die(f'{a.prebuilt}: {why}')
+    result, lines, details = compare_library(theirs, ours)
+    print('\n'.join(map(esc, lines)))
+    pred = dict(base, result=result, source=dict(uri=uri, commit=commit), how=a.how or None,
+                rebuilt=[sha(o) for o in ours], compared=details, prebuilt=nested,
+                recovered_inputs=a.recovered_input or [])
+    st = dict(_type=STATEMENT, subject=[dict(name=name, digest=dict(sha256=h))], predicateType=REBUILT, predicate=pred)
+    p = save_statement(st, name, a.version)
+    if result == 'MATCH':
+        print('\n' + esc(f'MATCH: rebuilt from {uri} at {commit}; proof written:')); print('  ' + esc(p))
+        for r in a.recovered_input or []: print(esc(f'  with an input recovered from their own build (its file or log), not from the source: {r}'))
+        if nested is None:
+            print('  NOTE: no --prebuilt survey of this build: prebuilt code inside it is unknown, so apps using it stay INCOMPLETE')
+        return 0
+    print('\nDIFFERS: your rebuild is not their file (recorded, so checks say "rebuilt, does not match"):'); print('  ' + esc(p))
+    return 1
+
+
+def resolve(sha256, pool, path, depth=0, origin=None):
+    """How one prebuilt file is accounted for: (state, detail, closed, missing). state: rebuilt, closed or missing;
+    closed: [(path, vendor, official, signer)]; missing: [(path, why, sha256, origin)]. pool: {sha256: [statement]}."""
+    if depth > MAX_NESTING: return 'missing', 'nested too deep', [], [(path, 'nested too deep', sha256, origin)]
+    sts = pool.get(sha256, [])
+    good = [s for s in sts if s['predicateType'] == REBUILT and s['predicate']['result'] == 'MATCH']
+    best = None                                        # several proofs of one file: the one that accounts for most
+    for st in good:
+        sub = st['predicate'].get('prebuilt')
+        if sub is None:
+            continue
+        closed, missing = [], []
+        for it in sub['items']:
+            if not counts(it, sub): continue
+            inner = f'{it.get("name")}, inside {path}'
+            st_, det_, c, m = resolve(it['sha256'], pool, inner, depth + 1, it.get('origin'))
+            closed += c; missing += m
+            if st_ == 'rebuilt': REBUILT_INSIDE.append((path, os.path.dirname((it.get('paths') or [''])[0]), det_, it.get('name')))
+        for u in sub['unknown']:
+            missing.append((f'{u.get("path")}, inside {path}', u.get('why', 'unknown origin'), u.get('sha256'), None))
+        src = st['predicate']['source']; rec = st['predicate'].get('recovered_inputs') or []
+        how = f'rebuilt from {src["uri"]} at {src["commit"]}' + (
+            f', with {len(rec)} input(s) recovered from their own build, not the source: {"; ".join(map(str, rec))}' if rec else '')
+        r = (('rebuilt' if not missing else 'missing'), how, closed, missing)
+        if best is None or (len(missing), len(closed)) < (len(best[3]), len(best[2])): best = r
+    if best: return best
+    if good:
+        return 'missing', 'rebuilt, but that build was not surveyed for prebuilt code inside it', [], \
+               [(path, 'rebuilt, but its own build was not surveyed for prebuilt code (--prebuilt)', sha256, origin)]
+    cl = [s for s in sts if s['predicateType'] == CLOSED]
+    if cl:
+        p = cl[0]['predicate']; sig = p.get('signature') or {}
+        signer = f'signed by {sig.get("authority")} ({sig.get("team")})' if sig.get('team') else 'no vendor signature checked'
+        return 'closed', f'closed, = official release {p["official"]}, {signer}', [(path, p['vendor'], p['official'], signer)], []
+    if any(s['predicateType'] == REBUILT for s in sts):
+        return 'missing', 'rebuilt, does not match', [], [(path, 'rebuilt, does not match', sha256, origin)]
+    return 'missing', 'not rebuilt', [], [(path, 'not rebuilt', sha256, origin)]
+
+
+def rust_commits(sv, pool, depth=0):
+    """The rustc commits whose standard library a survey (and, inside proven libraries, theirs) accounts for."""
+    out = set()
+    if depth > MAX_NESTING: return out
+    for it in sv.get('items') or []:
+        if not counts(it, sv): continue
+        if it.get('rustc') and RUSTLIB.search(' '.join(it.get('paths') or [])) or RUST_STD.match(os.path.basename(
+                (it.get('paths') or [''])[0]).replace('lib', '', 1)):
+            if it.get('rustc'): out.add(it['rustc'])
+        for st in pool.get(it['sha256'], []):
+            pr = st['predicate']
+            # a closed library holding Rust code holds that compiler's standard library too: the record covers the file
+            if st['predicateType'] == CLOSED and it.get('rustc'): out.add(it['rustc']); continue
+            if st['predicateType'] != REBUILT or pr.get('result') != 'MATCH': continue
+            src = pr.get('source') or {}
+            # a library rebuilt from rust-lang/rust is that compiler's standard library: its commit, from the proof
+            if re.search(r'github\.com/rust-lang/rust(\.git)?$', str(src.get('uri'))) and re.fullmatch('[0-9a-f]{40}', str(src.get('commit'))):
+                out.add(src['commit'])
+            if pr.get('prebuilt'): out |= rust_commits(pr['prebuilt'], pool, depth + 1)
+    return out
+
+
+REBUILT_INSIDE = []        # (outer library, folder, how, name) of each rebuilt piece inside another one, for the report
+
+
+def origin_text(o):
+    if not o: return ''
+    t = []
+    if o.get('package'): t.append(f'from package {o["package"]}' + (f' {o["version"]}' if o.get('version') else '')
+                                 + (f' ({o["revision"][:12]})' if o.get('revision') else '')
+                                 + (' (as this build resolved it)' if o.get('resolved_by') else '')
+                                 + (' pinned differently in the tree: ' + ', '.join(
+                                     f'{v.get("version") or (v.get("revision") or "")[:12]} in {v.get("file")}' for v in o['versions'])
+                                    if o.get('versions') else ''))
+    if o.get('built_at'): t.append(f'built at {", ".join(o["built_at"][:2])}')
+    return '; '.join(t)
+
+
+def load_trust(path):
+    """The checker's own policy: prebuilt files (by sha256) to take on trust without a rebuild. Never from a manifest."""
+    if not path: return {}
+    j = load_json(path, 'trust policy')
+    out = {}
+    for e in (j.get('trust') if isinstance(j, dict) else None) or []:
+        if not isinstance(e, dict) or not re.fullmatch('[0-9a-f]{64}', str(e.get('sha256'))):
+            die(f'{path}: every entry needs a "sha256" (and may say "why")')
+        out[e['sha256']] = str(e.get('why') or 'trusted by your policy')
+    if not out: die(f'{path}: no entries (expected {{"trust": [{{"sha256": "...", "why": "..."}}]}})')
+    return out
+
+
+def print_missing(extra):
+    """The prebuilt code still to rebuild, alike lines once with a count."""
+    shown = {}
+    for pth, why, _, o in extra:                   # alike lines once, with a count
+        k = (why, origin_text(o)); shown.setdefault(k, []).append(pth)
+    for (why, hint), paths in shown.items():
+        head = paths[0] if len(paths) == 1 else f'{len(paths)} files ({", ".join(paths[:3])}{", ..." if len(paths) > 3 else ""})'
+        print(esc(f'  - {head}: {why}' + (f' (source hint: {hint})' if hint else '')))
+
+
+def prebuilt_report(man, own, trust=None):
+    """(verdict, lines, extra, trusted): verdict MATCH, CLOSED or INCOMPLETE for the prebuilt code of an app whose own
+    code matched. own: the reference is the user's own build, so only the user's own store counts (others' proofs are
+    shown). trust: {sha256: why} from the checker's --trust policy."""
+    lines, trust, g_at = [], trust or {}, {}
+    pb = man.get('prebuilt')
+    if pb is None:
+        return 'INCOMPLETE', ['  NOT SURVEYED: nothing is known about prebuilt code in this build '
+                              '(make it with --prebuilt SURVEY, from `reproducible-ipa survey`)'], \
+               [('the build', 'not surveyed', None, None)], []
+    store = load_store(); pool, others = {}, {}
+    for p, st, why in store:
+        if st is not None and why is None: pool.setdefault(subject_sha(st), []).append(st)
+        elif st is not None: lines.append(f'  ignored proof {p}: {why}')
+    for st in man.get('proofs') or []:
+        why = statement_problem(st)
+        if why: lines.append(f'  ignored a proof in the manifest: {why}'); continue
+        (others if own else pool).setdefault(subject_sha(st), []).append(st)
+    closed, missing, n, groups = [], [], 0, {}
+    alt = {}                                           # the same files embedded: alternatives ('linked' aside)
+    for it in pb['items']:
+        u = it.get('used_by') or []
+        emb = tuple(x for x in u if x.startswith('embedded as '))
+        if emb and all(x.startswith('embedded as ') or x == 'linked' for x in u): alt.setdefault(emb, []).append(it)
+    skip = set()
+    for key, its in alt.items():
+        if len(its) < 2: continue
+        ranked = sorted(its, key=lambda i: ({'rebuilt': 0, 'closed': 1}.get(resolve(i['sha256'], pool, '')[0], 2),
+                                            'linked' not in (i.get('used_by') or [])))
+        for other in ranked[1:]:
+            skip.add(other['sha256'])
+            lines.append(f'  {other.get("name")}: the same code as {ranked[0].get("name")} ({", ".join(key)}): counted once')
+    for it in pb['items']:
+        if not it.get('used_by') or it['sha256'] in skip: continue
+        n += 1
+        name = it.get('name') or it['sha256'][:12]
+        REBUILT_INSIDE.clear()
+        state, detail, c, m = resolve(it['sha256'], pool, name, origin=it.get('origin'))
+        inside = {}
+        for outer, fold, how, nm in REBUILT_INSIDE:
+            if outer == name and nm not in inside.setdefault((fold, how), []): inside[(fold, how)].append(nm)   # once each
+        folder = os.path.dirname(it['paths'][0])
+        if not c and (state == 'rebuilt' and not m or state == 'missing' and len(m) == 1 and m[0][0] == name) \
+                and it['sha256'] not in others:
+            g = groups.setdefault((folder, detail), [])   # many files of one folder alike (a toolchain's library): one line
+            g.append(name)
+            if len(g) > 1:
+                lines[g_at[(folder, detail)]] = f'  {len(g)} files in {folder} ({it["kind"]}, {", ".join(it["used_by"])}): {detail}'
+                closed += c; missing += m; continue
+            g_at[(folder, detail)] = len(lines)
+        lines.append(f'  {name} ({it["kind"]}, {", ".join(it["used_by"])}): {detail}')
+        lines += [f'    inside it: {len(v)} file(s) in {fold}' + (f' ({v[0]})' if len(v) == 1 else '') + f': {how}'
+                  for (fold, how), v in inside.items()]
+        if state == 'missing' and origin_text(it.get('origin')) and len(groups.get((folder, detail), [])) <= 1:
+            lines.append(f'    source hint: {origin_text(it["origin"])}')
+        lines += [f'    inside it: {pth} ({vendor}): closed, = official release {off}' for pth, vendor, off, _ in c]
+        lines += [f'    inside it: {pth}: {why}' + (f' (source hint: {origin_text(o)})' if origin_text(o) else '')
+                  for pth, why, _, o in m if pth != name]
+        if state != 'rebuilt' and it['sha256'] in others:
+            st = others[it['sha256']][0]; pr = st['predicate']
+            lines.append(f'    someone else\'s proof exists ({pr.get("builder") or "unnamed"}, {pr.get("result", "closed")}): '
+                         f'not counted for your own build')
+        closed += c; missing += m
+    for u in pb.get('unknown') or []:
+        if BAZEL_SOLIB.search(str(u.get('path'))): continue     # older surveys: Bazel's own _solib_ links are built
+        missing.append((u.get('path'), u.get('why', 'unknown origin'), u.get('sha256'), None)); n += 1
+        lines.append(f'  {u.get("path")}: {u.get("why")}')
+    # last safety net: Rust code in the app, but its compiler's standard library is nowhere in the survey or the proofs
+    covered = rust_commits(pb, pool)
+    for commit, rels in sorted((pb.get('rustc_in_app') or {}).items()):
+        if commit in covered: continue
+        why = (f'Rust code of compiler {commit[:12]} is inside, but its standard library is not in the survey: survey the '
+               f'Rust toolchain too (rules_rust: Bazel\'s external/ folder; Cargo: RUSTUP_HOME)')
+        missing.append((', '.join(rels[:3]) + (' ...' if len(rels) > 3 else ''), why, None, None)); n += 1
+        lines.append(f'  {rels[0]}: {why}')
+    if not n: lines.insert(0, '  none: everything linked was compiled in this build or comes with Xcode')
+    for rel_ in pb.get('codeless') or []: lines.append(f'  {rel_}: no code inside (an empty stub): nothing linked into it')
+    for rel_, out_ in (pb.get('paired') or []) if isinstance((pb.get('paired') or [None])[0], list) else []:
+        lines.append(f'  {rel_}: its link is the one named {out_} (the only link left whose name fits)')
+    if pb.get('xcode'):
+        x = pb['xcode']
+        lines.append(f'  Apple code linked from Xcode (the trusted toolchain, like the compiler): {len(x)} file(s), e.g. '
+                     + ', '.join(sorted({os.path.basename(v) for v in x})[:6]))
+    unused = sum(1 for it in pb['items'] if not it.get('used_by'))
+    if unused: lines.append(f'  ({unused} other prebuilt file(s) in the inputs are not in the app: not counted)')
+    # trust explains a missing rebuild, it does not replace one: a trusted file stays in the list and the result INCOMPLETE
+    trusted = [(pth, trust[h]) for pth, why, h, _ in missing if h in trust]
+    missing = [(pth, f'not rebuilt; trusted by your policy: {trust[h]}' if h in trust else why, h, o) for pth, why, h, o in missing]
+    for pth, why in trusted: lines.append(f'  TRUSTED by your policy, not rebuilt: {pth} ({why})')
+    if missing: return 'INCOMPLETE', lines, missing, trusted
+    return ('CLOSED' if closed else 'MATCH'), lines, closed, trusted
+
+
+def counts(it, sv, platforms=None):
+    """Whether a surveyed file must be accounted for. Without link maps (or library outputs) nobody knows what was
+    linked: then every static library and object counts, for a platform the app has code for (the linker never mixes
+    platforms). A WASM module counts when the app holds it (found by its bytes, as a file or embedded in other code); in a
+    library's survey, when the library's output holds it."""
+    if it.get('linked') or it.get('used_by'): return True
+    if it['kind'] not in ('static', 'object'): return False
+    if sv.get('link_maps') and not sv.get('_uncovered') or sv.get('outputs'): return False
+    return not platforms or bool(set((it.get('platforms') or {}).values()) & platforms)   # no platform known: count
+
+
+def find_wasm(it, blobs):
+    """Where the app holds this WASM module: [(rel, offset)], found by a probe from its middle, confirmed by sha256."""
+    if not it.get('probe'): return []
+    off, probe = it['probe'][0], bytes.fromhex(it['probe'][1]); out = []
+    for rel, data in blobs:
+        i = data.find(probe)
+        while i >= 0:
+            start = i - off
+            if start >= 0 and sha(data[start:start + it['size']]) == it['sha256']: out.append((rel, start)); break
+            i = data.find(probe, i + 1)
+    return out
+
+
+def has_code(path):
+    """False if no slice of this Mach-O has a section of instructions with any size: an empty stub (Xcode puts one in
+    Frameworks/ for a static .xcframework) holds no code a link could have put there."""
+    try: sl = code_slices(open(path, 'rb').read())
+    except (OSError, ValueError, struct.error): return True
+    for b in sl.values():
+        if b[:4] not in THIN_MAGIC: return True
+        is64 = b[:4] == THIN_MAGIC[0]; off = 32 if is64 else 28
+        try:
+            for _ in range(min(struct.unpack_from('<I', b, 16)[0], 10000)):
+                cmd, size = struct.unpack_from('<2I', b, off)
+                if cmd in (0x19, 0x1):
+                    nsect = struct.unpack_from('<I', b, off + (64 if is64 else 48))[0]; so = off + (72 if is64 else 56)
+                    for _ in range(min(nsect, 255)):
+                        sz = struct.unpack_from('<Q' if is64 else '<I', b, so + 40 if is64 else so + 36)[0]
+                        flags = struct.unpack_from('<I', b, so + (64 if is64 else 56))[0]
+                        name = b[so:so + 16].rstrip(b'\0')
+                        if sz and (flags & 0x80000400 or name in (b'__text', b'__stubs', b'__auth_stubs')):
+                            return True                                  # instructions (by flag, or by name)
+                        so += 80 if is64 else 68
+                if size < 8: return True
+                off += size
+        except struct.error: return True
+    return False
+
+
+def norm_output(name):
+    """A link output's name as the app's file has it: Bazel (rules_apple) names its steps X_bin_unstripped, X_bin,
+    X_lipobin, with .dylib or .dwarf added."""
+    prev = None
+    while prev != name:
+        prev = name; name = re.sub(r'(\.dylib|\.dwarf|_unstripped|_lipobin|_bin)$', '', name)
+    return name
+
+
+def apple_own_file(path):
+    """True if every slice of this file carries Apple's own signature (Apple Software Signing): code Xcode copies in as
+    it is, like the stub of an iMessage sticker pack, which no link of this build wrote."""
+    try:
+        sl = slices(open(path, 'rb').read())
+        return bool(sl) and all(apple_signature(MachO(b), APPLE_OWN_MARKERS)[0] for b in sl.values())
+    except (OSError, ValueError, struct.error, IndexError, KeyError): return False
+
+
+def mark_used(survey_, app, files):
+    """Which surveyed prebuilt files the app holds: linked (link maps) or embedded (same __TEXT in an executable). Every
+    executable of the app needs link evidence (a map or a Bazel link action that wrote it), or the survey counts every
+    static library for the app's platforms, as if there were no maps."""
+    s = json.loads(json.dumps(survey_))
+    texts, platforms, exes = {}, set(), []
+    for rel, e in files.items():
+        if 'slices' not in e: continue
+        try:
+            d = open(os.path.join(app, rel), 'rb').read(); th = text_hashes(d)
+            platforms |= {p for p in (code_kind(d) or (None, {}))[1].values() if p}
+        except (OSError, ValueError, struct.error, IndexError): continue
+        for arch, t in th.items(): texts.setdefault(t, []).append(rel)
+        exes.append((rel, th))
+    embedded = {t for it in s['items'] for t in (it.get('text') or {}).values()}
+    if s.get('link_maps'):
+        have = {norm_output(x) for x in s.get('linked_outputs') or []}
+        missing = [rel for rel, th in exes if norm_output(os.path.basename(rel)) not in have and not set(th.values()) & embedded
+                   and not re.search(r'(^|/)libswift[A-Za-z0-9_]+\.dylib$', rel) and not apple_own_file(os.path.join(app, rel))]
+        stubs = [rel for rel in missing if not has_code(os.path.join(app, rel))]
+        if stubs: s['codeless'] = stubs; missing = [rel for rel in missing if rel not in stubs]
+        spare = sorted(have - {norm_output(os.path.basename(rel)) for rel, _ in exes})
+        # a file left over pairs with the one link output left whose name it starts, or that starts it (Bazel names targets
+        # apart from bundles: WidgetRuntimeExtension -> WidgetRuntime); outputs of ld -r (.o) and others do not count
+        paired, rest = [], []
+        for rel in missing:
+            mine = norm_output(os.path.basename(rel))
+            cand = [o for o in spare if not o.endswith('.o') and (o.startswith(mine) or mine.startswith(o))]
+            if mine and len(cand) == 1 and cand[0] not in [p_[1] for p_ in paired]: paired.append([rel, cand[0]])
+            else: rest.append(rel)
+        if paired: s['paired'] = paired
+        missing = rest
+        if missing: s['_uncovered'] = missing
+    loads = set()                                      # install names the app's executables load
+    for rel, e in files.items():
+        if 'slices' not in e: continue
+        try:
+            for b in code_slices(open(os.path.join(app, rel), 'rb').read()).values():
+                if b[:4] in THIN_MAGIC: loads |= {os.path.basename(x) for x in dylib_paths(b)}
+        except (OSError, ValueError, struct.error): pass
+    rust = {}                                          # rustc commit -> app files with Rust code of it
+    for rel, e in files.items():
+        if 'slices' not in e: continue
+        try:
+            for m in set(RUSTC_PATH.findall(open(os.path.join(app, rel), 'rb').read())): rust.setdefault(m.decode(), []).append(rel)
+        except OSError: pass
+    if rust: s['rustc_in_app'] = rust
+    blobs = None
+    for it in s['items']:
+        used = ['linked'] if it.get('linked') else []
+        if used and it['kind'] == 'dylib' and os.path.basename(it['paths'][0]) not in loads and not any(
+                os.path.basename(it['paths'][0]) == os.path.basename(x) for x in files):
+            used = []                                  # handed to the linker (a whole sysroot), loaded by nothing in the app
+            it['linked'] = False; it['not_loaded'] = True
+        for arch, t in (it.get('text') or {}).items():
+            for rel in texts.get(t, []):
+                if f'embedded as {rel}' not in used: used.append(f'embedded as {rel}')
+        if it['kind'] == 'wasm':
+            if blobs is None:
+                blobs = [(rel, open(os.path.join(app, rel), 'rb').read()) for rel, e in files.items()
+                         if e.get('size', 0) >= 64]
+            used += [(f'shipped as {rel}' if off == 0 and files[rel]['size'] == it['size'] else f'embedded in {rel}')
+                     for rel, off in find_wasm(it, blobs)]
+        if not used and it['kind'] == 'static' and it.get('rustc') in rust and RUSTLIB.search(' '.join(it['paths'])) \
+                and set((it.get('platforms') or {}).values()) & platforms:
+            # Rust code of this compiler is in the app: its standard library is inside, even where link-time optimisation
+            # merged it into the library's own objects (then no link map or object shows it)
+            used = [f'Rust code of its compiler is inside {rust[it["rustc"]][0]}']
+        if not used and counts(it, s, platforms):
+            used = [f'maybe linked: no link evidence for {s["_uncovered"][0]}' if s.get('_uncovered') else 'maybe linked: no link maps']
+        it['used_by'] = used
+    return s
+
+
+APPLE_NAMES = {'UIKit', 'Foundation', 'CoreFoundation', 'Security', 'WebKit', 'CryptoKit', 'LocalAuthentication', 'Network',
+               'CoreLocation', 'AVFoundation', 'SwiftUI', 'Combine', 'CFNetwork', 'StoreKit', 'CoreData', 'CoreGraphics',
+               'QuartzCore', 'Contacts', 'Photos', 'UserNotifications', 'AuthenticationServices', 'CallKit', 'PushKit',
+               'MessageUI', 'SafariServices', 'Metal', 'CoreML', 'Speech', 'HealthKit', 'WatchKit', 'WatchConnectivity',
+               'AppKit', 'Cocoa', 'IOKit', 'SystemConfiguration', 'CoreTelephony', 'AdSupport', 'AppTrackingTransparency'}
+
+
+def dylib_paths(b):
+    """The libraries a thin Mach-O loads (LC_LOAD_DYLIB and its weak, re-export and lazy kinds)."""
+    out = []; is64 = b[:4] == THIN_MAGIC[0]; off = 32 if is64 else 28
+    try:
+        for _ in range(min(struct.unpack_from('<I', b, 16)[0], 10000)):
+            cmd, size = struct.unpack_from('<2I', b, off)
+            if cmd in (0xC, 0x80000018, 0x8000001F, 0x80000023):
+                o = struct.unpack_from('<I', b, off + 8)[0]
+                out.append(b[off + o:off + size].split(b'\0')[0].decode('utf-8', 'replace'))
+            if size < 8: break
+            off += size
+    except struct.error: pass
+    return out
+
+
+def impostors(app, files, apple_signed):
+    """Files inside the app named like Apple's system frameworks or Swift libraries but not signed by Apple: dyld would
+    load them in place of the real ones (through @rpath). An honest app never ships one."""
+    system = set(APPLE_NAMES)
+    for rel, e in files.items():
+        if 'slices' not in e: continue
+        try: d = open(os.path.join(app, rel), 'rb').read(); sl = code_slices(d)
+        except (OSError, ValueError, struct.error): continue      # a damaged file fails elsewhere, with its reason
+        for b in sl.values():
+            if b[:4] not in THIN_MAGIC: continue
+            for p in dylib_paths(b):
+                m = re.match(r'/System/Library/(?:Frameworks|PrivateFrameworks)/([^/]+)\.framework/', p)
+                if m: system.add(m.group(1))
+    out = []
+    for rel, e in files.items():
+        if 'slices' not in e or rel in apple_signed: continue
+        m = re.search(r'(?:^|/)Frameworks/([^/]+)\.framework/\1$', rel)
+        name = m.group(1) if m else None
+        # (libswift*.dylib: Xcode copies Apple's Swift libraries into apps, and the store re-signs them with the app: they
+        # are compared with the build like any other code)
+        if name in system: out.append(f'{rel}: named like Apple\'s system framework {name}, but not signed by Apple')
+    return out
+
+
+def cmd_survey(a):
+    s = survey(a.inputs, a.linkmaps or [], a.build or [], for_mac=a.mac, outputs=a.outputs or [], link_logs=a.bazel_log or [])
+    with open(a.out, 'w') as f: json.dump(s, f, indent=1)
+    used = sum(1 for it in s['items'] if it['linked'])
+    how = (f'went into {s["outputs"]} output librar{"y" if s["outputs"] == 1 else "ies"} (--outputs)' if s['outputs'] else
+           f'linked per {s["link_maps"]} link map(s) or link action(s), for {len(s["linked_outputs"])} output(s)')
+    print(esc(f'{a.out}: {len(s["items"])} prebuilt file(s) of machine code in the inputs, {used} {how}, '
+              f'{len(s["unknown"])} linked from an unknown place'))
+    for it in s['items']:
+        print(esc(f'  {"LINKED " if it["linked"] else "       "}{it["kind"]:<10} {it["name"]}  {it["paths"][0]}'))
+    for u in s['unknown']: print(esc(f'  UNKNOWN    {u["path"]}: {u["why"]}'))
+    outs = {sha(open(o, 'rb').read()) for o in a.outputs or []}
+    for it in s['items']:
+        if it['sha256'] in outs:
+            print(esc(f'  WARNING    {it["paths"][0]} is byte for byte one of your --outputs: the build wrote it into the '
+                      f'inputs; give that folder with --build, or it counts as prebuilt'))
+    if not s['link_maps'] and not a.outputs:
+        print('  NOTE: no link maps given: whether a file is linked is decided later only for embedded frameworks;')
+        print('        build with LD_GENERATE_MAP_FILE=YES (Xcode) or -Wl,-map,FILE and pass --linkmaps')
+
+
 def cmd_manifest(a):
     man = build_manifest(a.app, source=a.source or '', entitlements=a.entitlements, team=a.team,
                          private_keys=a.private_plist_key, source_root=a.source_root,
-                         image_fingerprint=a.image_fingerprint, build_settings=a.build_setting)
+                         image_fingerprint=a.image_fingerprint, build_settings=a.build_setting, prebuilt=a.prebuilt,
+                         recovered=a.recovered_input)
+    if 'prebuilt' in man: man['proofs'] = proofs_for(man['prebuilt'], a.proofs or [])
     with open(a.out, 'w') as f: json.dump(man, f, indent=None, separators=(',', ':'))
     files = man['files']
     print(esc(f'{a.out}: {len(files)} files, {sum(1 for e in files.values() if "slices" in e)} Mach-O '
@@ -2611,7 +3878,7 @@ def cmd_manifest(a):
 
 
 def build_manifest(path, source='', entitlements=None, team=None, private_keys=None, source_root=None,
-                   image_fingerprint=None, keep_cars=False, build_settings=None):
+                   image_fingerprint=None, keep_cars=False, build_settings=None, prebuilt=None, recovered=None):
     """The manifest (fingerprint) of a build: every file's hash, every code page's hash, entitlements, links."""
     a = argparse.Namespace(app=path, source=source, entitlements=entitlements, team=team,
                            private_plist_key=private_keys, source_root=source_root, image_fingerprint=image_fingerprint)
@@ -2678,9 +3945,41 @@ def build_manifest(path, source='', entitlements=None, team=None, private_keys=N
                 s['entitlements_from'] = '(no .entitlements file)'
         info = app_info(app)
         links = walk_links(app)
-    return dict(format=FORMAT, app=os.path.basename(app), bundle_id=info.get('CFBundleIdentifier'),
-                version=info.get('CFBundleShortVersionString'), build=info.get('CFBundleVersion'),
-                source=a.source or '', files=files, links=links)
+        pb = None
+        if prebuilt:
+            sv = load_json(prebuilt, 'survey'); why = survey_problem(sv)
+            if why: die(f'{prebuilt}: {why}')
+            pb = mark_used(sv, app, files)
+    man = dict(format=FORMAT, app=os.path.basename(app), bundle_id=info.get('CFBundleIdentifier'),
+               version=info.get('CFBundleShortVersionString'), build=info.get('CFBundleVersion'),
+               source=a.source or '', files=files, links=links)
+    if pb is not None: man['prebuilt'] = pb
+    if recovered: man['recovered_inputs'] = list(recovered)
+    return man
+
+
+def proofs_for(pb, extra_dirs=()):
+    """The statements from this machine's store (and extra folders) about the prebuilt files the app uses, and about
+    the files inside those, to publish inside a manifest."""
+    pool = {}
+    for p, st, why in load_store():
+        if st is not None and why is None: pool.setdefault(subject_sha(st), []).append(st)
+    for d in extra_dirs:
+        for dd, _, names in os.walk(d):
+            for n in names:
+                if n.endswith('.json'):
+                    st = load_json(os.path.join(dd, n), 'proof')
+                    if statement_problem(st) is None: pool.setdefault(subject_sha(st), []).append(st)
+    out, todo, seen = [], [it['sha256'] for it in pb['items'] if it.get('used_by')], set()
+    while todo:
+        h = todo.pop()
+        if h in seen: continue
+        seen.add(h)
+        for st in pool.get(h, []):
+            out.append(st)
+            sub = st['predicate'].get('prebuilt')
+            if sub: todo += [it['sha256'] for it in sub['items'] if counts(it, sub)]
+    return out
 
 
 def manifest_problem(man):
@@ -2702,14 +4001,29 @@ def manifest_problem(man):
             except (KeyError, TypeError, ValueError, struct.error): return f'{rel} [{name}]: not a valid description of an executable'
         if 'slices' in e and not e['slices']: return f'{rel}: no architecture slices'
         if rel.endswith('.car') and 'car' not in e: return f'{rel}: no catalog contents (made by an older version? make it again)'
+    rec = man.get('recovered_inputs', [])
+    if not isinstance(rec, list) or not all(isinstance(r, str) and r.strip() for r in rec):
+        return 'recovered_inputs: not a list of texts'
+    if 'prebuilt' in man:
+        why = survey_problem(man['prebuilt'])
+        if why: return f'prebuilt: {why}'
+        if any(not isinstance(it.get('used_by'), list) for it in man['prebuilt']['items']): return 'prebuilt: an item with no used_by'
+        if not isinstance(man.get('proofs', []), list): return 'proofs: not a list'
     return None
 
 
+CODESIGN_FAT_ALIGN = 14                                # codesign aligns every slice of a universal file to 16 KB
+
+
 def fat_problem(d, lay, ours_fat):
-    """A universal file: same architectures in the same order with the same alignment as ours; no bytes outside the
-    slices. Slice offsets and sizes may differ: Apple re-signs every slice (rule 1)."""
-    if [[n, al] for n, _, _, al in lay] != ours_fat:
-        return f'universal header {[[n, al] for n, _, _, al in lay]} differs from ours {ours_fat}'
+    """A universal file: the same architectures as ours, each aligned as ours or as codesign lays it out (2^14); no
+    bytes outside the slices. Slice order, offsets and sizes may differ: Apple re-signs every slice and reorders them
+    (rule 1). Every slice is compared on its own."""
+    theirs = [[n, al] for n, _, _, al in lay]
+    want = {n: al for n, al in ours_fat}
+    if sorted(n for n, _ in theirs) != sorted(want) or len(want) != len(ours_fat) or \
+            any(al != want[n] and al != CODESIGN_FAT_ALIGN for n, al in theirs):
+        return f'universal header {theirs} differs from ours {ours_fat}'
     pos = 8 + len(lay) * (20 if d[:4] == FAT_MAGIC[0] else 32)
     for name, off, size, _ in sorted(lay, key=lambda x: x[1]):
         if off < pos: return f'overlapping slices at {name}'
@@ -2732,7 +4046,8 @@ def check_rights(rel, data, ref, strict, lines, notes, failures):
         msg = f'{rel}: entitlements NOT CHECKED: the reference build has none (unsigned; make the manifest with --entitlements)'
         (failures if strict else notes).append(msg)
         lines.append(f'  {rel}: NOT CHECKED ({len(theirs)} in the App Store copy)'); return True
-    allowed, bad, profile = entitlement_diff(theirs or {}, ours, from_source=bool(ref.get('entitlements_from')))
+    allowed, bad, profile = entitlement_diff(theirs or {}, ours, from_source=bool(ref.get('entitlements_from')),
+                                             mac=rel.startswith('Contents/'))
     src = f' (ours from {ref["entitlements_from"]})' if ref.get('entitlements_from') else ''
     lines.append(f'  {rel}: {len(theirs or {})} identical{src}' +
                  (f'; Apple dropped {", ".join(allowed)} (rule 8)' if allowed else '') +
@@ -2756,10 +4071,13 @@ def load_reference(ref, a):
         except RecursionError: die(f'{ref}: nested too deep')
         why = manifest_problem(man)
         if why: die(f'{ref}: {why}')
+        if getattr(a, 'prebuilt', None): die('--prebuilt goes with your own build; a manifest carries its own survey')
         return man
     man = build_manifest(ref, source=f'(build {os.path.basename(ref.rstrip("/"))})',
                          entitlements=getattr(a, 'entitlements', None), team=a.team, source_root=a.source_root,
-                         keep_cars=True, build_settings=getattr(a, 'build_setting', None))
+                         keep_cars=True, build_settings=getattr(a, 'build_setting', None),
+                         prebuilt=getattr(a, 'prebuilt', None))
+    man['_own'] = True
     return man
 
 
@@ -2770,6 +4088,13 @@ def cmd_check(a):
     man = load_reference(a.manifest, a)
     ignore = set(a.ignore or [])
     out, notes, failures, skipped, rights = [], [], [], {}, []
+    apple_own = []
+    if man.get('_own'):
+        if getattr(a, 'signed_by', None): die('--signed-by is for a published manifest, not your own build')
+    else:
+        note, fail = manifest_signature(a.manifest, getattr(a, 'signed_by', None))
+        if note: notes.append(note)
+        if fail: failures.append(fail)
     unchecked = bool(ignore)
     with tempfile.TemporaryDirectory() as tmp:
         app = open_app(a.app, tmp)
@@ -2808,6 +4133,7 @@ def cmd_check(a):
                     if why_ and all(apple_signature(MachO(s_), APPLE_OWN_MARKERS)[0] for s_ in ts.values()):
                         notes.append(f'{rel}: Apple\'s own code, signed by Apple Software Signing, identical to the reference build '
                                      f'(Xcode copies it unchanged)')
+                        apple_own.append(rel)
                         why_ = None
                     if why_:
                         failures.append(f'{rel}: {why_}: this is not a copy from the App Store'); continue
@@ -2866,7 +4192,10 @@ def cmd_check(a):
                 h = actions_sha(data)
                 if a.strict or h != ref['actions']:
                     failures.append(f'{rel}: differs' + (' (--strict)' if a.strict and h == ref['actions'] else ' beyond rule 11'))
-                else: cs['actions'] += 1; notes.append(f'{rel}: the same App Intents metadata, two Swift collections in another order (rule 11)')
+                else:
+                    cs['actions'] += 1
+                    notes.append(f'{rel}: the same App Intents metadata, ' + ('keys in another order (rule 11)' if rel.endswith('version.json')
+                                 else 'Swift Sets and Dictionaries in another order (rule 11)'))
                 continue
             if 'intent' in ref:                        # rule 16
                 k = intent_masked(data)
@@ -2876,6 +4205,11 @@ def cmd_check(a):
                 continue
             failures.append(f'{rel}: differs')
         if cs['nlu']: notes.append(f'{cs["nlu"]} App Intents phrase index file(s) (nlu.lzfse): equal but for the build time (rule 10)')
+        exes = {}
+        for r, p in theirs.items():
+            with open(p, 'rb') as f:
+                if is_macho(f.read(8)): exes[r] = {'slices': True}
+        failures += impostors(app, exes, set(apple_own))
         tl = walk_links(app)
         ol = man['links']                              # rule 9: every symbolic link, and where it points, exactly
         for r in sorted(set(tl) | set(ol)):
@@ -2921,16 +4255,72 @@ def cmd_check(a):
     print('Executables:'); print('\n'.join(map(esc, out)) if out else '  all identical')
     if rights: print('Entitlements (what each executable may do):'); print('\n'.join(map(esc, rights)))
     if notes: print('Notes:'); [print('  ' + esc(n)) for n in notes]
+    own = bool(man.get('_own'))
+    # The libraries are checked before ANY verdict, a mismatch too: NO MATCH next to a library nobody rebuilt is not final.
+    verdict, plines, extra, trusted = prebuilt_report(man, own, load_trust(getattr(a, 'trust', None)))
     if failures:
-        print('\nNO MATCH'); [print('  - ' + esc(f)) for f in failures]; return 1
+        print('Prebuilt code (machine code the build took ready-made' + (', counted only from your own proofs' if own else '') + '):')
+        print('\n'.join(map(esc, plines)))
+        if verdict == 'INCOMPLETE':
+            print('\n' + f'INCOMPLETE: no final result yet. The app differs from the reference build ({len(failures)} difference(s), marked !),')
+            if 'prebuilt' not in man:
+                print('            and nothing is known about prebuilt code in this build: it was not surveyed.')
+            else:
+                print(f'            and {len(extra)} piece(s) of prebuilt code are not accounted for (marked -):')
+                print_missing(extra)
+            [print('  ! ' + esc(f)) for f in failures]
+        else:
+            print('\nNO MATCH'); [print('  - ' + esc(f)) for f in failures]
+        rec = man.get('recovered_inputs') or []
+        if rec:
+            print(esc(f'  The reference build took {len(rec)} input(s) from their own build (its file or log), not from the source:'))
+            for r in rec: print(esc(f'    {r}'))
+        return 1
+    print('Prebuilt code (machine code the build took ready-made' + (', counted only from your own proofs' if own else '') + '):')
+    print('\n'.join(map(esc, plines)))
+    if apple_own:
+        print(esc(f'  Apple code inside the app, each signed by Apple and identical to the build: {", ".join(apple_own[:6])}'
+                  + (' ...' if len(apple_own) > 6 else '')))
+    print('  System frameworks (UIKit, Foundation, ...) are not inside the app: the operating system provides them.')
     where = (f'the developer\'s own copy (signed by team {", ".join(sorted(map(str, DEVELOPER_TEAMS)))}, not by Apple)'
              if STORES_SEEN & DEVELOPER_SIGNED else 'the App Store copy')
-    print('\n' + esc(f'MATCH: {where} is the reference build {man["version"]} ({man["build"]}) {man.get("source", "")}'))
-    print('       except only the differences RULES allow.' + (' Some things were NOT checked (see Notes).' if unchecked else ''))
+    same_as = f'{where} is the reference build {man["version"]} ({man["build"]}) {man.get("source", "")}'
+    rules = '       except only the differences RULES allow.' + (' Some things were NOT checked (see Notes).' if unchecked else '')
+    if verdict == 'INCOMPLETE' and 'prebuilt' not in man:
+        print('\n' + esc(f'INCOMPLETE: the app\'s own code matches ({same_as}),'))
+        print('            but nothing is known about prebuilt code in this build: it was not surveyed.')
+        print('  Survey the build (reproducible-ipa survey) and give it with --prebuilt; a manifest needs to be made again with it.')
+        code = 3
+    elif verdict == 'INCOMPLETE':
+        print('\n' + esc(f'INCOMPLETE: the app\'s own code matches ({same_as}),'))
+        print(esc(f'            but {len(extra)} piece(s) of prebuilt code are not accounted for:'))
+        print_missing(extra)
+        if len(trusted) == len(extra): print('  All of them are on your own trust list (--trust). That is your decision, not a check, so this is no MATCH.')
+        print('  Rebuild each one from its source and compare: reproducible-ipa THEIR-FILE YOUR-BUILD --source URL@COMMIT')
+        code = 3
+    elif verdict == 'CLOSED':
+        print('\n' + esc(f'MATCH WITH CLOSED LIBRARIES: {same_as}'))
+        print(rules)
+        print(esc(f'       Every open library inside was rebuilt from source. Closed libraries ({len(extra)}), each byte for '
+                  f'byte the vendor\'s official release:'))
+        for pth, vendor, official, signer in extra: print(esc(f'         {pth} ({vendor}): {official}, {signer}'))
+        print('       This is not a plain MATCH: nobody outside the vendor can tell what closed code does. This tool does not check')
+        print('       whether it runs in a sandbox, so count it as having all of the app\'s rights.')
+        code = 4
+    else:
+        print('\n' + esc(f'MATCH: {same_as}'))
+        print(rules)
+        n = sum(1 for it in man['prebuilt']['items'] if it.get('used_by'))
+        if n: print(f'       Every prebuilt library inside ({n}) was rebuilt from source and matches.')
+        code = 0
+    rec = man.get('recovered_inputs') or []
+    if rec:
+        print(esc(f'       with {len(rec)} input(s) recovered from their own build (its file or log), not from the source:'))
+        for r in rec: print(esc(f'         {r}'))
     if any(on for _, _, on in ota):
-        print('       NOTE: the app can replace its own code after install (rule 12, see Notes): this MATCH covers the code')
+        print('       NOTE: the app can replace its own code after install (rule 12, see Notes): this result covers the code')
         print('       the store ships, not later over-the-air updates.')
-    return 0
+    return code
 
 
 def cmd_default(argv):
@@ -2938,7 +4328,7 @@ def cmd_default(argv):
     ap = argparse.ArgumentParser(prog='reproducible-ipa', description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('copy', help="the App Store copy: an .ipa or /Applications/X.app (or the developer's own signed .ipa)")
-    ap.add_argument('reference', help='your build from source (.ipa or .app), or a published manifest (.json)')
+    ap.add_argument('reference', nargs='?', help='your build from source (.ipa or .app), or a published manifest (.json)')
     ap.add_argument('--strict', action='store_true', help='allow nothing a note would explain: another LC_UUID, build machine, rendered icons, entitlements not checked, development signing')
     ap.add_argument('--ignore', action='append', help='a path inside the app NOT to check (printed as such); end with / for a folder')
     ap.add_argument('--team', help='the developer team id: needed with --entitlements; for Developer ID Mac apps, the team that must have signed it')
@@ -2948,9 +4338,38 @@ def cmd_default(argv):
                    help='a build setting the .entitlements files use, e.g. BASE_BUNDLE_ID=com.example.app (from xcodebuild -showBuildSettings); repeatable')
     ap.add_argument('--source-root', help='the build tree (same commit as the reference): needed for rules 13 and 14')
     ap.add_argument('--codesign', action='store_true', help="macOS only: also ask codesign to verify Apple's signature")
-    a = ap.parse_args(argv)
+    ap.add_argument('--prebuilt', metavar='SURVEY',
+                    help='your build: its survey of prebuilt code (reproducible-ipa survey); a library: the survey of your rebuild of it')
+    ap.add_argument('--trust', metavar='POLICY.json',
+                    help='your own policy: prebuilt files (by sha256) you take on trust without a rebuild; the result names them and stays INCOMPLETE')
+    ap.add_argument('--signed-by', metavar='IDENTITY',
+                    help='a manifest must be signed by: github:OWNER/REPO (GitHub attestation, checked with gh) or a Sigstore '
+                         'identity (an email or URI; MANIFEST.sigstore.json next to it, checked with cosign)')
+    g = ap.add_argument_group('a prebuilt library instead of an app: THEIR-FILE YOUR-BUILD... (writes a proof to ~/.reproducible-ipa)')
+    g.add_argument('--source', metavar='URL@COMMIT', help='the source you rebuilt the library from')
+    g.add_argument('--how', metavar='URL', help='optional: how to repeat your rebuild (a script, notes)')
+    g.add_argument('--name', help='the library\'s name (default: from the path)')
+    g.add_argument('--version', help='the library\'s version')
+    g.add_argument('--builder', help='optional: who made this proof')
+    g.add_argument('--recovered-input', action='append', metavar='WHAT',
+                   help='a build input that is not in the source but was read back from their own build, its file or its log (e.g. '
+                        '"Swift file order: from their dSYM"); repeatable; the proof and every check name it')
+    g.add_argument('--closed', metavar='OFFICIAL-URL', help='closed code: YOUR-BUILD is the vendor\'s official release, downloaded from this URL')
+    g.add_argument('--vendor', help='with --closed: who makes it')
+    g.add_argument('--license', help='with --closed: its license (an SPDX id, e.g. LicenseRef-Proprietary)')
+    g.add_argument('--xcframework', metavar='DIR', help='with --closed: the vendor\'s signed .xcframework holding the file (macOS codesign checks the signature)')
+    a, rest = ap.parse_known_args(argv)
     if not os.path.exists(a.copy):
         die(f'{a.copy}: no such file (give the copy to check: an .ipa or /Applications/X.app; the tool does not download)')
+    if os.path.isfile(a.copy) and not zipfile.is_zipfile(a.copy):
+        with open(a.copy, 'rb') as f: head = f.read(8)
+        if is_macho(head) or head in (AR_MAGIC, WASM_MAGIC):
+            if any(r.startswith('-') for r in rest): ap.error(f'unrecognized arguments: {" ".join(rest)}')
+            a.reference = ([a.reference] if a.reference else []) + rest
+            return cmd_library(a)
+    if rest: ap.error(f'unrecognized arguments: {" ".join(rest)}')
+    if not a.reference: ap.error('give the reference: your build (.ipa or .app) or a manifest (.json)')
+    if a.source or a.closed or a.how or a.xcframework: ap.error('--source, --closed, --how and --xcframework are for a prebuilt library, not an app')
     a.app, a.manifest = a.copy, a.reference
     return cmd_check(a)
 
@@ -2959,7 +4378,7 @@ def main():
     argv = sys.argv[1:]
     if argv[:1] == ['--rules']: print(RULES); return
     if argv[:1] == ['fetch']: die('fetch was removed: the tool only reads files; get the .ipa yourself (see the README)')
-    if argv[:1] not in (['manifest'], ['check'], ['rules']): sys.exit(cmd_default(argv))
+    if argv[:1] not in (['manifest'], ['check'], ['rules'], ['survey']): sys.exit(cmd_default(argv))
     ap = argparse.ArgumentParser(prog='reproducible-ipa', description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest='cmd', required=True)
@@ -2976,15 +4395,33 @@ def main():
     m.add_argument('--source-root', help='the build tree: images actool derived from its PDFs get rules 13 and 14 (path and sha256 of the source PDF go into the manifest)')
     m.add_argument('--image-fingerprint', action='append', metavar='NAME',   # older recipes pass it: every PDF bitmap gets rule 15 now
                    help=argparse.SUPPRESS)
+    m.add_argument('--prebuilt', metavar='SURVEY', help='the survey of prebuilt code of this build (reproducible-ipa survey)')
+    m.add_argument('--recovered-input', action='append', metavar='WHAT',
+                   help='a build input that is not in the source but was read back from their own build, its file or its log '
+                        '(e.g. "LC_ID_DYLIB time of libswift_Concurrency.dylib: from the App Store copy"); repeatable; every check names it')
+    m.add_argument('--proofs', action='append', metavar='DIR', help='more proofs to publish inside the manifest (besides ~/.reproducible-ipa)')
+    v = sub.add_parser('survey', help='list the prebuilt machine code in a build\'s inputs, and what the link used')
+    v.add_argument('--inputs', action='append', required=True, metavar='DIR',
+                   help='what the build read: the source tree, downloaded packages (SourcePackages, Pods, Bazel external, ...)')
+    v.add_argument('--linkmaps', action='append', metavar='FILE-OR-DIR', help='linker map files (Xcode: LD_GENERATE_MAP_FILE=YES)')
+    v.add_argument('--bazel-log', action='append', metavar='FILE', help='a Bazel execution log (--execution_log_json_file): its link actions\' inputs')
+    v.add_argument('--build', action='append', metavar='DIR', help='where the build wrote its own output (DerivedData, bazel-out)')
+    v.add_argument('--outputs', action='append', metavar='FILE', help='a library build: the libraries it made')
+    v.add_argument('--mac', action='store_true', help='a Mac app: look for macOS code instead of iPhone/Watch code')
+    v.add_argument('-o', '--out', required=True)
     c = sub.add_parser('check'); c.add_argument('app'); c.add_argument('--manifest', required=True)
     c.add_argument('--source-root', help='the build tree (same commit as the manifest): needed for rules 13 and 14')
     c.add_argument('--strict', action='store_true', help='allow nothing a note would explain: another LC_UUID, build machine, rendered icons, entitlements not checked')
     c.add_argument('--ignore', action='append', help='a path inside the app NOT to check (printed as such); end with / for a folder')
     c.add_argument('--codesign', action='store_true', help="macOS only: also ask codesign to verify Apple's signature")
     c.add_argument('--team', help='for apps distributed outside the App Store (Developer ID): the developer team id that must have signed it')
+    c.add_argument('--prebuilt', help=argparse.SUPPRESS)
+    c.add_argument('--trust', help=argparse.SUPPRESS)
+    c.add_argument('--signed-by', help=argparse.SUPPRESS)
     sub.add_parser('rules')
     a = ap.parse_args()
     if a.cmd == 'manifest': cmd_manifest(a)
+    elif a.cmd == 'survey': cmd_survey(a)
     elif a.cmd == 'check': sys.exit(cmd_check(a))
     else: print(RULES)
 

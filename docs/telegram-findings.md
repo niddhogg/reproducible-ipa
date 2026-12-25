@@ -8,7 +8,7 @@ the shipped code does exactly what our reconstruction says. Only the source ther
 
 | Build | Result | Effort | Main obstacles |
 |---|---|---|---|
-| iPhone 13.5 + Apple Watch | MATCH | moderate | CI paths, an older Xcode for 3 libraries, a third-party prebuilt package in the Watch app |
+| iPhone 13.5 + Apple Watch | MATCH WITH CLOSED LIBRARIES (Google reCAPTCHA) | moderate | CI paths, an older Xcode for 3 libraries, a third-party prebuilt package in the Watch app |
 | Mac 13.3.0, Mac App Store | MATCH, six core files reconstructed, SharedCore's `LC_UUID` differs | much harder | source not on GitHub, a mix of toolchains, random orders, a Swift compiler that varies |
 | Mac 13.3.0, osx.telegram.org | MATCH, the same six files reconstructed, one function from two compiler runs, SharedCore's `LC_UUID` differs | a little more on top | a second build of the same version, its own varying files |
 

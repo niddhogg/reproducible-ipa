@@ -67,12 +67,14 @@ Each is allowed only by a fixed rule; anything else is `NO MATCH` (`reproducible
 | `LC_UUID` | the linker hashes the build path | allowed with a note (fails with `--strict`) |
 | one of two identical GOT slots, in call stubs and in an `adrp`+`ldr` pair in `__text` (64-bit and arm64_32) | the linker picks at random | both slots must bind the same symbol; only the slot number may differ, registers and every other bit are compared; for encrypted pages the manifest holds both outputs |
 | App Intents phrase index `*.lproj/nlu.appintents/nlu.lzfse` | Xcode writes the build time into it | only that one field (FlatBuffer root field 1, its field 1, a Unix time 2020 to 2100) may hold another time; every other byte identical (rule 10; fails with `--strict`) |
-| App Intents metadata `Metadata.appintents/extract.actionsdata` | Xcode writes two Swift collections (a Set and a Dictionary) in random order | only `resolvableInputTypes` compared as a set and `typeSpecificMetadata` as key/value pairs; every other list in order; duplicate JSON keys fail (rule 11; fails with `--strict`) |
+| App Intents metadata `Metadata.appintents/extract.actionsdata` | Xcode writes its Swift Sets and Dictionaries in random order (two builds of one source differ the same way) | only `resolvableInputTypes` and `systemProtocols` compared as sets, and `typeSpecificMetadata`, `systemProtocolMetadata` and `systemProtocolMetadataV2` as key/value pairs; every other list in order; duplicate JSON keys fail; its `version.json` (keys also in random order) compared as parsed JSON (rule 11; fails with `--strict`) |
 | JPEG images inside PDFs of a catalog | actool decodes them with the build machine's JPEG decoder (hardware or software) and stores the pixels losslessly | the rewritten PDF identical but for those image streams; every pixel a possible decoding of the source JPEG from the build tree (rule 13, below; needs `--source-root`; fails with `--strict`) |
 | bitmaps actool rasterizes from such a PDF page (one JPEG image) | the same decoder difference, plus resampling | every pixel within what the source pixels under it can give (rule 14, below; needs `--source-root`; fails with `--strict`) |
 | bitmaps actool rasterizes from vector PDFs (the catalog names them `NAME.pdf`; found without a flag) | the build machine anti-aliases shape edges differently | alpha identical, colours identical but in the anti-aliased rim (rule 15, below; fails with `--strict`) |
 | Siri intent definitions (`*.intentdefinition`) | Xcode writes the build machine's macOS build into `INIntentDefinitionSystemVersion` | every other byte identical, that value a macOS build number (rule 16; a note; fails with `--strict`) |
-| entitlements | Apple drops `get-task-allow`, `beta-reports-active` | everything else identical, in both encodings. A reference build signed for development, or entitlements from a project file, may differ only as the App Store profile makes them: `get-task-allow` dropped, `aps-environment`, `icloud-container-environment`, `appattest-environment` development to production, and another team's id; each named in a note (rule 8; fails with `--strict`) |
+| objects in a rebuilt static library (a proof) | two sources with one basename (`a.cpp`, `a.mm`) become `a-<32 hex>.o`; Xcode 15 takes the suffix from a random id | such an object may match one of yours with the same basename and another 32-hex suffix only if its bytes are identical; named in the proof (rule 17) |
+| the author's signature on a ready-made framework (a proof) | only the owner of the certificate can sign it | the signature itself and the two sizes that include it, only when it is the last load command and ends the file; every byte before it is compared; named in the proof (rule 18) |
+| entitlements | Apple drops `get-task-allow`, `beta-reports-active` | everything else identical, in both encodings. A reference build signed for development, or entitlements from a project file, may differ only as the App Store profile makes them: `get-task-allow` dropped, `aps-environment`, `icloud-container-environment`, `appattest-environment` development to production, for iPhone and Watch the file's `com.apple.security.*` keys but `application-groups` dropped as Xcode does (Mac sandbox keys in a file shared with a Catalyst build), and another team's id; each named in a note (rule 8; fails with `--strict`) |
 | the DRM files in `SC_Info/`, the signature files in `_CodeSignature/`, the Mac App Store receipt, `embedded.mobileprovision`, `embedded.provisionprofile` | DRM, signing | not compared, by exact file name (rule 7); an executable is never skipped, and any other file in those folders is compared |
 
 **Asset catalogs (rule 6).** An asset catalog is a BOM file of tables: the renditions (every image, PDF, color and data
@@ -228,6 +230,15 @@ It does not prove:
 - **that images actool derives from PDFs are pixel-exact** (rules 13, 14, 15): inside the slack (luma 2/255, chroma
   between neighbouring samples, the anti-aliased rim of vector shapes) a low-amplitude watermark or hidden bit channel
   would pass; content a person can see would not.
+
+## Prebuilt code
+
+A rebuild copies whatever machine code the build takes ready-made, so the tool asks for that code to be accounted for
+separately: the survey lists it (by sha256, with the link maps saying what went into the app), and each piece needs a
+proof that it was rebuilt from its own source (written by the tool when a rebuild matched) or a record that it is closed
+code, byte for byte the vendor's official release. Proofs are [in-toto](https://in-toto.io) statements about a sha256; a
+proof lists the prebuilt code inside that library in turn, so the check walks the whole tree. Results, trust and signed
+manifests: [prebuilt-code.md](prebuilt-code.md).
 
 ## Prior work
 
