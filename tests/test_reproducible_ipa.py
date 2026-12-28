@@ -583,6 +583,60 @@ class Check(unittest.TestCase):
         copy = self.model_app('copy', self.store(executable()), b'order 2', b'order 2', kit_mom=b'another model')
         self.assertRefused(copy, 'V 1.omo: differs', reference=manifest)
 
+    # rule 20: a compiled nib whose outlet collections ibtool wrote in another order
+
+    @staticmethod
+    def nib(order=('a', 'b', 'c'), members=(1, 2), outlet='x', fallback=0, spare=False, end=b'LNE\0', same_name=False):
+        """A NIBArchive: a root, two views, outlet collections in this order, one plain outlet."""
+        def num(n):
+            out = b''
+            while True:
+                b, n = n & 0x7f, n >> 7
+                if not n: return out + bytes([b | 0x80])
+                out += bytes([b])
+        classes = [(b'NSObject\0', ()), (b'UIView\0', ()), (b'NSArray\0', ()), (b'NSString\0', ()), (tool.NIB_COLLECTION, ()),
+                   (b'UIRuntimeOutletConnection\0', ()), (b'MyView\0', (fallback,))]
+        objs = [(0, [('UINibObjectsKey', 10, 3), ('UINibConnectionsKey', 10, 4)]), (1, [('tag', 0, b'\1')]), (6, [('tag', 0, b'\2')]),
+                (2, [('NSInlinedValue', 5, b''), ('UINibEncoderEmptyKey', 10, 1), ('UINibEncoderEmptyKey', 10, 2)]), (2, [])]
+        conns = []
+        for n in order:
+            i = len(objs); conns.append(i); text = b'a' if same_name else n.encode()
+            objs += [(4, [('UILabel', 10, i + 1), ('UISource', 10, 1), ('UIDestination', 10, i + 2)]), (3, [('NS.bytes', 8, text)]),
+                     (2, [('NSInlinedValue', 5, b'')] + [('UINibEncoderEmptyKey', 10, m) for m in members])]
+        i = len(objs); conns.append(i)
+        objs += [(5, [('UILabel', 10, i + 1), ('UISource', 10, 1), ('UIDestination', 10, 2)]), (3, [('NS.bytes', 8, outlet.encode())])]
+        objs[4] = (2, [('NSInlinedValue', 5, b'')] + [('UINibEncoderEmptyKey', 10, c) for c in conns])
+        if spare: objs.append((3, [('NS.bytes', 8, b'hidden')]))
+        keys = sorted({k for _, fs in objs for k, _, _ in fs}); o = v = b''; nv = 0
+        for c, fs in objs:
+            o += num(c) + num(nv) + num(len(fs)); nv += len(fs)
+            for k, t, b in fs:
+                v += num(keys.index(k)) + bytes([t]) + (struct.pack('<I', b) if t == 10 else num(len(b)) + b if t == 8 else b)
+        ks = b''.join(num(len(k)) + k.encode() for k in keys)
+        cs = b''.join(num(len(n)) + num(len(x)) + struct.pack(f'<{len(x)}I', *x) + n for n, x in classes)
+        at = [50, 50 + len(o), 50 + len(o) + len(ks), 50 + len(o) + len(ks) + len(v)]
+        return b'NIBArchive' + struct.pack('<10I', 1, 10, len(objs), at[0], len(keys), at[1], nv, at[2], len(classes), at[3]) + o + ks + v + cs + end
+
+    def nib_reference(self):
+        m = os.path.join(self.tmp, 'nib.json')
+        self.run_tool('manifest', self.app('nib', signed(executable()), **{'V.nib': self.nib()}), '-o', m)
+        return m
+
+    def test_nib_with_outlet_collections_in_another_order(self):
+        manifest = self.nib_reference()
+        copy = self.app('copy', self.store(executable()), **{'V.nib': self.nib(order=('c', 'a', 'b'))})
+        self.assertIn('rule 20', self.assertMatch(copy, reference=manifest))
+        self.assertRefused(copy, 'rule 20, --strict', '--strict', reference=manifest)
+
+    def test_nib_changed(self):
+        manifest = self.nib_reference()
+        for i, data in enumerate((self.nib(order=('a', 'b', 'd')), self.nib(order=('a', 'b')),      # another or a missing property
+                                  self.nib(order=('b', 'a', 'c'), members=(2, 1)),                  # members in another order
+                                  self.nib(outlet='y'), self.nib(fallback=1), self.nib(end=b'LNE\1'),
+                                  self.nib(spare=True), self.nib(same_name=True), self.nib()[:-4], self.nib() + b'more')):
+            copy = self.app(f'copy{i}', self.store(executable()), **{'V.nib': data})
+            self.assertRefused(copy, 'V.nib: differs beyond rule 20', reference=manifest)
+
     # the developer's own .ipa (e.g. attached to a GitHub release): signed by the developer, not encrypted, not Apple's word
 
     def test_developers_own_copy(self):
@@ -2230,6 +2284,21 @@ class Prebuilt(unittest.TestCase):
         out_ = self.survey('--build', os.path.join(dd, 'Build')); s = json.load(open(out_))
         self.assertEqual(sorted(os.path.basename(u['path']) for u in s['unknown']), ['Gone', 'Vendor'])
         code, out = self.check(self.manifest(out_)); self.assertEqual(code, 3, out); self.assertIn('nothing shows that this build made it', out)
+
+    def test_a_ready_made_framework_signed_again_by_the_build(self):
+        # Flutter's build step copies the ready-made engine next to the products and signs the copy
+        ios = struct.pack('<6I', 0x32, 24, 2, 17 << 16, 27 << 16, 0)                              # LC_BUILD_VERSION
+        def dylib(**k): b = executable(extra=ios, **k); return b[:12] + struct.pack('<I', 6) + b[16:]
+        self.put('engine/Flutter.xcframework/ios-arm64/Flutter.framework/Flutter', dylib(unsigned=True))
+        rel = 'Build/Products/Release-iphoneos/Flutter.framework/Flutter'
+        for i, (code, known) in enumerate(((dylib(), True), (dylib(plain=b'evil'), False), (dylib(hidden=b'evil'), False))):
+            dd = os.path.join(self.tmp, f'DD{i}')
+            self.linkmap(self.put(rel, signed(code, entitlements=b'<plist>the builder</plist>'), root=dd))
+            out_ = self.survey('--build', os.path.join(dd, 'Build')); s = json.load(open(out_))
+            self.assertEqual([i['linked'] for i in s['items'] if i['name'] == 'Flutter'], [known])
+            self.assertEqual(len(s['unknown']), 0 if known else 1)
+            code, out = self.check(self.manifest(out_)); self.assertEqual(code, 3, out)        # known or not, nobody rebuilt it yet
+            self.assertIn('Flutter', out)
 
     def test_a_framework_another_step_of_the_build_made(self):
         # gomobile writes an .xcframework into the build's output, Xcode copies it next to its products

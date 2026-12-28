@@ -152,6 +152,12 @@ RULES = """Allowed differences (each checked, nothing else is):
      byte, one the reference build itself made of the same model: a file of the same name in the same-named .momd elsewhere
      in the reference build, where the plain model beside it (VERSION.mom) is byte for byte the same as here. No content
      is interpreted. A note; fails with --strict.
+ 20. Compiled interface files (*.nib, the NIBArchive form): ibtool writes the outlet collections of a nib in an order that
+     changes from run to run, and numbers the objects after it. Both files are read whole and compared as graphs: the same
+     objects, classes, keys, values and references, every list in the same order; only the connections of class
+     UIRuntimeOutletCollectionConnection may have changed places with each other, each filling another property (no two with
+     the same source and name), and the members of each collection keep their order. A file with any byte that this
+     reading does not cover, or an object nothing refers to, is compared exactly. A note; fails with --strict.
 Every executable must carry Apple's App Store signature, or, in a copy the developer signed (a Mac app from their site,
 Developer ID; their own .ipa before upload, iPhone Distribution), the developer's: then nothing may be encrypted, every
 page is compared byte for byte, and the result names the team (--team requires one). Checked in pure Python on any OS (chain to the pinned Apple Root
@@ -3968,6 +3974,121 @@ def survey_b64(items, data, root, rel, pins, p):
             if o: it['origin'] = o
 
 
+NIB_MAGIC = b'NIBArchive'
+NIB_COLLECTION = b'UIRuntimeOutletCollectionConnection\0'
+
+
+def nib_read(d):
+    """(head and end mark, objects, keys, values, classes) of a NIBArchive, every byte in one of them; ValueError otherwise.
+    objects: (class, first value, count); values: (key, type, data); classes: (name, the classes that stand in for it)."""
+    if d[:10] != NIB_MAGIC or len(d) < 50: raise ValueError('not a NIBArchive')
+    head = struct.unpack_from('<10I', d, 10); no, oo, nk, ko, nv, vo, nc, co = head[2:]
+
+    def num(i):                                        # 7 bits a byte, the last byte marked by its high bit
+        n = sh = 0
+        while True:
+            if i >= len(d) or sh > 28: raise ValueError('a damaged number')
+            b = d[i]; i += 1; n |= (b & 0x7f) << sh; sh += 7
+            if b & 0x80:
+                if sh > 7 and not b & 0x7f: raise ValueError('a number written longer than needed')
+                return n, i
+
+    def take(i, n):
+        if i + n > len(d): raise ValueError('cut short')
+        return d[i:i + n], i + n
+    if oo != 50: raise ValueError('bytes between the parts')
+    objs, i = [], oo
+    for _ in range(no):
+        c, i = num(i); f, i = num(i); n, i = num(i)
+        if c >= nc or f + n > nv: raise ValueError('an object out of range')
+        objs.append((c, f, n))
+    if i != ko: raise ValueError('bytes between the parts')
+    keys = []
+    for _ in range(nk):
+        n, i = num(i); b, i = take(i, n); keys.append(b)
+    if i != vo: raise ValueError('bytes between the parts')
+    vals = []
+    for _ in range(nv):
+        k, i = num(i); t, i = take(i, 1); t = t[0]
+        if k >= nk: raise ValueError('a key out of range')
+        if t in (4, 5, 9): b = b''                     # true, false, nil
+        elif t == 8: n, i = num(i); b, i = take(i, n)
+        elif t in (0, 1, 2, 3, 6, 7, 10): b, i = take(i, {0: 1, 1: 2, 2: 4, 3: 8, 6: 4, 7: 8, 10: 4}[t])
+        else: raise ValueError('an unknown kind of value')
+        if t == 10:
+            b = struct.unpack('<I', b)[0]
+            if b >= no: raise ValueError('a reference out of range')
+        vals.append((k, t, b))
+    if i != co: raise ValueError('bytes between the parts')
+    classes = []
+    for _ in range(nc):
+        n, i = num(i); m, i = num(i); x, i = take(i, 4 * m); b, i = take(i, n)
+        x = struct.unpack(f'<{m}I', x)                 # the classes to use when the app has no class of this name
+        if any(y >= nc for y in x): raise ValueError('a class out of range')
+        classes.append((b, x))
+    if len(set(keys)) != nk or len(set(classes)) != nc: raise ValueError('a name twice')
+    if {k for k, _, _ in vals} != set(range(nk)) or {c for c, _, _ in objs} | {y for _, x in classes for y in x} != set(range(nc)): raise ValueError('a name nothing uses')
+    if sorted(x for _, f, n in objs for x in range(f, f + n)) != list(range(nv)): raise ValueError('a value shared or used by nothing')
+    return struct.pack('<2I', *head[:2]) + d[i:], objs, keys, vals, classes     # ibtool ends the file with a short mark
+
+
+def nib_sha(d):
+    """sha256 of a compiled nib with its objects numbered in a fixed order and its outlet collections sorted by the object
+    and property they fill (rule 20). None if the file is not such a nib or does not fit the rule: compared exactly then."""
+    try: head, objs, keys, vals, classes = nib_read(d)
+    except (ValueError, struct.error, IndexError): return None
+
+    def fields(o): return [(keys[k], t, b) for k, t, b in vals[objs[o][1]:objs[o][1] + objs[o][2]]]
+
+    def refs(o, name):
+        r_ = [b for k, t, b in fields(o) if k == name and t == 10]
+        return r_[0] if len(r_) == 1 else None
+
+    if not objs: return None
+    conns = refs(0, b'UINibConnectionsKey')
+    if conns is None or [k for k, t, _ in fields(conns)][:1] != [b'NSInlinedValue'] \
+            or any(k != b'UINibEncoderEmptyKey' or t != 10 for k, t, _ in fields(conns)[1:]): return None
+    order, number = [], {}
+
+    def walk(o):                                       # depth first, references in the order they are written
+        todo = [o]
+        while todo:
+            x = todo.pop()
+            if x in number: continue
+            number[x] = len(order); order.append(x)
+            if x != conns: todo += [b for _, t, b in reversed(fields(x)) if t == 10]
+    walk(0)
+    members = [b for _, _, b in fields(conns)[1:]]
+    if len(set(members)) != len(members) or any(m in number for m in members): return None
+    fixed = [m for m in members if classes[objs[m][0]][0] != NIB_COLLECTION]
+    kept = set(fixed)
+    for m in fixed: walk(m)
+    moved = {}
+    for m in members:
+        if classes[objs[m][0]][0] != NIB_COLLECTION: continue
+        src, label = refs(m, b'UISource'), refs(m, b'UILabel')
+        if src not in number or label is None: return None
+        text = [b for k, t, b in fields(label) if k == b'NS.bytes' and t == 8]
+        if len(text) != 1 or (number[src], text[0]) in moved: return None
+        moved[(number[src], text[0])] = m
+    if not moved: return None
+    last = [moved[k] for k in sorted(moved)]
+    for m in last: walk(m)
+    it = iter(last); arranged = [m if m in kept else next(it) for m in members]     # collections change places only with each other
+    if len(order) != len(objs): return None            # an object nothing refers to
+    h = hashlib.sha256(b'reproducible-ipa nib 1')
+
+    def put(b): h.update(struct.pack('<I', len(b)) + b)
+    put(head)
+    for o in order:
+        name, instead = classes[objs[o][0]]; put(name); h.update(struct.pack('<I', len(instead)))
+        for y in instead: put(classes[y][0]); h.update(struct.pack('<I', len(classes[y][1])))
+        fs = fields(o) if o != conns else fields(o)[:1] + [(b'UINibEncoderEmptyKey', 10, m) for m in arranged]
+        h.update(struct.pack('<I', len(fs)))
+        for k, t, b in fs: put(k); put(bytes([t])); put(struct.pack('<I', number[b]) if t == 10 else b)
+    return h.hexdigest()
+
+
 def package_folders(builds, inputs):
     """Xcode's SourcePackages folder of each build folder (inside it, beside it or above it) that the inputs leave out.
     Ready-made libraries of Swift packages (binary targets) lie in its artifacts/; Xcode copies them next to the products,
@@ -4011,6 +4132,22 @@ def made_elsewhere(want, builds):
                 except OSError: continue
                 if (n, h) in want: found.add((n, h))
     return found
+
+
+def signed_again(path, h, items, where):
+    """The input this framework binary is a copy of, only signed again (Flutter's build step signs the engine it copies), or
+    None: the same file name, and every byte the same but the code signature and the two sizes that follow from it."""
+    try: mine = unsigned_view(open(path, 'rb').read()) if h else None
+    except OSError: return None
+    if mine is None: return None
+    found = []
+    for k, it in items.items():
+        p = where.get(k)
+        if it['kind'] != 'dylib' or not p or os.path.basename(p) != os.path.basename(path): continue
+        try:
+            if unsigned_view(open(p, 'rb').read()) == mine: found.append(k)
+        except OSError: continue
+    return min(found, key=lambda k: (not items[k]['linked'], k)) if found else None
 
 
 def survey(inputs, linkmaps=(), builds=(), for_mac=False, outputs=(), link_logs=()):
@@ -4201,6 +4338,8 @@ def survey(inputs, linkmaps=(), builds=(), for_mac=False, outputs=(), link_logs=
         other = made_elsewhere({(os.path.basename(p), h) for p, h in products}, builds)
         for p, h in products:
             if (os.path.basename(p), h) in other: continue
+            same = signed_again(p, h, items, where)
+            if same: items[same]['linked'] = True; seen[p] = 'prebuilt'; named[p] = same; continue
             seen[p] = 'unknown'; unknown.append(dict(path=p, why=NOT_BUILT, **({'sha256': h} if h else {})))
     # which members of a prebuilt archive went in, where the map says so (a real -map does; a list of the files given
     # to the linker names only the archive, so then the whole archive counts as linked)
@@ -5544,6 +5683,9 @@ def build_manifest(path, source='', entitlements=None, team=None, private_keys=N
             if rel.endswith('.intentdefinition'):
                 k = intent_masked(data)
                 if k: e['intent'] = k[0]
+            if data[:10] == NIB_MAGIC:
+                k = nib_sha(data)
+                if k: e['nib'] = k
             files[rel] = e
         for rel, e in files.items():                   # app icons actool rendered from the catalog next to them
             cat = files.get(catalog_next_to(rel), {})
@@ -5846,6 +5988,11 @@ def cmd_check(a):
                 if a.strict: failures.append(f'{rel}: built on macOS {k[1]}, the reference elsewhere (rule 16, --strict)'); continue
                 notes.append(f'{rel}: differs only in the build machine\'s macOS ({k[1]}), INIntentDefinitionSystemVersion (rule 16)')
                 continue
+            if 'nib' in ref:                           # rule 20
+                same_nib = nib_sha(data) == ref['nib']
+                if same_nib and not a.strict:
+                    notes.append(f'{rel}: the same interface, its outlet collections written in another order (rule 20)'); continue
+                failures.append(f'{rel}: differs' + (' (rule 20, --strict)' if same_nib else ' beyond rule 20')); continue
             twin = same_model_elsewhere(rel, sha(data), ours)     # rule 19
             if twin and not a.strict:
                 notes.append(f'{rel}: a compiled data model Xcode writes in a varying order: byte for byte the one this build made '

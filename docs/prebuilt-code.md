@@ -37,7 +37,8 @@ Vision Pro (simulator code, Mac tools and debug symbols are skipped). The link m
 app. A file the linker loaded from anywhere else (not the inputs, not the build's own output, not Xcode) is reported as
 of unknown origin. Xcode copies the ready-made libraries of Swift packages next to its own products, so the survey also
 reads the `SourcePackages` folder beside the build when you leave it out, and a framework linked from the products
-folder that no link map and no object list of this build accounts for is reported as of unknown origin too. Without link
+folder that no link map and no object list of this build accounts for is reported as of unknown origin too. A copy
+that differs from a surveyed file only in its code signature (Flutter signs the engine it copies) counts as that file. Without link
 maps nobody knows what was linked, so every static library found counts. A WASM module always counts: it can be embedded
 in other code as bytes, which no link map shows. The tool finds modules in programs, in resource packs and written as
 base64 in JavaScript, and each one needs its own proof. `reproducible-ipa wasm-scan APP-OR-FOLDER` lists them all; the
