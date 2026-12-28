@@ -13,4 +13,4 @@ to the build before the control.
 
 Script: `13.5/control.sh` in [reproducible-telegram-ios](https://github.com/niddhogg/reproducible-telegram-ios) (run `build.sh` once first; the control
 rebuild takes a few minutes from Bazel's cache). Run on 2026-12-10,
-before the tool also asked for prebuilt code; today it reports the same difference, and `INCOMPLETE` until that code is surveyed.
+before the tool also asked for prebuilt code; today it reports the same difference and `NO MATCH`, and adds that prebuilt code was not surveyed.

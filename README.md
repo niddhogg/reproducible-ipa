@@ -153,10 +153,9 @@ One command, always: no flags to know about images or signing. `--strict` is the
   too, at every depth; otherwise the result is `INCOMPLETE` and lists them, or `MATCH WITH CLOSED LIBRARIES` when the only
   ones left are closed code, each checked to be the vendor's official release. A closed library never gives a plain
   `MATCH`, and the tool does not check whether closed code runs in a sandbox. How: [docs/prebuilt-code.md](docs/prebuilt-code.md).
-  This holds for a mismatch too: `NO MATCH` is given only when every library is accounted for. Before that the result is
-  `INCOMPLETE`, with the differences found so far listed next to the libraries still to rebuild.
-- **Exit code:** 0 `MATCH`, 4 `MATCH WITH CLOSED LIBRARIES`, 3 `INCOMPLETE` (nothing differs so far), 1 `NO MATCH` or
-  `INCOMPLETE` with differences, 2 the check could not be made.
+  A difference is final without them: the result is `NO MATCH`, and the libraries still to rebuild are listed below it, because
+  none of them can make this build equal to the app.
+- **Exit code:** 0 `MATCH`, 4 `MATCH WITH CLOSED LIBRARIES`, 3 `INCOMPLETE`, 1 `NO MATCH`, 2 the check could not be made.
 
 **Getting the App Store copy is up to you; a check only reads files and never talks to Apple.** Ways we know:
 - On an Apple Silicon Mac, install the iPhone app from the Mac App Store ("iPhone & iPad Apps") and give

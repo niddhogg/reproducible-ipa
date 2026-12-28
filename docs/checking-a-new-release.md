@@ -42,8 +42,8 @@ cause, do not explain it away.
   signed `.ipa` are all recognised. The result names the team of a copy the developer signed (Developer ID, or their own
   `.ipa`); `--team TEAMID` makes the check require that team. For Mac apps, also
   `crosscheck.sh COPY BUILD` for a second opinion that uses Apple's tools only.
-- `MATCH`: done. `MATCH WITH CLOSED LIBRARIES`: done, name the closed libraries in the result. `INCOMPLETE`: no
-  result yet, whether or not something differs; rebuild the prebuilt code it lists. `NO MATCH`: every line names a file and why. Typical causes, in the order to try: a different path or
+- `MATCH`: done. `MATCH WITH CLOSED LIBRARIES`: done, name the closed libraries in the result. `INCOMPLETE`: nothing
+  differs so far; rebuild the prebuilt code it lists. `NO MATCH`: every line names a file and why. Typical causes, in the order to try: a different path or
   Xcode, a library built by another toolchain, a compiler that is not deterministic for one file (recompile it; compare
   functions, not only sizes), or a real difference between the source and the shipped app.
 

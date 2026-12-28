@@ -24,11 +24,9 @@ Results
   MATCH                        the app's code matches, and every prebuilt library inside was rebuilt from source
   MATCH WITH CLOSED LIBRARIES  not a plain MATCH: some libraries are closed code, each the vendor's official release. The
                                tool does not check whether closed code runs in a sandbox: count it as having the app's rights
-  INCOMPLETE                   no result yet: some prebuilt code is not accounted for (listed). If the app's own code
-                               already differs, the differences are listed too, and the exit code is 1
-  NO MATCH                     the app differs, and all prebuilt code inside is accounted for (a library the build took
-                               from our own rebuild from source counts, by the proof that names that file as ours; such a
-                               proof never makes a MATCH)
+  INCOMPLETE                   nothing differs so far, but some prebuilt code is not accounted for (listed)
+  NO MATCH                     the app differs. Prebuilt code not accounted for is listed too, but it cannot change this:
+                               no library still to rebuild makes this build equal to the app
 With your own build as the reference, only proofs you made yourself count; with a published manifest, the proofs in it.
 
 Where to get the App Store copy: the tool only reads files and never talks to Apple; getting the copy is up to you
@@ -36,8 +34,7 @@ Where to get the App Store copy: the tool only reads files and never talks to Ap
 third-party downloader of the .ipa, with the Watch app inside).
 
 Every difference the App Store makes is allowed only by a fixed rule (see RULES below); anything else is NO MATCH.
-Exit code: 0 MATCH, 4 MATCH WITH CLOSED LIBRARIES, 3 INCOMPLETE (nothing differs so far), 1 NO MATCH or INCOMPLETE with
-differences, 2 the check could not be made.
+Exit code: 0 MATCH, 4 MATCH WITH CLOSED LIBRARIES, 3 INCOMPLETE, 1 NO MATCH, 2 the check could not be made.
 Python 3.8+, standard library only. Read-only on the inputs (it writes only proofs, to ~/.reproducible-ipa). A check never
 goes online, unless you ask for a signature (--signed-by). A proof made with --replay-tool or --replay-crate does: it
 fetches the published checksum of each tool, then runs that tool in a macOS sandbox without network.
@@ -4001,6 +3998,7 @@ def survey(inputs, linkmaps=(), builds=(), for_mac=False, outputs=(), link_logs=
                 if kind in ('dylib', 'executable', 'bundle'):
                     it['text'] = text_hashes(data); u = slice_uuids(data)
                     if u: it['uuid'] = u
+                    it['slice'] = {a: sha(b) for a, b in code_slices(data).items()}
                 if kind in ('static', 'object'): it['members'] = len(member_hashes(data))
                 rc = RUSTC_PATH.search(data)
                 if rc: it['rustc'] = rc.group(1).decode()
@@ -4928,23 +4926,36 @@ def load_trust(path):
     return out
 
 
-def print_missing(extra):
+def print_missing(extra, indent='  '):
     """The prebuilt code still to rebuild, alike lines once with a count."""
     shown = {}
     for pth, why, _, o in extra:                   # alike lines once, with a count
         k = (why, origin_text(o)); shown.setdefault(k, []).append(pth)
     for (why, hint), paths in shown.items():
         head = paths[0] if len(paths) == 1 else f'{len(paths)} files ({", ".join(paths[:3])}{", ..." if len(paths) > 3 else ""})'
-        print(esc(f'  - {head}: {why}' + (f' (source hint: {hint})' if hint else '')))
+        print(esc(f'{indent}- {head}: {why}' + (f' (source hint: {hint})' if hint else '')))
+
+
+def same_slices(a, b, files):
+    """True if, for every place in the app where item b is embedded, item a is embedded there too and the two files hold the
+    same slice, byte for byte, for every architecture of the app's file: the same library shipped twice, once with one more
+    architecture the app does not have (Sentry-Dynamic and Sentry-Dynamic-WithARM64e)."""
+    used = [str(u) for u in b.get('used_by') or []]
+    if a['sha256'] == b['sha256'] or not used or not all(u.startswith('embedded as ') and u in (a.get('used_by') or []) for u in used): return False
+    sa, sb = a.get('slice') or {}, b.get('slice') or {}
+    for u in used:
+        e = files.get(u[12:]); archs = list(e.get('slices') or []) if isinstance(e, dict) else []
+        if not archs or not all(sa.get(x) and sa.get(x) == sb.get(x) for x in archs): return False
+    return True
 
 
 def prebuilt_report(man, own, trust=None):
     """(verdict, lines, extra, trusted): verdict MATCH, CLOSED, INCOMPLETE, PROVEN-DIFFERS or ACCOUNTED for the prebuilt
     code of an app whose own code matched. PROVEN-DIFFERS: every piece not accounted for is a rebuild of their file that does
-    not match it, each with its own surveyed, compared, accounted proof (extra lists them): NO MATCH if the app differs,
-    INCOMPLETE if not. ACCOUNTED: every piece is accounted for, but some only by our own rebuild from source, which the
-    build used instead of the developer's file (extra lists them): enough for NO MATCH, never for MATCH. own: the reference is the user's own build, so only the user's own store counts (others' proofs are
-    shown). trust: {sha256: why} from the checker's --trust policy."""
+    not match it, each with its own surveyed, compared, accounted proof (extra lists them). ACCOUNTED: every piece is
+    accounted for, but some only by our own rebuild from source, which the build used instead of the developer's file (extra
+    lists them): never enough for a MATCH. own: the reference is the user's own build, so only the user's own store counts
+    (others' proofs are shown). trust: {sha256: why} from the checker's --trust policy."""
     lines, trust, g_at = [], trust or {}, {}
     pb = man.get('prebuilt')
     if pb is None:
@@ -4979,6 +4990,16 @@ def prebuilt_report(man, own, trust=None):
             lines.append(f'  {it.get("name")} ({it["paths"][0]}): the same code, but another file than the one in the app: not counted'); continue
         if it['sha256'] in seen: skip.add(id(it))
         seen.add(it['sha256'])
+    left = [it for it in pb['items'] if it.get('used_by') and id(it) not in skip]
+    twins = [it for it in left if any(same_slices(a, it, man.get('files') or {}) or same_slices(it, a, man.get('files') or {}) for a in left)]
+    if twins:                                          # the one with a proof stands for the others, or else the linked one
+        rank = {id(it): (resolve(it['sha256'], pool, it.get('name'), origin=it.get('origin'), ours=ours)[0] != 'rebuilt',
+                         not it.get('linked')) for it in twins}
+        for it in sorted(twins, key=lambda x: rank[id(x)], reverse=True):
+            a = next((a for a in twins if id(a) not in skip and rank[id(a)] <= rank[id(it)] and same_slices(a, it, man.get('files') or {})), None)
+            if a is not None:
+                skip.add(id(it))
+                lines.append(f'  {it.get("name")} ({it["paths"][0]}): the slice in the app is byte for byte that of {a.get("name")}: counted once')
     for it in pb['items']:
         if not it.get('used_by') or id(it) in skip: continue
         n += 1
@@ -5048,11 +5069,11 @@ def prebuilt_report(man, own, trust=None):
     missing = [(pth, f'not rebuilt; trusted by your policy: {trust[h]}' if h in trust else why, h, o) for pth, why, h, o in missing]
     for pth, why in trusted: lines.append(f'  TRUSTED by your policy, not rebuilt: {pth} ({why})')
     # every piece left is a rebuild of their file that does not match it, each with a surveyed, accounted proof: checked, and
-    # found to differ. With an app that differs that is NO MATCH; it never makes a MATCH (cmd_check: INCOMPLETE then)
+    # found to differ. It never makes a MATCH (cmd_check: INCOMPLETE then)
     if missing and proven and not trusted: return 'PROVEN-DIFFERS', lines, missing, trusted
     if missing: return 'INCOMPLETE', lines, missing, trusted
     # accounted for by our own rebuild from source, not by their file: no MATCH can rest on that (the app build did not use
-    # the developer's file), but a difference in the app is then final
+    # the developer's file)
     if differs: return 'ACCOUNTED', lines, differs, trusted
     return ('CLOSED' if closed else 'MATCH'), lines, closed, trusted
 
@@ -5807,28 +5828,25 @@ def cmd_check(a):
     if rights: print('Entitlements (what each executable may do):'); print('\n'.join(map(esc, rights)))
     if notes: print('Notes:'); [print('  ' + esc(n)) for n in notes]
     own = bool(man.get('_own'))
-    # The libraries are checked before ANY verdict, a mismatch too: NO MATCH next to a library nobody rebuilt is not final.
+    # A difference is final: no library still to rebuild can make this build equal to the app. What is not accounted for is
+    # listed below it. Without a difference the libraries decide: no MATCH before every one is accounted for.
     verdict, plines, extra, trusted = prebuilt_report(man, own, load_trust(getattr(a, 'trust', None)))
     if failures:
         print('Prebuilt code (machine code the build took ready-made' + (', counted only from your own proofs' if own else '') + '):')
         print('\n'.join(map(esc, plines)))
-        if verdict == 'INCOMPLETE':
-            print('\n' + f'INCOMPLETE: no final result yet. The app differs from the reference build ({len(failures)} difference(s), marked !),')
-            if 'prebuilt' not in man:
-                print('            and nothing is known about prebuilt code in this build: it was not surveyed.')
-            else:
-                print(f'            and {len(extra)} piece(s) of prebuilt code are not accounted for (marked -):')
-                print_missing(extra)
-            [print('  ! ' + esc(f)) for f in failures]
-        else:
-            print('\nNO MATCH'); [print('  - ' + esc(f)) for f in failures]
-            if verdict == 'PROVEN-DIFFERS':
-                print(esc(f'  Prebuilt code: all accounted for but {len(extra)} piece(s) rebuilt from source that do not match the '
-                          f'developer\'s file, each by its own proof:'))
-                print_missing(extra)
-            if verdict == 'ACCOUNTED':
-                print(esc(f'  Prebuilt code: all accounted for; {len(extra)} piece(s) only by our own rebuild from source, which the '
-                          f'app build used instead of the developer\'s file (see above).'))
+        print('\nNO MATCH'); [print('  - ' + esc(f)) for f in failures]
+        if verdict == 'INCOMPLETE' and 'prebuilt' not in man:
+            print('  Prebuilt code: not surveyed, so nothing is known about it. It cannot turn this result into a match.')
+        elif verdict == 'INCOMPLETE':
+            print(f'  Prebuilt code: {len(extra)} piece(s) not accounted for. They cannot turn this result into a match:')
+            print_missing(extra, '    ')
+        elif verdict == 'PROVEN-DIFFERS':
+            print(esc(f'  Prebuilt code: all accounted for but {len(extra)} piece(s) rebuilt from source that do not match the '
+                      f'developer\'s file, each by its own proof:'))
+            print_missing(extra, '    ')
+        elif verdict == 'ACCOUNTED':
+            print(esc(f'  Prebuilt code: all accounted for; {len(extra)} piece(s) only by our own rebuild from source, which the '
+                      f'app build used instead of the developer\'s file (see above).'))
         rec = man.get('recovered_inputs') or []
         if rec:
             print(esc(f'  The reference build took {len(rec)} input(s) from their own build (its file or log), not from the source:'))

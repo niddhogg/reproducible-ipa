@@ -12,8 +12,8 @@ its source and matched too. When that is not (yet) so, the tool says what is mis
 |---|---|---|
 | `MATCH` | 0 | the app's code matches, and every prebuilt library inside was rebuilt from source and matches |
 | `MATCH WITH CLOSED LIBRARIES` | 4 | not a plain `MATCH`: the app's code matches, but some libraries are closed code, each byte for byte the vendor's official release |
-| `INCOMPLETE` | 3 (1 if something already differs) | no result yet: some prebuilt code is not accounted for; the tool lists it, with where its source probably is, and any differences found so far |
-| `NO MATCH` | 1 | the app differs, and all prebuilt code inside is accounted for. Here a library also counts when it was rebuilt and shown to differ, or when the build took your own rebuild of it instead of the developer's file; neither can ever be part of a `MATCH` |
+| `INCOMPLETE` | 3 | nothing differs so far, but some prebuilt code is not accounted for; the tool lists it, with where its source probably is |
+| `NO MATCH` | 1 | the app differs. Prebuilt code not accounted for is listed too, but it cannot change the result: no library still to rebuild makes this build equal to the app |
 
 Closed code is not bad in itself (a payment or identity-check SDK, say); it just cannot be rebuilt. The tool checks that it
 is exactly the vendor's public release, so it was not changed for this one app, and names it. It never gives a plain `MATCH`
@@ -63,6 +63,10 @@ hand.
 `--prebuilt` is the survey of the library's own build (with `--outputs YOUR-libfoo.a`, which tells it what went into the
 library). Without it the library counts as rebuilt, but whatever prebuilt code is inside it stays unknown, so apps using it
 stay `INCOMPLETE`. Nesting works the same at every depth: a library is accounted for only when everything inside it is.
+
+**The same library shipped twice.** Some packages hold one file for `arm64` and another for `arm64` and `arm64e`. When the
+part the app has is byte for byte the same in both, it is one library and needs one proof. A single other byte makes it another
+library.
 
 **When only a part of a library is linked.** Your rebuild may differ from the developer's archive in objects the linker never
 took. With the linker's map the proof can show that every object that did go in matches, byte for byte. The whole archive

@@ -808,19 +808,20 @@ class Prebuilt(unittest.TestCase):
         code, out = self.check(m)
         self.assertEqual(code, 3, out); self.assertIn('NOT SURVEYED', out); self.assertNotIn('\nMATCH', out)
 
-    def test_no_final_no_match_before_the_libraries_are_rebuilt(self):
-        # a difference in the app is no reason to skip its libraries: until they are rebuilt there is no verdict at all
+    def test_a_difference_is_no_match_and_names_the_libraries_not_rebuilt(self):
+        # a library still to rebuild cannot make the build equal to the app; it is named all the same
         self.linkmap(self.lib); sv = self.survey()
         self._copy = self.c.app('copy', signed(executable(), self.c.certificates))
         with open(os.path.join(self._copy, 'extra.txt'), 'w') as f: f.write('not in the build')
         code, out = self.check(self.manifest(sv))
-        self.assertEqual(code, 1, out); self.assertIn('\nINCOMPLETE: ', out); self.assertNotIn('\nNO MATCH', out)
-        self.assertRegex(out, r'(?m)^  - .*Foo.*not rebuilt'); self.assertRegex(out, r'(?m)^  ! extra\.txt')
+        self.assertEqual(code, 1, out); self.assertIn('\nNO MATCH', out); self.assertNotIn('\nINCOMPLETE', out)
+        self.assertRegex(out, r'(?m)^    - .*Foo.*not rebuilt'); self.assertRegex(out, r'(?m)^  - extra\.txt'); self.assertIn('1 piece(s) not accounted for', out)
         m = os.path.join(self.tmp, 'unsurveyed.json'); self.run_tool('manifest', self.build, '-o', m, survey=False)
         code, out = self.check(m)
-        self.assertEqual(code, 1, out); self.assertIn('\nINCOMPLETE: ', out); self.assertNotIn('\nNO MATCH', out)
+        self.assertEqual(code, 1, out); self.assertIn('\nNO MATCH', out); self.assertNotIn('\nINCOMPLETE', out)
+        self.assertIn('not surveyed', out)
         self.rebuild(self.lib, open(self.lib, 'rb').read(), '--prebuilt', EMPTY_SURVEY)
-        code, out = self.check(self.manifest(sv))              # the library is rebuilt now: the mismatch is final
+        code, out = self.check(self.manifest(sv)); self.assertNotIn('not accounted for', out)      # the library is rebuilt now
         self.assertEqual(code, 1, out); self.assertIn('\nNO MATCH', out); self.assertRegex(out, r'(?m)^  - extra\.txt')
 
     def test_linked_library_must_be_rebuilt(self):
@@ -1002,7 +1003,7 @@ class Prebuilt(unittest.TestCase):
             code, out = self.check(ref, *(('--prebuilt', sv) if ref == self.build else ()))
             self.assertEqual(code, 1, out); self.assertIn('\nNO MATCH', out); self.assertNotIn('\nINCOMPLETE', out)
             self.assertIn('1 piece(s) rebuilt from source that do not match the developer\'s file', out)
-            self.assertRegex(out, r'(?m)^  - Foo: rebuilt, does not match: rebuilt from https://example.org/foo at v1; compared with '
+            self.assertRegex(out, r'(?m)^    - Foo: rebuilt, does not match: rebuilt from https://example.org/foo at v1; compared with '
                                   r'the developer\'s file: DIFFERS \(arm64: 1 of 2 objects differ, 0 not in our rebuild: b\.o\)')
 
     def test_app_equal_and_a_rebuild_that_differs_stays_incomplete(self):
@@ -1012,25 +1013,25 @@ class Prebuilt(unittest.TestCase):
         self.assertEqual(code, 3, out); self.assertIn('\nINCOMPLETE: ', out); self.assertNotIn('\nMATCH', out)
         self.assertIn('rebuilt, does not match: rebuilt from https://example.org/foo at v1', out)
 
-    def test_app_differs_a_rebuild_that_differs_and_one_not_rebuilt_is_incomplete(self):
+    def test_app_differs_a_rebuild_that_differs_and_one_not_rebuilt_are_both_named(self):
         bar = self.put('Bar.xcframework/ios-arm64/libbar.a', ar(('x.o', obj(b'bar'))))
         self.linkmap(self.lib, bar); sv = self.survey()
         self.rebuild(self.lib, ar(('a.o', obj(b'foo-a')), ('b.o', obj(b'EVIL!'))), '--prebuilt', EMPTY_SURVEY)
         self.differing_app()
         code, out = self.check(self.manifest(sv))
-        self.assertEqual(code, 1, out); self.assertIn('\nINCOMPLETE: ', out); self.assertNotIn('\nNO MATCH', out)
-        self.assertRegex(out, r'(?m)^  - Bar: not rebuilt'); self.assertRegex(out, r'(?m)^  - Foo: rebuilt, does not match')
+        self.assertEqual(code, 1, out); self.assertIn('\nNO MATCH', out); self.assertNotIn('\nINCOMPLETE', out)
+        self.assertRegex(out, r'(?m)^    - Bar: not rebuilt'); self.assertRegex(out, r'(?m)^    - Foo: rebuilt, does not match')
 
-    def test_app_differs_and_a_rebuild_that_differs_without_a_survey_is_incomplete(self):
+    def test_app_differs_and_a_rebuild_that_differs_without_a_survey_is_named(self):
         self.linkmap(self.lib); sv = self.survey()
         self.rebuild(self.lib, ar(('a.o', obj(b'foo-a')), ('b.o', obj(b'EVIL!'))))           # no --prebuilt
         self.differing_app()
         code, out = self.check(self.manifest(sv))
-        self.assertEqual(code, 1, out); self.assertIn('\nINCOMPLETE: ', out); self.assertNotIn('\nNO MATCH', out)
+        self.assertEqual(code, 1, out); self.assertIn('\nNO MATCH', out); self.assertNotIn('\nINCOMPLETE', out)
         self.assertIn('rebuilt, does not match; its proof has no survey of our rebuild', out)
 
-    def test_rebuild_that_differs_with_an_unaccounted_survey_is_incomplete(self):
-        # the proof's own survey of our rebuild names prebuilt code nobody rebuilt: not a result yet
+    def test_rebuild_that_differs_with_an_unaccounted_survey_is_named(self):
+        # the proof's own survey of our rebuild names prebuilt code nobody rebuilt: named under the result
         inner = os.path.join(self.tmp, 'inner-survey.json')
         with open(inner, 'w') as f:
             json.dump(dict(format='reproducible-ipa/prebuilt-survey/1', link_maps=1, unknown=[],
@@ -1039,7 +1040,7 @@ class Prebuilt(unittest.TestCase):
         self.rebuild(self.lib, ar(('a.o', obj(b'foo-a')), ('b.o', obj(b'EVIL!'))), '--prebuilt', inner)
         self.differing_app()
         code, out = self.check(self.manifest(sv))
-        self.assertEqual(code, 1, out); self.assertIn('\nINCOMPLETE: ', out); self.assertNotIn('\nNO MATCH', out)
+        self.assertEqual(code, 1, out); self.assertIn('\nNO MATCH', out); self.assertNotIn('\nINCOMPLETE', out)
 
     def test_framework_differing_only_in_its_uuid(self):
         def with_uuid(u):
@@ -2382,6 +2383,43 @@ class Prebuilt(unittest.TestCase):
         code, out = self.check(self.manifest(sv))
         self.assertEqual(code, 3, out); self.assertIn('Flutter (dylib, embedded as Frameworks/Flutter.framework/Flutter): not rebuilt'
                                                       if 'dylib' in out else 'not rebuilt', out)
+
+    def slice_twins(self, other=None, prove='A'):
+        # Sentry-Dynamic (arm64) and Sentry-Dynamic-WithARM64e (the same arm64 slice, byte for byte, and an arm64e one);
+        # the build signed its copy again, so it is neither file byte for byte
+        bv = struct.pack('<6I', 0x32, 24, 2, 0x110000, 0x110000, 0)
+        fw = signed(executable(plain=b'sdk!', extra=bv))
+        arm = other(fw) if other else fw
+        e = bytearray(signed(executable(plain=b'e64!', extra=bv))); struct.pack_into('<I', e, 8, 0x80000002)
+        fat = universal((0, arm), (0x80000002, bytes(e)))
+        a = self.put('A.xcframework/ios-arm64/A.framework/A', fw)
+        b = self.put('AE.xcframework/ios-arm64_arm64e/A.framework/A', fat)
+        self.build = self.c.app('b10', signed(executable()), **{'Frameworks/A.framework/A': fw + b'\0' * 32})
+        self._copy = self.c.app('c10', signed(executable(), self.certificates),
+                                **{'Frameworks/A.framework/A': signed(executable(plain=b'sdk!', extra=bv), self.certificates)})
+        self.linkmap(); sv = self.survey()
+        if prove == 'A': self.rebuild(a, fw, '--prebuilt', EMPTY_SURVEY)
+        if prove == 'AE': self.rebuild(b, fat, '--prebuilt', EMPTY_SURVEY)
+        return self.check(self.manifest(sv))
+
+    def test_a_file_with_the_same_slice_and_one_more_architecture_counts_once(self):
+        code, out = self.slice_twins()
+        self.assertEqual(code, 0, out); self.assertIn('the slice in the app is byte for byte that of A: counted once', out)
+        self.assertIn('Every prebuilt library inside (1) was rebuilt', out)
+
+    def test_the_twin_with_the_proof_stands_for_the_other(self):
+        code, out = self.slice_twins(prove='AE')
+        self.assertEqual(code, 0, out); self.assertIn('the slice in the app is byte for byte that of AE: counted once', out)
+
+    def test_twins_without_a_proof_stay_not_rebuilt(self):
+        code, out = self.slice_twins(prove=None)
+        self.assertEqual(code, 3, out); self.assertIn('not rebuilt', out)
+
+    def test_a_twin_whose_slice_differs_in_one_byte_is_not_the_same(self):
+        # the same code sections, one byte of the slice's end differs: only the very same bytes count once
+        code, out = self.slice_twins(lambda fw: fw[:-1] + bytes([fw[-1] ^ 1]))
+        self.assertNotIn('counted once', out); self.assertEqual(code, 3, out)
+        self.assertIn('AE (dylib' if 'AE (dylib' in out else 'AE (executable', out)
 
     def sdk_tree(self):
         """An Xcode moved to a recovered path (no toolchain pattern in it) with an SDK, reached from the source tree
