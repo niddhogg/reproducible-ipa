@@ -33,12 +33,15 @@ reproducible-ipa survey --inputs SOURCE-TREE --inputs DerivedData/SourcePackages
 ```
 
 The survey finds static libraries, object files, frameworks and WASM modules for iPhone, Apple Watch, Apple TV and
-Vision Pro (simulator code, Mac tools and debug symbols are skipped). The link maps tell which of them went into the app.
-A file the linker loaded from anywhere else (not the inputs, not the build's own output, not Xcode) is reported as of
-unknown origin. Without link maps nobody knows what was linked, so every static library found counts. A WASM module always
-counts: it can be embedded in other code as bytes, which no link map shows. The tool finds modules in programs, in resource
-packs and written as base64 in JavaScript, and each one needs its own proof. `reproducible-ipa wasm-scan APP-OR-FOLDER` lists
-them all; the encrypted pages of an App Store copy cannot be searched, so scan your build too.
+Vision Pro (simulator code, Mac tools and debug symbols are skipped). The link maps tell which of them went into the
+app. A file the linker loaded from anywhere else (not the inputs, not the build's own output, not Xcode) is reported as
+of unknown origin. Xcode copies the ready-made libraries of Swift packages next to its own products, so the survey also
+reads the `SourcePackages` folder beside the build when you leave it out, and a framework linked from the products
+folder that no link map and no object list of this build accounts for is reported as of unknown origin too. Without link
+maps nobody knows what was linked, so every static library found counts. A WASM module always counts: it can be embedded
+in other code as bytes, which no link map shows. The tool finds modules in programs, in resource packs and written as
+base64 in JavaScript, and each one needs its own proof. `reproducible-ipa wasm-scan APP-OR-FOLDER` lists them all; the
+encrypted pages of an App Store copy cannot be searched, so scan your build too.
 
 A compiler's own runtime (`libclang_rt`) counts as Xcode's only when it comes from Xcode. When a project brings another
 compiler, as Chromium does, its ready-made runtime is prebuilt code like any other. If the output is stripped and there is no

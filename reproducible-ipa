@@ -147,6 +147,11 @@ RULES = """Allowed differences (each checked, nothing else is):
      missing on one side, since only its owner can make it: the signature itself, its size and the __LINKEDIT size that
      includes it. It must be the last load command and end the file; every byte before it is compared (LC_UUID: rule 4),
      an unsigned file as codesign lays it out (rule 1). The proof names what was allowed.
+ 19. Compiled Core Data models (NAME.momd/VERSION.omo): Xcode's model compiler writes the entries of this file in an order
+     that changes from run to run, and compiles one model again for every target that uses it. The file must be, byte for
+     byte, one the reference build itself made of the same model: a file of the same name in the same-named .momd elsewhere
+     in the reference build, where the plain model beside it (VERSION.mom) is byte for byte the same as here. No content
+     is interpreted. A note; fails with --strict.
 Every executable must carry Apple's App Store signature, or, in a copy the developer signed (a Mac app from their site,
 Developer ID; their own .ipa before upload, iPhone Distribution), the developer's: then nothing may be encrypted, every
 page is compared byte for byte, and the result names the team (--team requires one). Checked in pure Python on any OS (chain to the pinned Apple Root
@@ -2296,6 +2301,18 @@ def nlu_manifest(data):
     return dict(size=len(raw), time=t, masked=nlu_masked(raw, t)) if t is not None else None
 
 
+def same_model_elsewhere(rel, h, ours):
+    """Where the reference build has this very compiled Core Data model (rule 19), or None: another NAME.momd/VERSION.omo
+    with these bytes, made of the same VERSION.mom."""
+    if not re.search(r'(^|/)[^/]+\.momd/[^/]+\.omo$', rel): return None
+    tail = '/'.join(rel.split('/')[-2:]); mom = (ours.get(rel[:-4] + '.mom') or {}).get('sha256')
+    if not mom: return None
+    for o in sorted(ours):
+        if o != rel and (o == tail or o.endswith('/' + tail)) and ours[o].get('sha256') == h \
+                and (ours.get(o[:-4] + '.mom') or {}).get('sha256') == mom: return o
+    return None
+
+
 def check_nlu(data, ref):
     """None if the phrase index equals the reference build's but for its build time (rule 10), else why not."""
     try: raw = lzfse_decode(data, whole=True)
@@ -3951,11 +3968,57 @@ def survey_b64(items, data, root, rel, pins, p):
             if o: it['origin'] = o
 
 
+def package_folders(builds, inputs):
+    """Xcode's SourcePackages folder of each build folder (inside it, beside it or above it) that the inputs leave out.
+    Ready-made libraries of Swift packages (binary targets) lie in its artifacts/; Xcode copies them next to the products,
+    so without this folder such a copy would look like something the build compiled."""
+    have = [os.path.realpath(i) for i in inputs]; out = []
+    for b in builds:
+        d = os.path.realpath(b)
+        for _ in range(4):
+            sp = os.path.join(d, 'SourcePackages')
+            if any(os.path.isdir(os.path.join(sp, x)) for x in ('artifacts', 'checkouts')) and not under(sp, have + out): out.append(sp)
+            if os.path.dirname(d) == d: break
+            d = os.path.dirname(d)
+    return out
+
+
+# a library where Xcode puts products and the libraries it copies ready-made (ProcessXCFramework)
+XCODE_PRODUCT = re.compile(r'/(?:Products|BuildProductsPath|XCFrameworkIntermediates)/(?:.*/)?([^/]+)\.framework/(?:Versions/[^/]+/)?\1$'
+                           r'|/XCFrameworkIntermediates/(?:.*/)?(?:lib)?([^/]+)\.a$')
+NOT_BUILT = ('linked from the build folder, but nothing shows that this build made it (no link map and no list of its objects): '
+             'perhaps copied there ready-made. Survey the folder it came from too (--inputs)')
+
+
+def link_lists(folders):
+    """The products an Xcode build made itself: it writes NAME.LinkFileList, the objects of NAME, for each of them."""
+    return {re.sub(r'^lib|\.a$', '', n[:-len('.LinkFileList')]) for r in folders for _, _, ns in os.walk(r)
+            for n in ns if n.endswith('.LinkFileList')}
+
+
+def made_elsewhere(want, builds):
+    """Which of these files (name -> sha256) lie in the build's own output outside Xcode's product folders too: made there by
+    another step of the build (gomobile, a nested xcodebuild) and copied by Xcode."""
+    names = {n for n, h in want if h}; found = set()
+    for b in builds if names else ():
+        for d, subdirs, ns in os.walk(b):
+            subdirs[:] = [x for x in subdirs if x not in ('.git', 'SourcePackages')]
+            for n in names & set(ns):
+                p = os.path.join(d, n)
+                if os.path.islink(p) or XCODE_PRODUCT.search(p): continue
+                try:
+                    with open(p, 'rb') as f: h = sha(f.read())
+                except OSError: continue
+                if (n, h) in want: found.add((n, h))
+    return found
+
+
 def survey(inputs, linkmaps=(), builds=(), for_mac=False, outputs=(), link_logs=()):
     """Every file of machine code for a device under the build's inputs (source tree, downloaded packages), and what the
     link maps say the link actually loaded. A linked file that is neither from the inputs nor from the build itself
     nor from Xcode is reported as of unknown origin."""
     want = {'macos', 'maccatalyst'} if for_mac else DEVICE
+    inputs = list(inputs) + package_folders(builds, inputs)
     items = {}; pins = package_pins(inputs)
     skip_dirs = {os.path.realpath(b) for b in builds}     # the build's own output, even inside the source tree
     skip_files = {os.path.realpath(o) for o in outputs}
@@ -4085,6 +4148,7 @@ def survey(inputs, linkmaps=(), builds=(), for_mac=False, outputs=(), link_logs=
     sdk_stubs = set()                                    # SDK text stubs (.tbd) the links named: no code
     inputs_r = [os.path.realpath(r) for r in inputs]; builds_r = [os.path.realpath(b) for b in builds]
     seen, taken, named = {}, {}, {}                      # named: path in a map -> the surveyed file it is
+    products = []                                        # frameworks linked from where Xcode puts products: built here?
     wasm_mapped = False                                  # a wasm-ld map was read: it, not the name section, says what went in
     for lm in linkmaps:
         files = [lm] if os.path.isfile(lm) else [os.path.join(d, n) for d, _, ns in os.walk(lm) for n in ns
@@ -4122,13 +4186,22 @@ def survey(inputs, linkmaps=(), builds=(), for_mac=False, outputs=(), link_logs=
                     if h in items: items[h]['linked'] = True; seen[p0] = 'prebuilt'; named[p0] = h; continue
                 if h is None:
                     if os.path.isabs(p) and under(p, builds_r):
+                        if XCODE_PRODUCT.search(p): products.append((p, None))
                         seen[p0] = 'built'; continue      # this build's own product, moved or deleted since (Xcode archive)
                     seen[p0] = 'gone'; unknown.append(dict(path=p, why=GONE_WHY)); continue
                 if under(p, builds_r):
+                    if XCODE_PRODUCT.search(p): products.append((p, h))
                     seen[p0] = 'built'; built_linked.append(p); continue
                 if under(p, inputs_r): seen[p0] = 'input'; continue
                 seen[p0] = 'unknown'
                 unknown.append(dict(path=p, sha256=h, why='linked from outside the surveyed inputs and the build'))
+    if products:
+        made = link_lists(builds) | {re.sub(r'^lib|\.a$', '', x) for x in linked_outputs}
+        products = [(p, h) for p, h in products for m in [XCODE_PRODUCT.search(p)] if (m.group(1) or m.group(2)) not in made]
+        other = made_elsewhere({(os.path.basename(p), h) for p, h in products}, builds)
+        for p, h in products:
+            if (os.path.basename(p), h) in other: continue
+            seen[p] = 'unknown'; unknown.append(dict(path=p, why=NOT_BUILT, **({'sha256': h} if h else {})))
     # which members of a prebuilt archive went in, where the map says so (a real -map does; a list of the files given
     # to the linker names only the archive, so then the whole archive counts as linked)
     if wasm_mapped:                                      # the map wins over the survey's guess by names
@@ -5773,7 +5846,11 @@ def cmd_check(a):
                 if a.strict: failures.append(f'{rel}: built on macOS {k[1]}, the reference elsewhere (rule 16, --strict)'); continue
                 notes.append(f'{rel}: differs only in the build machine\'s macOS ({k[1]}), INIntentDefinitionSystemVersion (rule 16)')
                 continue
-            failures.append(f'{rel}: differs')
+            twin = same_model_elsewhere(rel, sha(data), ours)     # rule 19
+            if twin and not a.strict:
+                notes.append(f'{rel}: a compiled data model Xcode writes in a varying order: byte for byte the one this build made '
+                             f'of the same model at {twin} (rule 19)'); continue
+            failures.append(f'{rel}: differs' + (' (rule 19, --strict)' if twin else ''))
         if cs['nlu']: notes.append(f'{cs["nlu"]} App Intents phrase index file(s) (nlu.lzfse): equal but for the build time (rule 10)')
         exes = {}
         for r, p in theirs.items():

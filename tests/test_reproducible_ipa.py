@@ -557,6 +557,32 @@ class Check(unittest.TestCase):
             copy = self.app(f'copy{i}', self.store(executable()), **{'Base.lproj__W.intentdefinition': data})
             self.assertRefused(copy, 'differs beyond rule 16', reference=manifest)
 
+    # rule 19: a compiled Core Data model, written in an order that varies, once for every target
+
+    def model_app(self, name, exe, main, kit, mom=b'model', kit_mom=b'model'):
+        return self.app(name, exe, **{'B.momd__V 1.omo': main, 'B.momd__V 1.mom': mom,
+                                      'PlugIns__K.bundle__B.momd__V 1.omo': kit, 'PlugIns__K.bundle__B.momd__V 1.mom': kit_mom})
+
+    def model_reference(self, **kw):
+        m = os.path.join(self.tmp, 'models.json')
+        self.run_tool('manifest', self.model_app('models', signed(executable()), b'order 1', b'order 2', **kw), '-o', m)
+        return m
+
+    def test_data_model_in_an_order_this_build_also_wrote(self):
+        manifest = self.model_reference()
+        copy = self.model_app('copy', self.store(executable()), b'order 2', b'order 2')
+        self.assertIn('rule 19', self.assertMatch(copy, reference=manifest))
+        self.assertRefused(copy, 'rule 19, --strict', '--strict', reference=manifest)
+
+    def test_data_model_this_build_never_wrote(self):
+        copy = self.model_app('copy', self.store(executable()), b'order 3', b'order 2')
+        self.assertRefused(copy, 'V 1.omo: differs', reference=self.model_reference())
+
+    def test_data_model_made_of_another_model(self):
+        manifest = self.model_reference(kit_mom=b'another model')
+        copy = self.model_app('copy', self.store(executable()), b'order 2', b'order 2', kit_mom=b'another model')
+        self.assertRefused(copy, 'V 1.omo: differs', reference=manifest)
+
     # the developer's own .ipa (e.g. attached to a GitHub release): signed by the developer, not encrypted, not Apple's word
 
     def test_developers_own_copy(self):
@@ -2182,6 +2208,38 @@ class Prebuilt(unittest.TestCase):
         s = json.load(open(out_))
         self.assertEqual([it['name'] for it in s['items']], ['Foo']); self.assertEqual(s['unknown'], [])
         code, out = self.check(self.manifest(out_)); self.assertEqual(code, 0, out)
+
+    def test_a_binary_swift_package_is_found_beside_the_build(self):
+        # Xcode copies the ready-made library next to its products; the caller surveyed only the source tree
+        dd = os.path.join(self.tmp, 'DD'); sentry = ar(('SentryClient.o', obj(b'sentry')))
+        self.put('SourcePackages/artifacts/sentry-cocoa/Sentry/Sentry.xcframework/ios-arm64/Sentry.framework/Sentry', sentry, root=dd)
+        copy = self.put('Build/Intermediates.noindex/ArchiveIntermediates/A/BuildProductsPath/Release-iphoneos/Sentry.framework/Sentry',
+                        sentry, root=dd)
+        self.linkmap(copy)
+        out_ = self.survey('--build', os.path.join(dd, 'Build')); s = json.load(open(out_))
+        self.assertTrue(next(i for i in s['items'] if i['name'] == 'Sentry')['linked']); self.assertEqual(s['unknown'], [])
+        code, out = self.check(self.manifest(out_)); self.assertEqual(code, 3, out); self.assertIn('Sentry', out)
+
+    def test_a_framework_nobody_saw_being_built_is_not_taken_as_built(self):
+        dd = os.path.join(self.tmp, 'DD'); rel = 'Build/Products/Release-iphoneos/%s.framework/%s'
+        copied = self.put(rel % ('Vendor', 'Vendor'), ar(('v.o', obj(b'vendor'))), root=dd)      # its packages are elsewhere
+        mine = self.put(rel % ('Mine', 'Mine'), ar(('m.o', obj(b'mine'))), root=dd)
+        self.put('Build/Intermediates.noindex/A.build/Objects-normal/arm64/Mine.LinkFileList', b'/x/m.o\n', root=dd)
+        gone = os.path.join(dd, rel % ('Gone', 'Gone'))
+        self.linkmap(copied, mine, gone)
+        out_ = self.survey('--build', os.path.join(dd, 'Build')); s = json.load(open(out_))
+        self.assertEqual(sorted(os.path.basename(u['path']) for u in s['unknown']), ['Gone', 'Vendor'])
+        code, out = self.check(self.manifest(out_)); self.assertEqual(code, 3, out); self.assertIn('nothing shows that this build made it', out)
+
+    def test_a_framework_another_step_of_the_build_made(self):
+        # gomobile writes an .xcframework into the build's output, Xcode copies it next to its products
+        dd = os.path.join(self.tmp, 'DD'); go = ar(('go.o', obj(b'go')))
+        self.put('output/Go.xcframework/ios-arm64/Go.framework/Go', go)
+        self.linkmap(self.put('Build/Products/Release-iphoneos/Go.framework/Go', go, root=dd))
+        s = json.load(open(self.survey('--build', os.path.join(dd, 'Build'), '--build', os.path.join(self.inputs, 'output'))))
+        self.assertEqual(s['unknown'], []); self.assertNotIn('Go', [i['name'] for i in s['items']])
+        s = json.load(open(self.survey('--build', os.path.join(dd, 'Build'))))              # not declared as built: ready-made
+        self.assertTrue(next(i for i in s['items'] if i['name'] == 'Go')['linked'])
 
     def test_prebuilt_objects_inside_a_library_built_here(self):
         std = ar(('std-0123456789abcdef.std.aaaa-cgu.0.rcgu.o', obj(b'rust std')), ('lib.rmeta', b'meta'))
