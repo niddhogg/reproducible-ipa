@@ -85,7 +85,9 @@ build time. Their file name carries a UUID, the process id and another random nu
 noise in the pixels. For those the manifest keeps a fingerprint of the picture, the mean of each color channel over a
 64x64 grid of blocks, and the check allows an icon whose fixed fields and name stem are identical when no block mean
 moves by more than 4/255. The same holds for an app icon PNG next to the catalog (`Telegram60x60@2x.png`) whose icon the
-catalog holds as rendered; every other PNG is compared byte for byte. Telegram's largest move was 0.27/255 in its
+catalog holds as rendered, for the pictures of a Mac icon file (`.icns`) next to it, and for small sizes of such icons that
+actool packs together into one picture (`ZZZZPackedAsset`); every other PNG and every other picture in a pack is compared
+byte for byte. Telegram's largest move was 0.27/255 in its
 catalog and 0.50/255 in its two PNG app icons; a 24x24 square painted into an icon moved a block by 27/255, another
 appearance of the same icon by 219/255. Planted changes in Telegram's App Store catalog (one byte of a PDF, one color,
 two swapped asset names, an icon's pixels or name taken from another appearance, an extra rendition, a painted square,

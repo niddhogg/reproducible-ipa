@@ -8,8 +8,8 @@ changes the app, the archive, the signature or the manifest in one way, and the 
 
 usage: python3 tests/test_reproducible_ipa.py        (needs the openssl command)
 """
-import contextlib, hashlib, importlib.machinery, importlib.util, io, json, os, plistlib, shutil, struct, subprocess, sys
-import tempfile, unittest, warnings, zipfile
+import contextlib, copy, hashlib, importlib.machinery, importlib.util, io, json, os, plistlib, shutil, struct, subprocess, sys
+import tempfile, unittest, warnings, zipfile, zlib
 
 sys.dont_write_bytecode = True
 TOOL = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'reproducible-ipa')
@@ -588,6 +588,127 @@ def obj(payload, platform=2, cpu=0x100000c):
     return struct.pack('<7I', 0xfeedfacf, cpu, 0, 1, 1, len(lc), 0) + b'\0' * 4 + lc + payload
 
 
+def macho_with(symbols=(), sections=(), filetype=1):
+    """A thin arm64 Mach-O (object, or with filetype 6 a dylib) for iOS with these sections ((segment, section)) and
+    defined symbols ((name, external)) in __TEXT,__text."""
+    secs = [(b'__TEXT', b'__text')] + [(g.encode(), n.encode()) for g, n in sections]
+    seg = struct.pack('<2I16s4Q4I', 0x19, 72 + 80 * len(secs), b'', 0, 0x100, 0, 0x100, 7, 7, len(secs), 0) + b''.join(
+        struct.pack('<16s16s2Q8I', n, g, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0) for g, n in secs)
+    bv = struct.pack('<6I', 0x32, 24, 2, 0x110000, 0x110000, 0)
+    strtab = b'\0'; ents = b''
+    for nm, ext in symbols:
+        ents += struct.pack('<IBBHQ', len(strtab), 0x0e | (1 if ext else 0), 1, 0, 0); strtab += nm.encode() + b'\0'
+    head = 32; cmds_len = len(seg) + len(bv) + 24
+    symoff = head + cmds_len; stroff = symoff + len(ents)
+    st = struct.pack('<6I', 0x2, 24, symoff, len(symbols), stroff, len(strtab))
+    return struct.pack('<8I', 0xfeedfacf, 0x100000c, 0, filetype, 3, cmds_len, 0, 0) + seg + bv + st + ents + strtab
+
+
+def uleb(n):
+    out = b''
+    while True:
+        x = n & 0x7f; n >>= 7
+        out += bytes([x | (0x80 if n else 0)])
+        if not n: return out
+
+
+def wasm_section(sid, body, name=None):
+    if name is not None: body = uleb(len(name)) + name.encode() + body
+    return bytes([sid]) + uleb(len(body)) + body
+
+
+def wasm_object(defined=(), local=(), extra=b''):
+    """A WASM object file as rustc writes rlib members for wasm32: a 'linking' section whose symbol table defines
+    functions (not local ones in `defined`, local ones in `local`)."""
+    syms = b''
+    for i, n in enumerate(list(defined) + list(local)):
+        flags = 0x2 if n in local else 0
+        syms += b'\0' + uleb(flags) + uleb(i) + uleb(len(n)) + n.encode()
+    table = uleb(len(defined) + len(local)) + syms
+    linking = uleb(2) + bytes([8]) + uleb(len(table)) + table
+    return b'\0asm\x01\0\0\0' + wasm_section(0, linking, 'linking') + wasm_section(0, extra, 'producers')
+
+
+def wasm_module(functions=(), imports=0, data=b''):
+    """A WASM module with `imports` imported functions and a name section naming its own `functions`."""
+    imp = b''.join(uleb(3) + b'env' + uleb(2) + b'f%d' % i + b'\0' + uleb(0) for i in range(imports))
+    names = b''.join(uleb(imports + i) + uleb(len(n)) + n.encode() for i, n in enumerate(functions))
+    fn = uleb(len(functions)) + names
+    return (b'\0asm\x01\0\0\0' + (wasm_section(2, uleb(imports) + imp) if imports else b'') +
+            wasm_section(0, data, 'data-only') + wasm_section(0, bytes([1]) + uleb(len(fn)) + fn, 'name'))
+
+
+def gnu_ar(*members):
+    """A static library in GNU ar form (as rustc writes rlibs for wasm32): a '/' symbol table, a '//' name table."""
+    out = b'!<arch>\n'
+    def put(name, data):
+        nonlocal out
+        out += f'{name:<16}{0:<12}{0:<6}{0:<6}{644:<8}{len(data):<10}`\n'.encode() + data + (b'\n' if len(data) % 2 else b'')
+    put('/', b'\0\0\0\0')
+    longs = b''.join(n.encode() + b'/\n' for n, _ in members if len(n) > 15)
+    if longs: put('//', longs)
+    off = 0
+    for n, body in members:
+        if len(n) > 15: put(f'/{off}', body); off += len(n) + 2
+        else: put(n + '/', body)
+    return out
+
+
+def wasm_layout_of(b):
+    """(name, offset, size) of each section of a WASM module, written here apart from the tool, as wasm-ld's map names them."""
+    def rd(i):
+        r = sh = 0
+        while True:
+            x = b[i]; i += 1; r |= (x & 0x7f) << sh; sh += 7
+            if x < 0x80: return r, i
+    names = {1: 'TYPE', 2: 'IMPORT', 3: 'FUNCTION', 7: 'EXPORT', 10: 'CODE', 11: 'DATA'}
+    i, out = 8, []
+    while i < len(b):
+        sid = b[i]; n, j = rd(i + 1)
+        if sid == 0: ln, k = rd(j); nm = f'CUSTOM({b[k:k + ln].decode()})'
+        else: nm = names[sid]
+        out.append((nm, i, j + n - i)); i = j + n
+    return out
+
+
+def code_layout_of(b):
+    """(offset as wasm-ld's map writes it, size) of each function body, written here apart from the tool."""
+    def rd(i):
+        r = sh = 0
+        while True:
+            x = b[i]; i += 1; r |= (x & 0x7f) << sh; sh += 7
+            if x < 0x80: return r, i
+    i = 8
+    while i < len(b):
+        sid = b[i]; n, j = rd(i + 1)
+        if sid == 10:
+            c, k = rd(j); out = []
+            for _ in range(c): m, k2 = rd(k); out.append((i + k - j, k2 + m - k)); k = k2 + m
+            return out
+        i = j + n
+    return []
+
+
+def wasm_ld_map_text(module, entries):
+    """A map as wasm-ld --Map writes it for `module`: its sections, and the inputs [(section, 'path(member)' or 'path',
+    symbol)] under that section (under the last one where the small test module has no such section). Under CODE, one
+    line per function body at its real place, the CODE entries giving their inputs in order."""
+    lay = wasm_layout_of(module); have = {nm for nm, _, _ in lay}
+    lines = ['    Addr      Off     Size Out     In      Symbol']
+    for k, (nm, off, size) in enumerate(lay):
+        lines.append(f'       - {off:8x} {size:8x} {nm}')
+        if nm == 'CODE':
+            code = [(src, sym) for sec, src, sym in entries if sec == 'CODE']
+            for q, (o, n) in enumerate(code_layout_of(module)):
+                src, sym = code[q] if q < len(code) else ('/tmp/own.o', f'own{q}')
+                lines.append(f'       - {o:8x} {n:8x}         {src}:({sym})')
+            continue
+        for sec, src, sym in entries:
+            if sec == nm or (sec not in have and k == len(lay) - 1):
+                lines.append(f'       - {off + 1:8x} {4:8x}         {src}:({sym})')
+    return '\n'.join(lines) + '\n'
+
+
 def ar(*members):
     """A static library (BSD ar with long names, as Apple's libtool writes it) of (name, bytes)."""
     out = b'!<arch>\n'
@@ -624,6 +745,12 @@ class Prebuilt(unittest.TestCase):
         self._old = os.environ['REPRODUCIBLE_IPA_HOME']; os.environ['REPRODUCIBLE_IPA_HOME'] = h
         self.addCleanup(lambda: os.environ.__setitem__('REPRODUCIBLE_IPA_HOME', self._old))
         self.c = Check('run_tool'); self.c.tmp = self.tmp; self.c.certificates = self.certificates
+        self.published = {}                              # the sums the fake releases publish (no network in tests)
+        old_fetch = tool.fetch_published_sum; tool.fetch_published_sum = self.published.get
+        self.addCleanup(lambda: setattr(tool, 'fetch_published_sum', old_fetch))
+        self.index = {}                                  # the crates.io index entries the tests give
+        old_idx = tool.fetch_crate_index; tool.fetch_crate_index = self.index.get
+        self.addCleanup(lambda: setattr(tool, 'fetch_crate_index', old_idx))
         self.inputs = os.path.join(self.tmp, 'inputs'); os.makedirs(self.inputs)
         self.lib = self.put('Foo.xcframework/ios-arm64/libfoo.a', ar(('a.o', obj(b'foo-a')), ('b.o', obj(b'foo-b'))))
         self.maps = os.path.join(self.tmp, 'maps'); os.makedirs(self.maps)
@@ -790,6 +917,130 @@ class Prebuilt(unittest.TestCase):
         code, out = self.check(self.manifest(sv))
         self.assertEqual(code, 3, out); self.assertIn('rebuilt, does not match', out)
 
+    # the app build took OUR rebuild of a library from source not the developer's file
+
+    def our_rebuild_as_input(self, ours, theirs=None, *opts):
+        """The build's input is our rebuild (ours); a proof compares their file with it. Returns the survey."""
+        theirs_p = self.put('theirs/libfoo.a', theirs or open(self.lib, 'rb').read(), root=self.tmp)
+        with open(self.lib, 'wb') as f: f.write(ours)
+        self.linkmap(self.lib); sv = self.survey()
+        if opts: self.rebuild(theirs_p, ours, '--name', 'Foo', *opts)
+        return sv
+
+    def test_input_equal_to_our_rebuild_that_differs(self):
+        ours = ar(('a.o', obj(b'foo-a')), ('b.o', obj(b'OURS!')))
+        sv = self.our_rebuild_as_input(ours)
+        code, out = self.check(self.manifest(sv))                # no proof yet: not rebuilt
+        self.assertEqual(code, 3, out); self.assertRegex(out, r'(?m)^  - Foo: not rebuilt')
+        code, out = self.rebuild(os.path.join(self.tmp, 'theirs/libfoo.a'), ours, '--name', 'Foo', '--prebuilt', EMPTY_SURVEY)
+        self.assertEqual(code, 1, out)                           # the proof: our rebuild DIFFERS from their file
+        for ref in (self.manifest(sv), self.build):
+            code, out = self.check(ref, *(('--prebuilt', sv) if ref == self.build else ()))
+            # the app matches the build, but the build used our rebuild, not their file: never MATCH
+            self.assertEqual(code, 3, out); self.assertIn('\nINCOMPLETE: ', out); self.assertNotIn('\nMATCH', out)
+            self.assertIn('Foo (static, linked): rebuilt by us from https://example.org/foo at v1; compared with the '
+                          'developer\'s file', out)
+            self.assertIn('DIFFERS (arm64: 1 of 2 objects differ, 0 not in our rebuild: b.o)', out)
+            self.assertIn('no MATCH can rest on it', out)
+        with open(os.path.join(self._copy, 'extra.txt'), 'w') as f: f.write('not in the build')
+        code, out = self.check(self.manifest(sv))               # everything accounted for, the app differs: final
+        self.assertEqual(code, 1, out); self.assertIn('\nNO MATCH', out); self.assertNotIn('\nINCOMPLETE', out)
+        self.assertIn('only by our own rebuild from source', out)
+
+    def test_input_equal_to_our_rebuild_that_matches_is_still_no_match(self):
+        # rule 17: our rebuild matches theirs but is not their bytes; the build used ours: MATCH must not get easier
+        x, y = 'e-' + '1' * 32 + '.o', 'e-' + '2' * 32 + '.o'
+        theirs, ours = ar((x, obj(b'cpp')), ('c.o', obj(b'c'))), ar((y, obj(b'cpp')), ('c.o', obj(b'c')))
+        sv = self.our_rebuild_as_input(ours, theirs, '--prebuilt', EMPTY_SURVEY)
+        code, out = self.check(self.manifest(sv))
+        self.assertEqual(code, 3, out); self.assertNotIn('\nMATCH', out)
+        self.assertIn('compared with the developer\'s file', out); self.assertIn('MATCH (differs only in random object names (rule 17))', out)
+
+    def test_input_with_another_sha256_than_our_rebuild(self):
+        ours = ar(('a.o', obj(b'foo-a')), ('b.o', obj(b'OURS!')))
+        sv = self.our_rebuild_as_input(ar(('a.o', obj(b'foo-a')), ('b.o', obj(b'OTHER'))))   # the build took another file
+        self.rebuild(os.path.join(self.tmp, 'theirs/libfoo.a'), ours, '--name', 'Foo', '--prebuilt', EMPTY_SURVEY)
+        code, out = self.check(self.manifest(sv))
+        self.assertEqual(code, 3, out); self.assertRegex(out, r'(?m)^  - Foo: not rebuilt'); self.assertNotIn('rebuilt by us', out)
+
+    def test_input_equal_to_our_rebuild_without_a_proof(self):
+        ours = ar(('a.o', obj(b'foo-a')), ('b.o', obj(b'OURS!')))
+        sv = self.our_rebuild_as_input(ours, None, '--prebuilt', EMPTY_SURVEY)
+        shutil.rmtree(os.path.join(os.environ['REPRODUCIBLE_IPA_HOME'], 'proofs'))            # the proof is gone
+        for ref in (self.manifest(sv), self.build):
+            code, out = self.check(ref, *(('--prebuilt', sv) if ref == self.build else ()))
+            self.assertEqual(code, 3, out); self.assertRegex(out, r'(?m)^  - Foo: not rebuilt'); self.assertNotIn('rebuilt by us', out)
+
+    def test_proof_that_records_no_rebuilt_file_is_not_guessed(self):
+        ours = ar(('a.o', obj(b'foo-a')), ('b.o', obj(b'OURS!')))
+        sv = self.our_rebuild_as_input(ours, None, '--prebuilt', EMPTY_SURVEY)
+        for d, _, ns in os.walk(os.path.join(os.environ['REPRODUCIBLE_IPA_HOME'], 'proofs')):
+            for n in ns:
+                st = json.load(open(os.path.join(d, n))); del st['predicate']['rebuilt']; json.dump(st, open(os.path.join(d, n), 'w'))
+        code, out = self.check(self.build, '--prebuilt', sv)
+        self.assertEqual(code, 3, out); self.assertRegex(out, r'(?m)^  - Foo: not rebuilt')
+        self.assertIn('records no sha256 of our rebuilt file ("rebuilt"): whether this input is our own rebuild cannot be told', out)
+
+    def test_our_rebuild_not_surveyed_does_not_count(self):
+        ours = ar(('a.o', obj(b'foo-a')), ('b.o', obj(b'OURS!')))
+        sv = self.our_rebuild_as_input(ours, None)
+        self.rebuild(os.path.join(self.tmp, 'theirs/libfoo.a'), ours, '--name', 'Foo')       # no --prebuilt
+        code, out = self.check(self.manifest(sv))
+        self.assertEqual(code, 3, out); self.assertIn('rebuilt by us from source, but that build was not surveyed', out)
+
+    # a library rebuilt from source that does not match their file is a result, with a surveyed proof
+
+    def differing_app(self):
+        self._copy = self.c.app('copy', signed(executable(), self.c.certificates))
+        with open(os.path.join(self._copy, 'extra.txt'), 'w') as f: f.write('not in the build')
+
+    def test_app_differs_and_a_rebuild_that_differs_is_no_match(self):
+        self.linkmap(self.lib); sv = self.survey()
+        self.rebuild(self.lib, ar(('a.o', obj(b'foo-a')), ('b.o', obj(b'EVIL!'))), '--prebuilt', EMPTY_SURVEY)
+        self.differing_app()
+        for ref in (self.manifest(sv), self.build):
+            code, out = self.check(ref, *(('--prebuilt', sv) if ref == self.build else ()))
+            self.assertEqual(code, 1, out); self.assertIn('\nNO MATCH', out); self.assertNotIn('\nINCOMPLETE', out)
+            self.assertIn('1 piece(s) rebuilt from source that do not match the developer\'s file', out)
+            self.assertRegex(out, r'(?m)^  - Foo: rebuilt, does not match: rebuilt from https://example.org/foo at v1; compared with '
+                                  r'the developer\'s file: DIFFERS \(arm64: 1 of 2 objects differ, 0 not in our rebuild: b\.o\)')
+
+    def test_app_equal_and_a_rebuild_that_differs_stays_incomplete(self):
+        self.linkmap(self.lib); sv = self.survey()
+        self.rebuild(self.lib, ar(('a.o', obj(b'foo-a')), ('b.o', obj(b'EVIL!'))), '--prebuilt', EMPTY_SURVEY)
+        code, out = self.check(self.manifest(sv))
+        self.assertEqual(code, 3, out); self.assertIn('\nINCOMPLETE: ', out); self.assertNotIn('\nMATCH', out)
+        self.assertIn('rebuilt, does not match: rebuilt from https://example.org/foo at v1', out)
+
+    def test_app_differs_a_rebuild_that_differs_and_one_not_rebuilt_is_incomplete(self):
+        bar = self.put('Bar.xcframework/ios-arm64/libbar.a', ar(('x.o', obj(b'bar'))))
+        self.linkmap(self.lib, bar); sv = self.survey()
+        self.rebuild(self.lib, ar(('a.o', obj(b'foo-a')), ('b.o', obj(b'EVIL!'))), '--prebuilt', EMPTY_SURVEY)
+        self.differing_app()
+        code, out = self.check(self.manifest(sv))
+        self.assertEqual(code, 1, out); self.assertIn('\nINCOMPLETE: ', out); self.assertNotIn('\nNO MATCH', out)
+        self.assertRegex(out, r'(?m)^  - Bar: not rebuilt'); self.assertRegex(out, r'(?m)^  - Foo: rebuilt, does not match')
+
+    def test_app_differs_and_a_rebuild_that_differs_without_a_survey_is_incomplete(self):
+        self.linkmap(self.lib); sv = self.survey()
+        self.rebuild(self.lib, ar(('a.o', obj(b'foo-a')), ('b.o', obj(b'EVIL!'))))           # no --prebuilt
+        self.differing_app()
+        code, out = self.check(self.manifest(sv))
+        self.assertEqual(code, 1, out); self.assertIn('\nINCOMPLETE: ', out); self.assertNotIn('\nNO MATCH', out)
+        self.assertIn('rebuilt, does not match; its proof has no survey of our rebuild', out)
+
+    def test_rebuild_that_differs_with_an_unaccounted_survey_is_incomplete(self):
+        # the proof's own survey of our rebuild names prebuilt code nobody rebuilt: not a result yet
+        inner = os.path.join(self.tmp, 'inner-survey.json')
+        with open(inner, 'w') as f:
+            json.dump(dict(format='reproducible-ipa/prebuilt-survey/1', link_maps=1, unknown=[],
+                           items=[dict(sha256='ab' * 32, kind='static', name='Hidden', paths=['x/libhidden.a'], linked=True)]), f)
+        self.linkmap(self.lib); sv = self.survey()
+        self.rebuild(self.lib, ar(('a.o', obj(b'foo-a')), ('b.o', obj(b'EVIL!'))), '--prebuilt', inner)
+        self.differing_app()
+        code, out = self.check(self.manifest(sv))
+        self.assertEqual(code, 1, out); self.assertIn('\nINCOMPLETE: ', out); self.assertNotIn('\nNO MATCH', out)
+
     def test_framework_differing_only_in_its_uuid(self):
         def with_uuid(u):
             lc = struct.pack('<2I', 0x1B, 24) + u
@@ -919,6 +1170,807 @@ class Prebuilt(unittest.TestCase):
         code, out = self.check(self.manifest(out_))
         self.assertEqual(code, 3, out); self.assertIn('maybe linked: no link maps', out)
 
+    # Rust's standard library for wasm32 (rlibs of WASM objects) and a WASM output
+
+    RUSTC = 'cd' * 20
+    PAD = '_ZN4core3fmt9Formatter3pad17h0123456789abcdefE'
+    FMT = '_ZN4test9formatter3run17hfedcba9876543210E'
+
+    def rust_toolchain(self):
+        tc = os.path.join(self.tmp, 'rustup', 'toolchains', 'nightly-2025-01-04-aarch64-apple-darwin', 'lib', 'rustlib')
+        mark = b'/rustc/' + self.RUSTC.encode() + b'/library/core/src/fmt/mod.rs'
+        core = self.put('wasm32-unknown-unknown/lib/libcore-192e883b194683b6.rlib', gnu_ar(
+            ('core-192e883b194683b6.core.f2787fd45d7dfbbc-cgu.0.rcgu.o', wasm_object([self.PAD], ['_ZN4core3ptr4read17h1111111111111111E'], mark)),
+            ('lib.rmeta', b'rust metadata')), root=tc)
+        test = self.put('wasm32-unknown-unknown/lib/libtest-bc0a14f14ecdc0cb.rlib', gnu_ar(
+            ('test-bc0a14f14ecdc0cb.test.8e726b71906b8806-cgu.0.rcgu.o', wasm_object([self.FMT], [], mark)),
+            ('lib.rmeta', b'rust metadata 2')), root=tc)
+        host = self.put('aarch64-apple-darwin/lib/libcore-0d6279724923194b.rlib',
+                        ar(('core-0d6279724923194b.core.aa-cgu.0.rcgu.o', obj(b'host core ' + mark, platform=1))), root=tc)
+        return os.path.dirname(os.path.dirname(os.path.dirname(tc))), core, test, host, mark
+
+    def survey_outputs(self, root, *outputs):
+        out = os.path.join(self.tmp, 'survey-o.json')
+        args = ['survey', '--mac', '--inputs', root]
+        for o in outputs: args += ['--outputs', o]
+        code, text = self.run_tool(*args, '-o', out, survey=False)
+        self.assertEqual(code, 0, text)
+        return {os.path.basename(it['paths'][0]): it for it in json.load(open(out))['items']}, text
+
+    def test_an_rlib_of_wasm_objects_is_surveyed_and_its_members_found_by_the_name_section(self):
+        root, core, test, host, mark = self.rust_toolchain()
+        wasm = self.put('out/image_lib_bg.wasm', wasm_module(['image_lib::effects::solarize::h2222222222222222',
+                                                              'core::fmt::Formatter::pad::h0123456789abcdef',
+                                                              'core::ptr::read::h1111111111111111'], imports=2, data=mark), root=self.tmp)
+        items, text = self.survey_outputs(root, wasm)
+        c = items['libcore-192e883b194683b6.rlib']
+        self.assertEqual(c['platforms'], {'wasm': 'wasm'}); self.assertEqual(c['kind'], 'static')
+        self.assertEqual(c['members'], 2)                            # the GNU symbol and name tables are not members
+        self.assertTrue(c['linked'], c)
+        self.assertEqual(c['linked_members'], ['core-192e883b194683b6.core.f2787fd45d7dfbbc-cgu.0.rcgu.o'])
+        self.assertEqual(c['linked_functions'], 1)                   # the local copy of ptr::read is not core's to give
+        self.assertFalse(items['libtest-bc0a14f14ecdc0cb.rlib']['linked'])     # same compiler, none of its functions
+        self.assertFalse(items['libcore-0d6279724923194b.rlib']['linked'])     # the Mac's rlib never goes into a wasm
+
+    def test_mangled_names_in_the_wasm_match_too(self):
+        root, core, test, host, mark = self.rust_toolchain()
+        wasm = self.put('out/raw.wasm', wasm_module([self.PAD.replace('17h0123', '17h0123')]), root=self.tmp)
+        items, _ = self.survey_outputs(root, wasm)
+        self.assertTrue(items['libcore-192e883b194683b6.rlib']['linked'])
+
+    def test_a_wasm_without_names_takes_only_wasm_rlibs_of_its_compiler(self):
+        root, core, test, host, mark = self.rust_toolchain()
+        wasm = self.put('out/stripped.wasm', b'\0asm\x01\0\0\0' + wasm_section(0, mark, 'data-only'), root=self.tmp)
+        items, _ = self.survey_outputs(root, wasm)
+        self.assertTrue(items['libcore-192e883b194683b6.rlib']['linked'])
+        self.assertTrue(items['libtest-bc0a14f14ecdc0cb.rlib']['linked'])      # no names: every one may be in it
+        self.assertFalse(items['libcore-0d6279724923194b.rlib']['linked'])     # but no host rlib
+
+    def test_an_rlib_for_wasm_as_output_takes_no_host_rlibs(self):
+        root, core, test, host, mark = self.rust_toolchain()
+        out = self.put('out/libmine.rlib', gnu_ar(('mine.o', wasm_object(['_ZN4mine3run17h3333333333333333E'], [], mark))), root=self.tmp)
+        items, _ = self.survey_outputs(root, out)
+        self.assertFalse(items['libcore-0d6279724923194b.rlib']['linked'])     # a Mac rlib never goes into wasm objects
+        self.assertTrue(items['libcore-192e883b194683b6.rlib']['linked'])      # no names: same compiler, same kind counts
+
+    def test_a_mac_library_takes_no_wasm_rlibs(self):
+        root, core, test, host, mark = self.rust_toolchain()
+        lib = self.put('out/libnative.a', ar(('n.o', obj(b'native ' + mark, platform=1))), root=self.tmp)
+        items, _ = self.survey_outputs(root, lib)
+        self.assertTrue(items['libcore-0d6279724923194b.rlib']['linked'])
+        self.assertFalse(items['libcore-192e883b194683b6.rlib']['linked'])
+        self.assertFalse(items['libtest-bc0a14f14ecdc0cb.rlib']['linked'])
+
+    def test_a_wasm_rlib_rebuilt_byte_for_byte_is_a_match(self):
+        rl = gnu_ar(('core-192e883b194683b6.core.f2787fd45d7dfbbc-cgu.0.rcgu.o', wasm_object([self.PAD])), ('lib.rmeta', b'meta'))
+        theirs = self.put('rustlib/wasm32-unknown-unknown/lib/libcore-192e883b194683b6.rlib', rl)
+        code, out = self.rebuild(theirs, rl, '--prebuilt', EMPTY_SURVEY)
+        self.assertEqual(code, 0, out); self.assertIn('2 objects: identical 2', out)   # the '/' symbol table is no object
+        other = gnu_ar(('core-192e883b194683b6.core.f2787fd45d7dfbbc-cgu.0.rcgu.o', wasm_object([self.FMT])), ('lib.rmeta', b'meta'))
+        code, out = self.rebuild(theirs, other, '--prebuilt', EMPTY_SURVEY)
+        self.assertNotEqual(code, 0, out); self.assertIn('differ 1', out)
+
+
+    # an archive only partly linked into a shipped file
+
+    START = '__rust_start_panic'
+
+    def partial(self, ours_members=None, map_extra=(), shipped=None, link_output=None, run_end=None, map_name=None, map_module=None,
+                run_log=b'wasm-bindgen 0.2.95 --target nodejs (no wasm-opt)\n', extra=(), trace=None, no_map_reason=None):
+        """Their wasm32 rlib with a code member, a data-only member, lib.rmeta and an x86-64 ELF C object; our rebuild
+        (the same, but for lib.rmeta and a Mach-O placeholder for the C object, unless ours_members); a module linked
+        from it with wasm-ld's map. Returns (code, out, proof or None)."""
+        elf = b'\x7fELF\x02\x01\x01' + bytes(9) + struct.pack('<HH', 1, 0x3e) + b'gcc object'
+        code_m = ('compiler_builtins-c9.cgu.001.rcgu.o', wasm_object([self.PAD]))
+        data_m = ('compiler_builtins-c9.cgu.058.rcgu.o', wasm_object([], [], b'exp2f table'))   # only data, no function
+        theirs_ms = [code_m, data_m, ('lib.rmeta', b'\0asm\x01\0\0\0' + wasm_section(0, b'their metadata', '.rmeta')), ('cpu_model.o', elf)]
+        ours_ms = ours_members if ours_members is not None else [
+            code_m, data_m, ('lib.rmeta', b'\0asm\x01\0\0\0' + wasm_section(0, b'our metadata', '.rmeta')), ('cpu_model.o', obj(b'placeholder', platform=1))]
+        name = 'libcompiler_builtins-c9c90bfde2516fdc.rlib'
+        theirs = self.put('rustlib/wasm32-unknown-unknown/lib/' + name, gnu_ar(*theirs_ms))
+        ours = self.put('ours/' + name, gnu_ar(*ours_ms), root=self.tmp)
+        module = wasm_module(['core::fmt::Formatter::pad::h0123456789abcdef'], imports=1, data=b'linked')
+        lo = self.put('build/image_lib.wasm', link_output or module, root=self.tmp)
+        sh = self.put('npm/image_lib_bg.wasm', shipped or module, root=self.tmp)
+        lib = '/Users/runner/.rustup/toolchains/x/lib/rustlib/wasm32-unknown-unknown/lib/' + (map_name or name)
+        entries = [('CODE', f'{lib}({code_m[0]})', self.PAD), ('DATA', f'{lib}({data_m[0]})', '.rodata.EXP2FT')] + list(map_extra)
+        mp = os.path.join(self.tmp, 'image_lib.wasm-ld.map')
+        with open(mp, 'w') as f: f.write(wasm_ld_map_text(map_module or module, entries))
+        opts = ['--link-map', mp, '--link-output', lo, '--shipped', sh]
+        if trace is not None:
+            tp = self.put('build/link.trace', (trace.replace('LIB', lib.rsplit('/', 1)[0] + '/' + name)).encode(), root=self.tmp)
+            opts = ['--link-trace', tp, '--link-output', lo, '--shipped', sh] + (['--no-map-reason', no_map_reason] if no_map_reason else [])
+        if run_end is not None: opts += ['--run-end', self.put('build/end.wasm', run_end, root=self.tmp)]
+        if run_end is not None and run_log is not None: opts += ['--run-log', self.put('build/run.log', run_log, root=self.tmp)]
+        opts += list(extra)
+        code, out = self.run_tool(theirs, ours, '--source', 'https://github.com/rust-lang/rust@3f43b1a6', '--version', 'n',
+                                  '--prebuilt', EMPTY_SURVEY, *opts, survey=False)
+        proofs = [os.path.join(d, n) for d, _, ns in os.walk(os.environ['REPRODUCIBLE_IPA_HOME']) for n in ns if n.endswith('.json')]
+        st = json.load(open(proofs[-1])) if proofs else None
+        return code, out, st, hashlib.sha256(open(theirs, "rb").read()).hexdigest(), hashlib.sha256(open(sh, "rb").read()).hexdigest()
+
+    def test_partly_linked_archive_is_settled_by_its_mapped_members_and_keeps_differs(self):
+        code, out, st, _, _ = self.partial()
+        self.assertNotEqual(code, 0, out); self.assertEqual(st['predicate']['result'], 'DIFFERS')   # the whole archive
+        lm = st['predicate']['linked_members']
+        self.assertTrue(lm['settled'], lm); self.assertIn('linked members: 2 of 2 byte for byte (link map sha256 ', out)
+        self.assertIn('compiler_builtins-c9.cgu.058.rcgu.o', lm['members'])      # data only, no function: still linked
+        why = {d['member']: d['reason'] for d in lm['differing']}
+        self.assertEqual(set(why), {'lib.rmeta', 'cpu_model.o'}, why)
+        self.assertIn('ELF object (x86-64)', why['cpu_model.o']); self.assertIn('crate metadata (lib.rmeta), not in the link map', why['lib.rmeta'])
+        self.assertIn('cpu_model.o', out)                                          # named per member, not "no wasm"
+        self.assertNotIn('NOT REBUILT', out)
+
+    def test_partly_linked_a_linked_member_that_differs_is_not_settled(self):
+        code, out, st, _, _ = self.partial(ours_members=[
+            ('compiler_builtins-c9.cgu.001.rcgu.o', wasm_object([self.FMT])),
+            ('compiler_builtins-c9.cgu.058.rcgu.o', wasm_object([], [], b'exp2f table'))])
+        lm = st['predicate']['linked_members']
+        self.assertFalse(lm['settled']); self.assertIn('NOT SETTLED', out)
+        self.assertIn('linked member compiler_builtins-c9.cgu.001.rcgu.o differs', ' '.join(lm['problems']))
+
+    def test_partly_linked_a_member_missing_from_the_rebuild_is_not_settled(self):
+        code, out, st, _, _ = self.partial(ours_members=[('compiler_builtins-c9.cgu.001.rcgu.o', wasm_object([self.PAD]))])
+        lm = st['predicate']['linked_members']
+        self.assertFalse(lm['settled']); self.assertIn('cgu.058.rcgu.o is not in our rebuild', ' '.join(lm['problems']))
+
+    def test_partly_linked_a_map_of_another_output_is_not_settled(self):
+        other = wasm_module(['image_lib::other::h2222222222222222'], imports=3, data=b'another link')
+        _, out, st, _, _ = self.partial(link_output=other, shipped=other)          # sections are not the map's
+        self.assertFalse(st['predicate']['linked_members']['settled'])
+        self.assertIn('the map is not of this link output', out)
+        _, out, st, _, _ = self.partial(shipped=other)                            # the link output is not the shipped file
+        self.assertFalse(st['predicate']['linked_members']['settled'])
+        self.assertIn('neither the link output nor the end of its run is the shipped file', out)
+
+    # the map bound to the link output by content; the run end bound to it by a run log
+
+    def code_module(self, bodies, exports=b'', names=()):
+        """A module with one function type, len(bodies) functions and a code section of these bodies (and a name
+        section naming the functions `names`, if given)."""
+        body = b''.join(uleb(len(x)) + x for x in bodies)
+        ns = b''
+        if names:
+            fn = uleb(len(names)) + b''.join(uleb(k) + uleb(len(n.encode())) + n.encode() for k, n in enumerate(names))
+            ns = wasm_section(0, b'\x04name' + b'\x01' + uleb(len(fn)) + fn)
+        return (b'\0asm\x01\0\0\0' + wasm_section(1, b'\x01\x60\x00\x01\x7f') +
+                wasm_section(3, uleb(len(bodies)) + b'\x00' * len(bodies)) + (wasm_section(7, exports) if exports else b'') +
+                wasm_section(10, uleb(len(bodies)) + body) + ns)
+
+    def test_review_2b_a_map_of_a_module_with_the_same_section_table_does_not_settle(self):
+        a = wasm_module(['core::fmt::Formatter::pad::h0123456789abcdef'], imports=1, data=b'linked')
+        b = wasm_module(['core::fmt::Formatter::paX::h0123456789abcdef'], imports=1, data=b'LINKED')
+        self.assertEqual(len(a), len(b))
+        _, out, st, *_ = self.partial(map_module=a, link_output=b, shipped=b)
+        self.assertFalse(st['predicate']['linked_members']['settled'], out)
+        self.assertIn('does not have there', out)
+
+    def test_a_map_of_other_function_bodies_with_the_same_section_table_does_not_settle(self):
+        a = self.code_module([b'\x00\x41\x01\x0b', b'\x00\x41\x02\x0b'])           # bodies of 4 and 4 bytes
+        b = self.code_module([b'\x00\x41\x01\x01\x0b', b'\x00\x01\x0b'])            # 5 and 3: the same section table
+        self.assertEqual(wasm_layout_of(a), wasm_layout_of(b)); self.assertNotEqual(a, b)
+        _, out, st, *_ = self.partial(map_module=a, link_output=b, shipped=b)
+        self.assertFalse(st['predicate']['linked_members']['settled'], out)
+        self.assertIn('function bodies are not the link output', out)
+        _, out, st, *_ = self.partial(map_module=a, link_output=a, shipped=a)
+        self.assertTrue(st['predicate']['linked_members']['settled'], out)
+        self.assertEqual(st['predicate']['linked_members']['map_bound']['function_bodies'], 2)
+
+    def test_review_3b_a_run_end_unrelated_to_the_link_output_does_not_settle(self):
+        lo = self.code_module([b'\x00\x41\x01\x0b'])
+        unrelated = self.code_module([b'\x00\x41\x63\x0b'], exports=b'\x01\x01f\x00\x00')
+        _, out, st, *_ = self.partial(map_module=lo, link_output=lo, shipped=unrelated, run_end=unrelated)
+        lm = st['predicate']['linked_members']
+        self.assertFalse(lm['settled'], out); self.assertIn('no replay', out)
+
+    def test_review_3c_a_run_end_that_is_not_wasm_does_not_settle(self):
+        _, out, st, *_ = self.partial(shipped=b'not wasm at all', run_end=b'not wasm at all')
+        self.assertFalse(st['predicate']['linked_members']['settled'], out); self.assertIn('the run end is not a WASM module', out)
+
+    def test_a_run_end_needs_a_run_log_and_keeps_it_and_the_replay_tools_beside_the_proof(self):
+        lo = self.code_module([b'\x00\x41\x01\x0b']); end = lo + b'\x00\x04\x03wbg'
+        t, s_ = self.fake_tools(); ex = self.replay(t, s_, 'bindgen')
+        _, out, st, *_ = self.partial(map_module=lo, link_output=lo, shipped=end, run_end=end, run_log=None, extra=ex)
+        self.assertFalse(st['predicate']['linked_members']['settled'], out); self.assertIn('no run log', out)
+        _, out, st, *_ = self.partial(map_module=lo, link_output=lo, shipped=end, run_end=end, extra=ex)
+        lm = st['predicate']['linked_members']; self.assertTrue(lm['settled'], out)
+        rs = lm['run_step']; self.assertEqual(rs['tool_lines'], ['wasm-bindgen 0.2.95 --target nodejs (no wasm-opt)'])
+        d = [dp for dp, _, ns in os.walk(os.path.join(self.tmp, 'home')) for n in ns if n == rs['log_file']]
+        self.assertEqual(len(d), 1)
+        self.assertEqual(hashlib.sha256(open(os.path.join(d[0], rs['log_file']), 'rb').read()).hexdigest(), rs['log_sha256'])
+        tl = rs['replay']['tools'][0]
+        self.assertEqual(hashlib.sha256(open(os.path.join(d[0], tl['file']), 'rb').read()).hexdigest(), tl['tarball_sha256'])
+        self.assertEqual((tl['release_url'] + '.sha256', tl['sum_url'], tl['sum_from']),
+                         (tl['sum_url'], tl['sum_url'], 'fetched from the release'))
+
+    # crafted records and logs: with no replay, none of them settles
+
+    WB = b'wasm-bindgen 0.2.95 --target nodejs (no wasm-opt)\n'
+    LO3 = [b'\x00\x41\x01\x0b', b'\x00\x41\x02\x0b', b'\x00\x10\x00\x0b']   # const 1; const 2; call 0
+
+    def held(self, end, **kw):
+        lo = self.code_module(self.LO3)
+        _, out, st, h, sh = self.partial(map_module=lo, link_output=lo, shipped=end, run_end=end, **kw)
+        self.assertFalse(st['predicate']['linked_members']['settled'], out)
+        self.assertIsNone(tool.linked_members_settled(st, sh))
+        return out, st, sh
+
+    def test_crafted_forged_shim_names_do_not_settle(self):
+        self.held(self.code_module([b'\x00\x41\xe3\x00\x0b', b'\x00\x41\x2a\x0b'], names=['steal externref shim', 'x multivalue shim']))
+        self.held(self.code_module([b'\x00\x41\xe3\x00\x0b'], names=['__externref_table_alloc']))
+
+    def test_crafted_no_log_text_turns_a_check_off(self):
+        unrelated = self.code_module([b'\x00\x41\xe3\x00\x0b'])
+        for log in (b'wasm-opt -O4 image_lib.wasm\n', b'# No wasm-opt here\nwasm-bindgen 0.2.95\n',
+                    b'wasm-bindgen 0.2.95 (without wasm-opt)\n', b'OPT=""\n', b'binaryen not installed\n'):
+            out, st, _ = self.held(unrelated, run_log=log)
+            self.assertNotIn('optimiser', st['predicate']['linked_members']['run_step'])
+
+    def test_crafted_order_repeats_and_call_targets_count(self):
+        self.held(self.code_module(list(reversed(self.LO3))))
+        self.held(self.code_module([b'\x00\x41\x01\x0b'] * 5))
+        self.held(self.code_module([b'\x00\x41\x01\x0b', b'\x00\x41\x02\x0b', b'\x00\x10\x01\x0b']))   # call 1, not 0
+
+    def test_crafted_a_hand_edited_record_does_not_pass_the_gate(self):
+        out, st, sh = self.held(self.code_module([b'\x00\x41\xe3\x00\x0b']))
+        s2 = copy.deepcopy(st); l = s2['predicate']['linked_members']
+        l['settled'] = True; l['problems'] = []; l['run_step']['optimiser'] = True
+        self.assertIsNone(tool.linked_members_settled(s2, sh))
+
+    # wasm-opt: replayed from a published binaryen release, never taken from a log
+
+    def fake_binaryen(self, sha_ok=True):
+        """A binaryen tarball whose bin/wasm-opt appends a custom section to its input, and its .sha256."""
+        import io, tarfile
+        sc = (b'#!/bin/sh\nif [ "$1" = "--version" ]; then echo "wasm-opt version 999 (fake)"; exit 0; fi\n'
+              b'eval "out=\\${$(($#-1))}"; eval "in=\\${$#}"; cat "$in" > "$out"; printf \'\\000\\004\\003opt\' >> "$out"\n')
+        bio = io.BytesIO()
+        with tarfile.open(fileobj=bio, mode='w:gz') as tf:
+            ti = tarfile.TarInfo('binaryen-version_999/bin/wasm-opt'); ti.size = len(sc); ti.mode = 0o755
+            tf.addfile(ti, io.BytesIO(sc))
+        tb = bio.getvalue(); name = 'binaryen-version_999-arm64-macos.tar.gz'
+        t = self.put('binaryen/' + name, tb, root=self.tmp)
+        h = hashlib.sha256(tb).hexdigest() if sha_ok else '0' * 64
+        s_ = self.put('binaryen/' + name + '.sha256', f'{h}  {name}\n'.encode(), root=self.tmp)
+        return t, s_
+
+    # every step after the link is run again from tool releases checked against their published sums
+
+    def fake_tools(self, sha_ok=True, folder='rel'):
+        """A tool tarball with bin/fake-bindgen and bin/fake-opt (each copies {in} to {outdir} with a custom section
+        appended), and the URL of its release, whose .sha256 the fake release publishes (wrong unless sha_ok)."""
+        import io, tarfile
+        def prog(tag, out):
+            return (b'#!/bin/sh\nif [ "$1" = "--version" ]; then echo "' + tag + b' 9.9 (fake)"; exit 0; fi\n'
+                    b'cat "$1" > "$2/' + out + b'"; printf \'\\000\\004\\003' + tag[5:8] + b'\' >> "$2/' + out + b'"\n')
+        bio = io.BytesIO()
+        with tarfile.open(fileobj=bio, mode='w:gz') as tf:
+            for nm, sc in (('fake-bindgen', prog(b'fake-wbg', b'm_bg.wasm')), ('fake-opt', prog(b'fake-opt', b'm.wasm'))):
+                ti = tarfile.TarInfo('tools-9.9/bin/' + nm); ti.size = len(sc); ti.mode = 0o755; tf.addfile(ti, io.BytesIO(sc))
+        tb = bio.getvalue(); name = 'tools-9.9-arm64-macos.tar.gz'
+        t = self.put(folder + '/' + name, tb, root=self.tmp)
+        h = hashlib.sha256(tb).hexdigest() if sha_ok else '0' * 64
+        url = f'https://github.com/test-org/fake-tools/releases/download/{folder}/{name}'
+        self.published[url + '.sha256'] = f'{h}  {name}\n'
+        return t, url
+
+    def replay(self, t, s_, *steps):
+        ex = ['--replay-tool', f'{t}={s_}']
+        for st in steps: ex.append('--replay-step=fake-' + st + ' {in} {outdir}')
+        return ex
+
+    def test_every_step_after_the_link_is_replayed_and_must_give_the_shipped_bytes(self):
+        lo = self.code_module(self.LO3); end = lo + b'\x00\x04\x03wbg' + b'\x00\x04\x03opt'
+        t, s_ = self.fake_tools()
+        _, out, st, h, sh = self.partial(map_module=lo, link_output=lo, shipped=end, run_end=end, run_log=b'anything\n',
+                                         extra=self.replay(t, s_, 'bindgen', 'opt'))
+        lm = st['predicate']['linked_members']; self.assertTrue(lm['settled'], out)
+        rp = lm['run_step']['replay']
+        self.assertEqual((rp['same'], rp['versions']), (True, ['fake-wbg 9.9 (fake)', 'fake-opt 9.9 (fake)']))
+        self.assertIsNotNone(tool.linked_members_settled(st, sh))
+        self.held(end, extra=self.replay(t, s_, 'bindgen'))                       # one step left out: not the run end
+        self.held(end, extra=self.replay(t, s_, 'opt', 'bindgen'))                # steps in another order
+        other = self.code_module([b'\x00\x41\xe3\x00\x0b']) + b'\x00\x04\x03wbg' + b'\x00\x04\x03opt'
+        self.held(other, extra=self.replay(t, s_, 'bindgen', 'opt'))
+        out, *_ = self.held(end, extra=['--replay-tool', f'{t}={s_}', '--replay-step=/bin/cp {in} {outdir}/x.wasm'])
+        self.assertIn('the program is named by a path', out)
+        out, *_ = self.held(end, extra=['--replay-tool', f'{t}={s_}', '--replay-step=cp {in} {outdir}/x.wasm'])
+        self.assertIn('is not one program of the checked tool tarballs', out)
+        t2, s2 = self.fake_tools(sha_ok=False, folder='rel2')
+        out, *_ = self.held(end, extra=self.replay(t2, s2, 'bindgen', 'opt'))
+        self.assertIn('is not the tarball its release publishes', out)
+        s3 = copy.deepcopy(st); s3['predicate']['linked_members']['run_step']['replay']['tools'][0]['tarball_sha256'] = '1' * 64
+        self.assertIsNone(tool.linked_members_settled(s3, sh))
+
+    # wasm-ld --trace where the linker cannot write a map
+
+    # crafted sums, steps and tarballs: every one is refused
+
+    def own_tarball(self, name, script, folder='own', publish=True):
+        import io, tarfile
+        bio = io.BytesIO()
+        with tarfile.open(fileobj=bio, mode='w:gz') as tf:
+            ti = tarfile.TarInfo('rel/bin/' + name); ti.size = len(script); ti.mode = 0o755; tf.addfile(ti, io.BytesIO(script))
+        tb = bio.getvalue(); tn = f'{name}-1.0.tar.gz'
+        t = self.put(f'{folder}/{tn}', tb, root=self.tmp)
+        s_ = self.put(f'{folder}/{tn}.sha256', f'{hashlib.sha256(tb).hexdigest()}  {tn}\n'.encode(), root=self.tmp)
+        url = f'https://github.com/test-org/own/releases/download/{folder}/{tn}'
+        if publish: self.published[url + '.sha256'] = f'{hashlib.sha256(tb).hexdigest()}  {tn}\n'
+        return t, s_, url
+
+    def test_crafted_a_sum_file_of_the_operator_never_settles(self):
+        end = self.code_module(self.LO3) + b'\x00\x04\x03wbg'
+        t, u = self.fake_tools(sha_ok=False, folder='bad'); self.held(end, extra=self.replay(t, u, 'bindgen'))     # 1a
+        t, _ = self.fake_tools(folder='b2')
+        s_ = self.put('b2/x.sha256', f'{hashlib.sha256(open(t, "rb").read()).hexdigest()}  {os.path.basename(t)}\n'.encode(), root=self.tmp)
+        out, *_ = self.held(end, extra=self.replay(t, s_, 'bindgen'))                                         # 1b: a file, not a URL
+        outside = self.put('elsewhere/shipped.wasm', self.code_module([b'\x00\x41\xe3\x00\x0b']), root=self.tmp)
+        sc = (b'#!/bin/sh\n[ "$1" = "--version" ] && { echo "wasm-opt version 116"; exit 0; }\ncat "' + outside.encode() +
+              b'" > "$2/o.wasm"\n')
+        t, s_, u = self.own_tarball('wasm-opt', sc, publish=False)
+        end = open(outside, 'rb').read()
+        self.held(end, extra=['--replay-tool', f'{t}={s_}', '--replay-step=wasm-opt {in} {outdir}'])         # 1c: home-made pair
+        out, *_ = self.held(end, extra=['--replay-tool', f'{t}={u}', '--replay-step=wasm-opt {in} {outdir}'])  # nothing published
+        self.assertIn('no published sum could be read from the release', out)
+        u2 = 'https://github.com/WebAssembly/binaryen/releases/download/version_116/binaryen-version_116-arm64-macos.tar.gz'
+        t2 = self.put('pin/binaryen-version_116-arm64-macos.tar.gz', open(t, 'rb').read(), root=self.tmp)
+        out, *_ = self.held(end, extra=['--replay-tool', f'{t2}={u2}', '--replay-step=wasm-opt {in} {outdir}'])
+        self.assertIn('is not the tarball its release publishes (pinned in the tool)', out)                    # pinned sum wins
+
+    def test_crafted_a_published_release_program_still_cannot_read_outside_its_folder(self):
+        outside = self.put('elsewhere/shipped.wasm', self.code_module([b'\x00\x41\xe3\x00\x0b']), root=self.tmp)
+        sc = (b'#!/bin/sh\n[ "$1" = "--version" ] && { echo "wasm-opt version 116"; exit 0; }\ncat "' + outside.encode() +
+              b'" > "$2/o.wasm"\n')
+        t, _, u = self.own_tarball('wasm-opt', sc, folder='pub')
+        out, *_ = self.held(open(outside, 'rb').read(), extra=['--replay-tool', f'{t}={u}', '--replay-step=wasm-opt {in} {outdir}'])
+        self.assertIn('step 1 failed', out)                                                                   # sandbox-exec refuses
+
+    def test_crafted_steps_name_no_file_outside(self):
+        t, u = self.fake_tools(folder='p')
+        end = self.code_module(self.LO3) + b'\x00\x04\x03wbg'
+        for step in ('/bin/cp {in} {outdir}/x.wasm', 'cp {in} {outdir}/x.wasm', '../../bin/fake-bindgen {in} {outdir}',
+                     'env fake-bindgen {in} {outdir}'):
+            self.held(end, extra=['--replay-tool', f'{t}={u}', '--replay-step=' + step])
+        other = self.code_module([b'\x00\x41\xe3\x00\x0b'])
+        ext = self.put('outside/other.wasm', other, root=self.tmp)
+        for step, why in ((f'fake-bindgen {ext} {{outdir}} {{in}}', 'names a file outside the step'),
+                          ('fake-bindgen {in} {outdir} --pass-arg=k@{in}', 'a placeholder inside another argument'),
+                          (f'fake-bindgen {{in}} {{outdir}} --pass-arg=k@{ext}', 'names a file outside the step'),
+                          ('fake-bindgen {in} {outdir}/../..', 'leaves the output folder'),
+                          ('fake-bindgen {outdir}', '{in} is not a whole argument')):
+            out, *_ = self.held(other + b'\x00\x04\x03wbg', extra=['--replay-tool', f'{t}={u}', '--replay-step=' + step])
+            self.assertIn(why, out)
+
+    def test_crafted_an_absolute_link_in_a_tarball_is_refused(self):
+        import io, tarfile
+        bio = io.BytesIO()
+        with tarfile.open(fileobj=bio, mode='w:gz') as tf:
+            ti = tarfile.TarInfo('rel/bin/wasm-opt'); ti.type = tarfile.SYMTYPE; ti.linkname = '/bin/cp'; tf.addfile(ti)
+        tb = bio.getvalue(); tn = 'sym-1.0.tar.gz'; t = self.put('sym/' + tn, tb, root=self.tmp)
+        u = 'https://github.com/test-org/own/releases/download/sym/' + tn; self.published[u + '.sha256'] = f'{hashlib.sha256(tb).hexdigest()}  {tn}\n'
+        out, *_ = self.held(self.code_module(self.LO3) + b'\x00\x04\x03wbg', extra=['--replay-tool', f'{t}={u}', '--replay-step=wasm-opt {in} {outdir}/x.wasm'])
+        self.assertIn('a path outside itself', out)
+
+    def test_crafted_the_gate_takes_no_tool_record_without_its_release_sum(self):
+        lo = self.code_module(self.LO3); end = lo + b'\x00\x04\x03wbg'
+        t, u = self.fake_tools(folder='g')
+        _, out, st, h, sh = self.partial(map_module=lo, link_output=lo, shipped=end, run_end=end, run_log=b'x\n', extra=self.replay(t, u, 'bindgen'))
+        self.assertIsNotNone(tool.linked_members_settled(st, sh), out)
+        for k, v in (('sum_from', 'a file'), ('published_sum_line', None), ('release_url', u.replace('/g/', '/h/')),
+                     ('sum_url', '/tmp/x.sha256'), ('release_url', '/tmp/' + os.path.basename(u))):
+            s2 = copy.deepcopy(st); s2['predicate']['linked_members']['run_step']['replay']['tools'][0][k] = v
+            self.assertIsNone(tool.linked_members_settled(s2, sh), k)
+
+    # a replay tool from a crates.io crate, built with cargo install --locked under a recorded Rust version
+
+    def test_a_crate_tool_settles_only_with_the_crates_io_index_cksum(self):
+        lo = self.code_module(self.LO3); end = lo + b'\x00\x04\x03wbg'
+        sc = (b'#!/bin/sh\nif [ "$1" = "--version" ]; then echo "wasm-bindgen 9.9 (crate)"; exit 0; fi\n'
+              b'cat "$1" > "$2/m_bg.wasm"; printf \'\\000\\004\\003wbg\' >> "$2/m_bg.wasm"\n')
+        cr = self.put('crates/wasm-bindgen-cli-9.9.0.crate', b'the crate source', root=self.tmp)
+        bn = self.put('crates/bin/wasm-bindgen', sc, root=self.tmp)
+        ex = ['--replay-crate', f'{cr}={bn}=1.83.0', '--replay-step=wasm-bindgen {in} {outdir}']
+        good = json.dumps(dict(name='wasm-bindgen-cli', vers='9.9.0', cksum=hashlib.sha256(b'the crate source').hexdigest()))
+        self.index['wasm-bindgen-cli'] = json.dumps(dict(name='wasm-bindgen-cli', vers='9.8.0', cksum='1' * 64)) + '\n' + good + '\n'
+        _, out, st, h, sh = self.partial(map_module=lo, link_output=lo, shipped=end, run_end=end, run_log=b'x\n', extra=ex)
+        lm = st['predicate']['linked_members']; self.assertTrue(lm['settled'], out)
+        t = lm['run_step']['replay']['tools'][0]
+        self.assertEqual((t['kind'], t['crate'], t['version'], t['rust_version'], t['index_url']),
+                         ('crate', 'wasm-bindgen-cli', '9.9.0', '1.83.0', 'https://index.crates.io/wa/sm/wasm-bindgen-cli'))
+        self.assertEqual((t['crate_sha256'], t['binary_sha256']), (t['index_cksum'], hashlib.sha256(sc).hexdigest()))
+        d = [dp for dp, _, ns in os.walk(os.path.join(self.tmp, 'home')) for n in ns if n == t['file']]
+        self.assertEqual(hashlib.sha256(open(os.path.join(d[0], t['file']), 'rb').read()).hexdigest(), t['binary_sha256'])
+        self.assertIsNotNone(tool.linked_members_settled(st, sh))
+        for k, v in (('index_cksum', '2' * 64), ('rust_version', ''), ('built_with', 'cargo install')):
+            s2 = copy.deepcopy(st); s2['predicate']['linked_members']['run_step']['replay']['tools'][0][k] = v
+            self.assertIsNone(tool.linked_members_settled(s2, sh), k)
+        self.index['wasm-bindgen-cli'] = good.replace(hashlib.sha256(b'the crate source').hexdigest(), '3' * 64)
+        out, *_ = self.held(end, run_log=b'x\n', extra=ex)                    # the crate's sum is not the index cksum
+        self.assertIn('the crate is not the one the crates.io index names', out)
+        self.index.clear()
+        out, *_ = self.held(end, run_log=b'x\n', extra=ex)
+        self.assertIn('no cksum in the crates.io index', out)
+
+    TRACE = ('LIB(compiler_builtins-c9.cgu.001.rcgu.o)\nLIB(compiler_builtins-c9.cgu.058.rcgu.o)\n'
+             '<internal>\n/tmp/own.o\n')
+
+    def test_a_trace_stands_in_for_the_map_when_every_loaded_member_is_reproduced(self):
+        _, out, st, h, sh = self.partial(trace=self.TRACE, no_map_reason='the linker of this version crashes on it')
+        lm = st['predicate']['linked_members']; self.assertTrue(lm['settled'], out)
+        self.assertEqual(lm['note'], 'list from --trace, no map: the linker of this version crashes on it')
+        self.assertEqual(lm['list_from'], '--trace'); self.assertEqual(lm['linked'], 2)
+        self.assertIn('list from --trace, no map', out)
+        self.assertIsNotNone(tool.linked_members_settled(st, sh))
+        d = [dp for dp, _, ns in os.walk(os.path.join(self.tmp, 'home')) for n in ns if n == lm['trace_file']]
+        self.assertEqual(len(d), 1)
+        s2 = copy.deepcopy(st); s2['predicate']['linked_members'].pop('trace_file')
+        self.assertIsNone(tool.linked_members_settled(s2, sh))
+
+    def test_a_trace_needs_its_reason_and_a_loaded_member_that_differs_is_held(self):
+        _, out, st, *_ = self.partial(trace=self.TRACE)
+        self.assertFalse(st['predicate']['linked_members']['settled'], out); self.assertIn('--no-map-reason', out)
+        tr = self.TRACE + 'LIB(lib.rmeta)\n'                                   # loaded (then dropped): must be reproduced too
+        _, out, st, h, sh = self.partial(trace=tr, no_map_reason='crashes')
+        lm = st['predicate']['linked_members']
+        self.assertFalse(lm['settled'], out); self.assertIn('linked member lib.rmeta differs', out)
+        self.assertIsNone(tool.linked_members_settled(st, sh))
+
+    def test_a_trace_needs_the_run_end_to_be_the_shipped_module(self):
+        other = wasm_module(['x'], imports=2, data=b'other')
+        _, out, st, *_ = self.partial(trace=self.TRACE, no_map_reason='crashes', shipped=other)
+        self.assertFalse(st['predicate']['linked_members']['settled'], out)
+
+    def test_the_gate_needs_the_content_binding_and_the_run_step(self):
+        _, out, st, h, shipped = self.partial()
+        lm = st['predicate']['linked_members']; self.assertTrue(lm['settled'], out)
+        self.assertIsNotNone(tool.linked_members_settled(st, shipped))
+        old = copy.deepcopy(st); old['predicate']['linked_members'].pop('map_bound')          # a proof made before the fix
+        self.assertIsNone(tool.linked_members_settled(old, shipped))
+
+    def test_partly_linked_the_end_of_the_same_run_may_be_the_shipped_file(self):
+        lo = self.code_module([b'\x00\x41\x07\x0b'])
+        end = lo + b'\x00\x04\x03wbg'                                  # what the fake wasm-bindgen makes of it
+        t, s_ = self.fake_tools()
+        _, out, st, _, sh = self.partial(map_module=lo, link_output=lo, shipped=end, run_end=end, extra=self.replay(t, s_, 'bindgen'))
+        self.assertTrue(st['predicate']['linked_members']['settled'], out)
+        self.assertIsNotNone(tool.linked_members_settled(st, sh))
+        _, out, st, _, sh = self.partial(map_module=lo, link_output=lo, shipped=end, run_end=end)   # no replay: held
+        self.assertFalse(st['predicate']['linked_members']['settled'], out); self.assertIn('no replay', out)
+
+    def test_partly_linked_a_map_with_a_member_the_archive_does_not_have_is_not_settled(self):
+        lib = '/Users/runner/.rustup/toolchains/x/lib/rustlib/wasm32-unknown-unknown/lib/libcompiler_builtins-c9c90bfde2516fdc.rlib'
+        _, out, st, _, _ = self.partial(map_extra=[('CODE', f'{lib}(compiler_builtins-c9.cgu.999.rcgu.o)', 'ghost')])
+        lm = st['predicate']['linked_members']
+        self.assertFalse(lm['settled']); self.assertIn('cgu.999.rcgu.o, which the archive does not have', ' '.join(lm['problems']))
+
+    def test_partly_linked_the_gate_takes_it_only_for_the_mapped_shipped_file(self):
+        _, out, st, h, shipped = self.partial()
+        pool = {h: [st]}
+        state, detail, _, missing = tool.resolve(h, pool, 'compiler_builtins, inside image_lib', shipped=shipped)
+        self.assertEqual(state, 'rebuilt', detail); self.assertIn('linked members: 2 of 2 byte for byte', detail)
+        self.assertIn('none linked', detail)
+        state, detail, _, missing = tool.resolve(h, pool, 'compiler_builtins, inside another', shipped='ab' * 32)
+        self.assertEqual(state, 'missing'); self.assertIn('does not match', detail)
+        state, *_ = tool.resolve(h, pool, 'compiler_builtins, in an app')                  # no shipped file: whole archive
+        self.assertEqual(state, 'missing')
+        _, out, bad, h2, shipped2 = self.partial(ours_members=[('compiler_builtins-c9.cgu.001.rcgu.o', wasm_object([self.PAD]))])
+        self.assertEqual(tool.resolve(h2, {h2: [bad]}, 'x', shipped=shipped2)[0], 'missing')
+
+    # a linked WASM member that differs only in the compiler's name (its producers section)
+
+    def producers(self, text):
+        f = b'processed-by'; v = b'clang'; ver = text.encode()
+        return uleb(1) + uleb(len(f)) + f + uleb(1) + uleb(len(v)) + v + uleb(len(ver)) + ver
+
+    def rest_same(self, ours_code):
+        return [('compiler_builtins-c9.cgu.001.rcgu.o', ours_code),
+                ('compiler_builtins-c9.cgu.058.rcgu.o', wasm_object([], [], b'exp2f table'))]
+
+    def their_code(self):                                          # as partial() writes theirs, with a producers section
+        return wasm_object([self.PAD])
+
+    def test_producers_only_and_the_shipped_module_has_none_is_settled_and_said(self):
+        ours = wasm_object([self.PAD], [], self.producers('18.1.2 (alpine)'))
+        _, out, st, _, _ = self.partial(ours_members=self.rest_same(ours))
+        lm = st['predicate']['linked_members']
+        self.assertTrue(lm['settled'], out); self.assertEqual(st['predicate']['result'], 'DIFFERS')
+        self.assertIn("linked members: 2 of 2 equal (1 byte for byte, 1 except the compiler's name in the producers section; "
+                      "that section is not in the shipped module", out)
+        self.assertIn('ours "processed-by: clang 18.1.2 (alpine)"', out)
+
+    def test_producers_only_but_the_shipped_module_has_one_is_held(self):
+        module = wasm_module(['core::fmt::Formatter::pad::h0123456789abcdef'], imports=1, data=b'linked')
+        withp = module + wasm_section(0, self.producers('18.1.2'), 'producers')
+        ours = wasm_object([self.PAD], [], self.producers('18.1.2 (alpine)'))
+        _, out, st, _, _ = self.partial(ours_members=self.rest_same(ours), shipped=withp, link_output=withp, map_module=withp)
+        lm = st['predicate']['linked_members']
+        self.assertFalse(lm['settled'], out)
+        self.assertIn('only in its producers section, but the shipped module has a producers section', ' '.join(lm['problems']))
+
+    def test_producers_and_one_more_byte_is_held(self):
+        ours = wasm_object([self.PAD.replace('pad', 'paD')], [], self.producers('18.1.2 (alpine)'))
+        _, out, st, _, _ = self.partial(ours_members=self.rest_same(ours))
+        self.assertFalse(st['predicate']['linked_members']['settled'], out)
+
+    def test_another_custom_section_that_differs_is_held(self):
+        ours = wasm_object([self.PAD]) + wasm_section(0, b'+bulk-memory', 'target_features')
+        _, out, st, _, _ = self.partial(ours_members=self.rest_same(ours))
+        self.assertFalse(st['predicate']['linked_members']['settled'], out)
+
+    # a single linked object (wasi-libc's crt1-reactor.o): an archive of one member, the same rules
+
+    def single(self, ours_obj, beside=False):
+        theirs_o = wasm_object(['_initialize'], [], self.producers('Alpine clang 17.0.6'))
+        module = wasm_module(['_initialize', 'abort'] if beside else ['_initialize'], imports=1, data=b'reactor')
+        t = self.put('sysroot/lib/wasm32-wasi/crt1-reactor.o', theirs_o)
+        o = self.put('ours/crt1-reactor.o', ours_obj, root=self.tmp)
+        lo = self.put('build/parser.clang.wasm', module, root=self.tmp); sh = self.put('theirs/parser.wasm', module, root=self.tmp)
+        mp = os.path.join(self.tmp, 'parser.map')
+        entries = [('CODE', '/Users/runner/w/img/usr/share/wasi-sysroot/lib/wasm32-wasi/crt1-reactor.o', '_initialize')]
+        if beside:
+            lib = gnu_ar(('abort.o', wasm_object(['abort'])))
+            entries.append(('CODE', '/Users/runner/w/img/usr/share/wasi-sysroot/lib/wasm32-wasi/libc.a(abort.o)', 'abort'))
+            tl = self.put('sysroot/lib/wasm32-wasi/libc.a', lib); ol = self.put('ours/libc.a', lib, root=self.tmp)
+        with open(mp, 'w') as f: f.write(wasm_ld_map_text(module, entries))
+        opts = ['--source', 'https://github.com/WebAssembly/wasi-libc@c5264e2b', '--version', 'r0', '--prebuilt', EMPTY_SURVEY,
+                '--link-map', mp, '--link-output', lo, '--shipped', sh]
+        if beside: code, out = self.run_tool(tl, ol, *opts, '--linked-object', f'{t}={o}', survey=False)
+        else: code, out = self.run_tool(t, o, *opts, survey=False)
+        proofs = [os.path.join(d, n) for d, _, ns in os.walk(os.environ['REPRODUCIBLE_IPA_HOME']) for n in ns if n.endswith('.json')]
+        last = max(proofs, key=os.path.getmtime_ns) if hasattr(os.path, 'getmtime_ns') else max(proofs, key=lambda q: os.stat(q).st_mtime_ns)
+        return code, out, (json.load(open(last))['predicate'].get('linked_members') if proofs else None)
+
+    def test_a_single_linked_object_that_is_equal_is_settled(self):
+        code, out, lm = self.single(wasm_object(['_initialize'], [], self.producers('Alpine clang 17.0.6')))
+        self.assertEqual(code, 0, out); self.assertTrue(lm['settled'], out); self.assertEqual(lm['members'], ['crt1-reactor.o'])
+        self.assertIn('linked members: 1 of 1 byte for byte', out)
+
+    def test_a_single_linked_object_differing_only_in_producers_is_settled_and_said(self):
+        code, out, lm = self.single(wasm_object(['_initialize'], [], self.producers('17.0.6 (https://github.com/llvm/llvm-project)')))
+        self.assertTrue(lm['settled'], out)
+        self.assertIn("1 except the compiler's name in the producers section", out)
+
+    def test_a_single_linked_object_with_another_code_byte_is_held(self):
+        code, out, lm = self.single(wasm_object(['_initialize', 'x'], [], self.producers('Alpine clang 17.0.6')))
+        self.assertFalse(lm['settled'], out); self.assertIn('linked member crt1-reactor.o differs', ' '.join(lm['problems']))
+
+    def test_a_single_object_beside_the_archive_counts_with_it(self):
+        code, out, lm = self.single(wasm_object(['_initialize'], [], self.producers('17.0.6 (llvm)')), beside=True)
+        self.assertTrue(lm['settled'], out); self.assertEqual(sorted(lm['members']), ['abort.o', 'crt1-reactor.o'])
+        self.assertEqual(lm['objects'][0]['name'], 'crt1-reactor.o')
+        code, out, lm = self.single(wasm_object(['_initialize', 'y']), beside=True)
+        self.assertFalse(lm['settled'], out)
+
+    def test_the_link_map_wins_over_a_shared_name_in_the_survey(self):
+        # image_lib: panic_abort and panic_unwind both define __rust_start_panic; the map says panic_abort went in
+        tc = os.path.join(self.tmp, 'rustup', 'lib', 'rustlib', 'wasm32-unknown-unknown', 'lib')
+        pa = self.put('libpanic_abort-98cd9ad94b959fc3.rlib', gnu_ar(('panic_abort-98.cgu.0.rcgu.o', wasm_object([self.START]))), root=tc)
+        pu = self.put('libpanic_unwind-7f1c38215153cd4d.rlib', gnu_ar(('panic_unwind-7f.cgu.0.rcgu.o', wasm_object([self.START, 'x']))), root=tc)
+        cb = self.put('libcompiler_builtins-c9c90bfde2516fdc.rlib', gnu_ar(
+            ('compiler_builtins-c9.cgu.001.rcgu.o', wasm_object([self.PAD])),
+            ('compiler_builtins-c9.cgu.058.rcgu.o', wasm_object([], [], b'exp2f table'))), root=tc)
+        module = wasm_module([self.START, 'core::fmt::Formatter::pad::h0123456789abcdef'], imports=1)
+        wasm = self.put('out/image_lib.wasm', module, root=self.tmp)
+        root = os.path.join(self.tmp, 'rustup')
+        items, _ = self.survey_outputs(root, wasm)                               # by names alone: both count
+        self.assertTrue(items[os.path.basename(pu)]['linked']); self.assertIn(self.START, items[os.path.basename(pu)]['shared_names'])
+        mp = os.path.join(self.tmp, 'm', 'image_lib.wasm-ld.map'); os.makedirs(os.path.dirname(mp))
+        with open(mp, 'w') as f:
+            f.write(wasm_ld_map_text(module, [('CODE', f'{pa}(panic_abort-98.cgu.0.rcgu.o)', self.START),
+                                              ('CODE', f'{cb}(compiler_builtins-c9.cgu.001.rcgu.o)', self.PAD),
+                                              ('DATA', f'{cb}(compiler_builtins-c9.cgu.058.rcgu.o)', '.rodata.EXP2FT')]))
+        out = os.path.join(self.tmp, 'survey-m.json')
+        code, text = self.run_tool('survey', '--mac', '--inputs', root, '--outputs', wasm, '--linkmaps', mp, '-o', out, survey=False)
+        self.assertEqual(code, 0, text)
+        it = {os.path.basename(i['paths'][0]): i for i in json.load(open(out))['items']}
+        self.assertFalse(it[os.path.basename(pu)]['linked'], it[os.path.basename(pu)])
+        self.assertNotIn('shared_names', it[os.path.basename(pa)])
+        self.assertEqual(it[os.path.basename(pa)]['linked_by'], 'the link map')
+        self.assertEqual(it[os.path.basename(cb)]['linked_members'],                 # the data-only member too
+                         ['compiler_builtins-c9.cgu.001.rcgu.o', 'compiler_builtins-c9.cgu.058.rcgu.o'])
+
+    def test_with_a_map_a_stripped_module_links_only_the_rlibs_the_map_names(self):
+        # MetaMask bitcoindevkit: no name section, so every rustup rlib of the same rustc commit was guessed linked (25);
+        # the map names 9. And wasm-ld's own input "<internal>" is no file.
+        tc = os.path.join(self.tmp, 'rustup', 'lib', 'rustlib', 'wasm32-unknown-unknown', 'lib')
+        commit = b'/rustc/' + b'a' * 40 + b'/library/core/src/lib.rs'
+        core = self.put('libcore-413703d31ea26aba.rlib', gnu_ar(('core-41.core.0.rcgu.o', wasm_object(['core_fn'], [], commit))), root=tc)
+        getopts = self.put('libgetopts-dd9f967b1048e138.rlib', gnu_ar(('getopts-dd.0.rcgu.o', wasm_object(['getopts_fn'], [], commit + b'x'))), root=tc)
+        module = wasm_module([], imports=1, data=commit)                       # stripped: no name section
+        self.assertFalse(tool.wasm_function_names(module))
+        wasm = self.put('out/bitcoindevkit.wasm', module, root=self.tmp)
+        root = os.path.join(self.tmp, 'rustup')
+        items, _ = self.survey_outputs(root, wasm)                               # by the rustc commit alone: both count
+        self.assertTrue(items[os.path.basename(getopts)]['linked'])
+        mp = os.path.join(self.tmp, 'm', 'bitcoindevkit.wasm-ld.map'); os.makedirs(os.path.dirname(mp))
+        with open(mp, 'w') as f:
+            f.write(wasm_ld_map_text(module, [('DATA', f'{core}(core-41.core.0.rcgu.o)', '.rodata.x'),
+                                              ('DATA', '<internal>', '__stack_pointer')]))
+        out = os.path.join(self.tmp, 'survey-m.json')
+        code, text = self.run_tool('survey', '--mac', '--inputs', root, '--outputs', wasm, '--linkmaps', mp, '-o', out, survey=False)
+        self.assertEqual(code, 0, text)
+        s_ = json.load(open(out)); it = {os.path.basename(i['paths'][0]): i for i in s_['items']}
+        self.assertTrue(it[os.path.basename(core)]['linked']); self.assertEqual(it[os.path.basename(core)]['linked_by'], 'the link map')
+        self.assertFalse(it[os.path.basename(getopts)]['linked'], it[os.path.basename(getopts)])
+        self.assertEqual(it[os.path.basename(getopts)]['linked_by'], 'not in the link map')
+        self.assertEqual(s_['unknown'], [], s_['unknown'])
+
+    def test_lld_thinlto_temporaries_are_the_builds_own_objects(self):
+        # ld64.lld's map names the ThinLTO objects of the link /tmp/lto.tmp; they are gone after the link
+        self.lld_map('Mantle', '/tmp/lto.tmp', '/tmp/lto.tmp')
+        self.lld_map('Program', 'lto.tmp', '/private/tmp/x/lto.tmp.3.o')
+        s = json.load(open(self.survey('--mac')))
+        self.assertEqual(s['unknown'], [], s['unknown'])
+
+    def test_tiny_wasm_files_are_not_linked_by_chance(self):
+        # empty.wasm (8 bytes) and fuzzer corpus files of 8-17 bytes were counted as linked into programs
+        empty = b'\0asm\x01\0\0\0'; corpus = empty + bytes([1, 4, 1, 0x60, 0, 0, 3, 2, 1])
+        self.put('third_party/test/empty.wasm', empty); self.put('fuzz/corpus/a.wasm', corpus)
+        prog = self.put('out/Program', signed(executable(plain=b'x' + empty + corpus + b'y')), root=self.tmp)
+        items, _ = self.survey_outputs(self.inputs, prog)
+        self.assertFalse(items['empty.wasm']['linked']); self.assertFalse(items['a.wasm']['linked'])
+        self.linkmap()
+        body = b'head' + corpus + empty + b'tail' * 20
+        self.build = self.c.app('build-t', signed(executable()), **{'engine.bin': body})
+        self._copy = self.c.app('copy-t', signed(executable(), self.certificates), **{'engine.bin': body})
+        code, out = self.check(self.manifest(self.survey()))
+        self.assertEqual(code, 0, out)
+
+    def test_a_tiny_wasm_that_is_a_file_of_the_output_still_counts(self):
+        corpus = b'\0asm\x01\0\0\0' + bytes([1, 4, 1, 0x60, 0, 0])
+        self.put('w/small.wasm', corpus)
+        out = self.put('out/small.wasm', corpus, root=self.tmp)
+        items, _ = self.survey_outputs(self.inputs, out)
+        self.assertTrue(items['small.wasm']['linked'])
+
+    # WASM written in base64 inside JavaScript
+
+    def real_module(self):
+        # a whole module: type section (one func type), function, export and code sections, a name section
+        body = (wasm_section(1, b'\x01\x60\x00\x01\x7f') + wasm_section(3, b'\x01\x00') +
+                wasm_section(7, b'\x01\x03add\x00\x00') + wasm_section(10, b'\x01\x04\x00\x41\x2a\x0b'))
+        return b'\0asm\x01\0\0\0' + body + wasm_section(0, bytes(range(80)), 'producers')
+
+    def test_base64_wasm_in_javascript_is_found_whole(self):
+        import base64 as b64
+        m = self.real_module(); text = b64.b64encode(m)
+        js = b'const w = "' + text + b'"; const x = "AGFzbQEAAAAchance"; const y = "' + text[:len(text) // 2] + b'";'
+        u16 = ('var s="' + text.decode() + '";').encode('utf-16le')
+        hits = tool.base64_wasm(js)
+        self.assertEqual([(e, h) for e, _, h in hits], [('base64', m)])        # the chance string and the cut module: no
+        self.assertEqual([(e, h) for e, _, h in tool.base64_wasm(u16)], [('base64 utf-16le', m)])
+        self.assertEqual(tool.base64_wasm(('x' + text.decode()).encode('utf-16be'))[0][2], m)
+        self.assertFalse(tool.wasm_module_ok(m[:-3])); self.assertFalse(tool.wasm_module_ok(b'\0asm\x01\0\0\0\xff\x01\x00'))
+        self.assertTrue(tool.wasm_module_ok(m))
+
+    def test_base64_wasm_counts_where_the_app_holds_it(self):
+        import base64 as b64
+        m = self.real_module()
+        self.put('engine/marian.wasm', m)
+        self.linkmap()
+        js = b'module.exports = "data:application/wasm;base64,' + b64.b64encode(m) + b'";\n' + b'// pad ' * 20
+        self.build = self.c.app('build-b', signed(executable()), **{'web/engine.js': js})
+        self._copy = self.c.app('copy-b', signed(executable(), self.certificates), **{'web/engine.js': js})
+        code, out = self.check(self.manifest(self.survey()))
+        self.assertEqual(code, 3, out); self.assertIn('marian (wasm, embedded as base64 in web/engine.js)', out)
+
+    def test_the_survey_finds_base64_wasm_in_its_inputs_and_outputs(self):
+        # a module that exists only as base64 inside JavaScript (a parser in a JavaScript library) or
+        # inside a program (Node's js2c) is an item of the survey, counted in the app and matched to its proof by sha256
+        import base64 as b64
+        m = self.real_module()
+        js = b'module.exports = "data:application/wasm;base64,' + b64.b64encode(m) + b'";\n' + b'// pad ' * 20
+        self.put('node_modules/http-lib/lib/parser/parser-wasm.js', js)
+        sv = json.load(open(self.survey()))
+        it = [i for i in sv['items'] if i['sha256'] == hashlib.sha256(m).hexdigest()]
+        self.assertEqual(len(it), 1); self.assertEqual(it[0]['kind'], 'wasm')
+        self.assertTrue(it[0]['paths'][0].endswith('node_modules/http-lib/lib/parser/parser-wasm.js#base64@47'), it[0]['paths'])
+        self.linkmap()
+        self.build = self.c.app('build-c', signed(executable()), **{'web/engine.js': js})
+        self._copy = self.c.app('copy-c', signed(executable(), self.certificates), **{'web/engine.js': js})
+        code, out = self.check(self.manifest(self.survey()))
+        self.assertEqual(code, 3, out); self.assertIn('(wasm, embedded as base64 in web/engine.js)', out)
+        prog = b'\xcf\xfa\xed\xfe js2c: ' + b64.b64encode(m).decode().encode('utf-16le') + b' end'      # a program's js2c text
+        src = os.path.join(self.tmp, 'b64-src'); self.put('deps/http-lib.js', js, root=src)
+        out_ = self.put('out/node.bin', prog, root=self.tmp); lsv = os.path.join(self.tmp, 'b64.json')
+        code, text = self.run_tool('survey', '--inputs', src, '--outputs', out_, '-o', lsv); self.assertEqual(code, 0, text)
+        it = [i for i in json.load(open(lsv))['items'] if i['sha256'] == hashlib.sha256(m).hexdigest()]
+        self.assertTrue(it and it[0]['linked'], text)
+        tiny = b64.b64encode(b'\0asm\x01\0\0\0')                       # a few bytes: no item (they prove no link)
+        self.put('node_modules/x/tiny.js', b'"' + tiny + b'"')
+        self.assertFalse([i for i in json.load(open(self.survey()))['items'] if i['size'] == 8])
+
+    def test_base64_chance_and_cut_modules_do_not_count(self):
+        import base64 as b64
+        m = self.real_module()
+        self.put('engine/marian.wasm', m)
+        self.linkmap()
+        js = b'a="AGFzbQEAAAABBQ"; b="' + b64.b64encode(m)[:-8] + b'";' + b'// pad ' * 20
+        self.build = self.c.app('build-c', signed(executable()), **{'web/engine.js': js})
+        self._copy = self.c.app('copy-c', signed(executable(), self.certificates), **{'web/engine.js': js})
+        code, out = self.check(self.manifest(self.survey()))
+        self.assertEqual(code, 0, out)
+
+    def test_wasm_scan_lists_distinct_modules_and_their_places(self):
+        import base64 as b64
+        m = self.real_module(); text = b64.b64encode(m)
+        d = os.path.join(self.tmp, 'scan'); os.makedirs(d)
+        open(os.path.join(d, 'a.js'), 'wb').write(b'x="' + text + b'";y="' + text + b'";')
+        open(os.path.join(d, 'm.wasm'), 'wb').write(m)
+        open(os.path.join(d, 'empty.wasm'), 'wb').write(b'\0asm\x01\0\0\0')
+        mods = tool.wasm_scan([d])
+        e = next(x for x in mods if x['sha256'] == hashlib.sha256(m).hexdigest())
+        self.assertEqual(sorted((p['file'], p['how']) for p in e['places']), [('a.js', 'base64'), ('a.js', 'base64'), ('m.wasm', 'file')])
+        self.assertEqual(len(mods), 2)                               # m, and the empty module as a file of its own
+
+    def pak(self, *resources):
+        """A Chromium .pak file, format 5: [(id, bytes)]."""
+        head = struct.pack('<IIHH', 5, 1, len(resources), 0); off = 12 + (len(resources) + 1) * 6
+        table = b''; body = b''
+        for rid, b in resources: table += struct.pack('<HI', rid, off + len(body)); body += b
+        return head + table + struct.pack('<HI', 0, off + len(body)) + body
+
+    def test_wasm_scan_finds_raw_modules_and_modules_in_pak_resources(self):
+        # Brave: brave_resources.pak / resources.pak hold modules raw (and Chromium packs may gzip or brotli them)
+        m = self.real_module(); g = wasm_module(['inside::gzip::h3333333333333333'] * 1, data=b'g' * 80)
+        gz = zlib.compressobj(9, zlib.DEFLATED, 31); gzb = gz.compress(g) + gz.flush()
+        d = os.path.join(self.tmp, 'pak'); os.makedirs(d)
+        open(os.path.join(d, 'resources.pak'), 'wb').write(self.pak(
+            (101, b'<html>' + m + b'</html>'), (102, gzb), (103, b'\x1e\x9b' + bytes(6) + b'brotli body'),
+            (104, b'\0asm\x01\0\0\0' + b'\x01\x7f junk after a header')))
+        open(os.path.join(d, 'Program'), 'wb').write(b'\xcf\xfa\xed\xfe' + bytes(40) + m + b'\xff' * 9)
+        notes = []; mods = tool.wasm_scan([d], notes)
+        by = {e['sha256']: sorted((p['file'], p['how']) for p in e['places']) for e in mods}
+        self.assertEqual(by[hashlib.sha256(m).hexdigest()], [('Program', 'raw'), ('resources.pak', 'raw')])
+        self.assertEqual(by[hashlib.sha256(g).hexdigest()], [('resources.pak#102', 'pak gzip, file')])
+        self.assertEqual(len(mods), 2, by)                           # the bare header with junk is no module
+        self.assertEqual(notes, ['resources.pak resource 103: brotli, not opened'])
+        code, out = self.c.run_tool('wasm-scan', d, survey=False)
+        self.assertIn('NOT SEARCHED: resources.pak resource 103: brotli, not opened', out)
+
+    # Hermes keeps its strings one after another: a module's base64 may run straight on into more base64
+
+    def module_of(self, n, pad_to3=True):
+        m = wasm_module(['m%d::f::h%016d' % (n, n)], data=bytes([65 + n]) * (40 + n))
+        while pad_to3 and len(m) % 3: m = wasm_module(['m%d::f::h%016d' % (n, n)], data=bytes([65 + n]) * (40 + n + len(m) % 3 * 7))
+        return m
+
+    def test_base64_modules_back_to_back_in_one_run_are_both_found(self):
+        import base64 as b64
+        a, b = self.module_of(1), self.module_of(2)
+        self.assertEqual((len(a) % 3, len(b) % 3), (0, 0))               # no '=' between them: one run of base64
+        data = b'"' + b64.b64encode(a) + b64.b64encode(b) + b'"'
+        got = [m for _, _, m in tool.base64_wasm(data)]
+        self.assertEqual(got, [a, b])
+
+    def test_base64_module_followed_by_other_base64_text_is_found(self):
+        import base64 as b64
+        a = self.module_of(3)
+        data = b'\0' + b64.b64encode(a) + b64.b64encode(b'{"other": "json text in the next Hermes string"}') + b'\0'
+        self.assertEqual([m for _, _, m in tool.base64_wasm(data)], [a])
+        data16 = (b64.b64encode(a) + b'QUJD').decode().encode('utf-16le')
+        self.assertEqual([(e, m) for e, _, m in tool.base64_wasm(data16)], [('base64 utf-16le', a)])
+
+    def test_base64_utf16be_keeps_its_last_character_and_a_bare_start_is_too_short(self):
+        import base64 as b64
+        a = self.module_of(5)
+        text = b64.b64encode(a); self.assertNotIn(b'=', text)
+        be = b'\0"' + text.decode().encode('utf-16be') + b'\x41\x42'       # no '=', then a byte that is not zero
+        got = tool.base64_wasm(be)
+        self.assertEqual([(e, m) for e, _, m in got], [('base64 utf-16be', a)])
+        bad = []; self.assertEqual(tool.base64_wasm(b'x="AGFzbQ";', bad), [])
+        self.assertIn('too short', bad[0][2])
+
+    def test_a_cut_base64_module_is_reported_not_dropped(self):
+        import base64 as b64
+        a = self.module_of(4); text = b64.b64encode(a)[:-12]
+        bad = []
+        self.assertEqual(tool.base64_wasm(b'x="' + text + b'"', bad), [])
+        self.assertEqual(len(bad), 1); self.assertIn('runs past the end', bad[0][2])
+        d = os.path.join(self.tmp, 'cut'); os.makedirs(d); open(os.path.join(d, 'a.js'), 'wb').write(b'x="' + text + b'"')
+        code, out = self.c.run_tool('wasm-scan', d, survey=False)
+        self.assertIn('a.js: AGFzbQ found, not parsed (base64 @3)', out)
+
     def test_wasm_counts_when_the_app_holds_it(self):
         wasm = b'\0asm\x01\0\0\0' + bytes(range(256)) * 2
         self.put('examples/web/demo.wasm', b'\0asm\x01\0\0\0' + b'web demo only' * 20)   # not in the app: not counted
@@ -931,6 +1983,54 @@ class Prebuilt(unittest.TestCase):
         code, out = self.check(self.manifest(self.survey()))
         self.assertEqual(code, 3, out); self.assertIn('marian (wasm, embedded in engine.bin)', out)
         self.assertNotIn('demo', out.split('Prebuilt code')[1].split('INCOMPLETE')[0])
+
+    def test_a_compiler_runtime_with_a_stripped_output_and_no_map_is_not_known(self):
+        # Flutter 3.41.0 took os_version_check from Fuchsia clang's libclang_rt.ios.a; its output is stripped
+        # and there was no map, and the survey said "not linked". Not known is the only true answer then.
+        src = os.path.join(self.tmp, 'fl-src')
+        rt = self.put('buildtools/mac-arm64/clang/lib/clang/21/lib/darwin/libclang_rt.ios.a',
+                      ar(('os_version_check.c.o', macho_with([('___isPlatformVersionAtLeast', True)]))), root=src)
+        def run(out_bytes, name):
+            o = self.put(f'out/{name}/Flutter', out_bytes, root=self.tmp); sv = os.path.join(self.tmp, f'{name}.json')
+            code, text = self.run_tool('survey', '--inputs', src, '--outputs', o, '-o', sv); self.assertEqual(code, 0, text)
+            d = json.load(open(sv)); it = d['items'][0]
+            return d, it, text
+        d, it, text = run(macho_with([('_FlutterEngineRun', True)], [('__DATA', '__swift56_hooks')], 6), 'stripped')
+        self.assertFalse(it['linked']); self.assertIn('not known', it['linked_by'])
+        self.assertEqual([u['sha256'] for u in d['unknown']], [hashlib.sha256(open(rt, 'rb').read()).hexdigest()])
+        self.assertIn('libswiftCompatibility56.a (Xcode, seen by its __swift56_hooks section in the output)', d['xcode'])
+        d, it, _ = run(macho_with([('_FlutterEngineRun', True), ('___isPlatformVersionAtLeast', False)], (), 6), 'syms')
+        self.assertTrue(it['linked']); self.assertIn('symbols (no map): ___isPlatformVersionAtLeast', it['linked_by'])
+        self.assertEqual(d['unknown'], [])
+        d, it, _ = run(macho_with([('_FlutterEngineRun', True), ('_own_local', False)], (), 6), 'unstripped')
+        self.assertFalse(it['linked']); self.assertEqual(d['unknown'], []); self.assertEqual(d['xcode'], [])
+        d, it, _ = run(ar(('lib.o', macho_with([('_rust_fn', True)]))), 'rlib')   # an archive output keeps its symbols
+        self.assertFalse(it['linked']); self.assertEqual(d['unknown'], [])
+        xc = self.put('fl-src2/prebuilts/SDKs/XcodeDefault.xctoolchain/usr/lib/clang/16/lib/darwin/libclang_rt.ios.a',
+                      ar(('os_version_check.c.o', macho_with([('___isPlatformVersionAtLeast', True)]))), root=self.tmp)
+        o = self.put('out/x/Flutter', macho_with([('_FlutterEngineRun', True)], (), 6), root=self.tmp)
+        sv = os.path.join(self.tmp, 'xc.json')
+        code, text = self.run_tool('survey', '--inputs', os.path.join(self.tmp, 'fl-src2'), '--outputs', o, '-o', sv)
+        self.assertEqual(json.load(open(sv))['unknown'], [], text)                # Xcode's own copy: not asked
+
+    def test_two_modules_in_one_file_each_need_their_own_proof(self):
+        # two modules sit in one file of the app; they were
+        # taken as "the same code" and counted once. Only the same sha256 is the same code.
+        w1 = b'\0asm\x01\0\0\0' + bytes(range(256)) * 2
+        w2 = b'\0asm\x01\0\0\0' + bytes(range(255, -1, -1)) * 2
+        p1 = self.put('engine/picture.wasm', w1); p2 = self.put('engine/decoder.wasm', w2)
+        self.linkmap()
+        blob = b'head' + w1 + b'mid' + w2 + b'tail'
+        self.build = self.c.app('build3', signed(executable()), **{'addon.js': blob})
+        self._copy = self.c.app('copy3', signed(executable(), self.certificates), **{'addon.js': blob})
+        sv = self.survey()
+        self.rebuild(p1, w1, '--prebuilt', EMPTY_SURVEY)
+        code, out = self.check(self.manifest(sv))
+        self.assertEqual(code, 3, out); self.assertNotIn('counted once', out)
+        self.assertIn('decoder (wasm, embedded in addon.js): not rebuilt', out)
+        self.assertIn('picture (wasm, embedded in addon.js): rebuilt', out)
+        self.rebuild(p2, w2, '--prebuilt', EMPTY_SURVEY)
+        code, out = self.check(self.manifest(sv)); self.assertEqual(code, 0, out)
 
     def test_source_hint_from_the_package(self):
         lib = self.put('SourcePackages/artifacts/foo-swift/Foo/Foo.xcframework/ios-arm64/libfoo.a',
@@ -1136,20 +2236,254 @@ class Prebuilt(unittest.TestCase):
         self.assertEqual(s['unknown'], [])
         self.assertTrue(next(i for i in s['items'] if i['name'] == 'ffi')['linked'])
 
-    def test_two_prebuilt_variants_with_the_same_code(self):
+    CLANG_RT = 'third_party/llvm-build/Release+Asserts/lib/clang/23/lib/darwin/libclang_rt.osx.a'
+
+    def lld_map(self, name, *lines):
+        """A map shaped like ld64.lld's (and like linkinputs.py's list of what was given to it)."""
+        with open(os.path.join(self.maps, f'{name}.link-inputs.map'), 'w') as f:
+            f.write(f'# Path: /w/src/out/Default/{name}\n# Arch: arm64\n# Object files:\n[  0] linker synthesized\n')
+            for i, p in enumerate(lines, 1): f.write(f'[{i:5}] {p}\n')
+            f.write('# Sections:\n')
+
+    def test_a_ready_made_compiler_runtime_in_the_inputs_is_linked(self):
+        # Chromium's clang comes ready-made with its runtime inside the source tree: an archive of it that a link map
+        # names is prebuilt code that went in, not Xcode's toolchain (e.g. libclang_rt.osx.a)
+        rt = self.put(self.CLANG_RT, ar(('int_util.o', obj(b'rt-a', platform=1)), ('os_version_check.o', obj(b'rt-b', platform=1))))
+        self.lld_map('ShipIt', '/w/src/out/Default/obj/foo.o', rt)                                      # absolute
+        self.lld_map('Squirrel', '../../third_party/llvm-build/Release+Asserts/lib/clang/23/lib/darwin/libclang_rt.osx.a')
+        s = json.load(open(self.survey('--mac')))
+        it = next(i for i in s['items'] if i['name'] == 'clang_rt.osx')
+        self.assertTrue(it['linked'], s); self.assertEqual(s['xcode'], [])
+        self.assertNotIn('linked_members', it)                     # the map names the archive, not what was taken from it
+
+    def test_a_ready_made_compiler_runtime_only_by_a_relative_path(self):
+        self.put(self.CLANG_RT, ar(('int_util.o', obj(b'rt-a', platform=1))))
+        self.lld_map('Squirrel', '../../third_party/llvm-build/Release+Asserts/lib/clang/23/lib/darwin/libclang_rt.osx.a')
+        s = json.load(open(self.survey('--mac')))
+        self.assertTrue(next(i for i in s['items'] if i['name'] == 'clang_rt.osx')['linked'], s)
+
+    def test_the_members_a_real_link_map_names_are_kept(self):
+        rt = self.put(self.CLANG_RT, ar(('int_util.o', obj(b'rt-a', platform=1)), ('os_version_check.o', obj(b'rt-b', platform=1))))
+        self.lld_map('ShipIt', f'{rt}(os_version_check.o)')
+        self.lld_map('Squirrel', f'{rt}(os_version_check.o)', f'{rt}(int_util.o)')
+        s = json.load(open(self.survey('--mac')))
+        it = next(i for i in s['items'] if i['name'] == 'clang_rt.osx')
+        self.assertTrue(it['linked']); self.assertEqual(it['linked_members'], ['int_util.o', 'os_version_check.o'])
+
+    def test_a_ready_made_compiler_runtime_outside_the_inputs_is_unknown(self):
+        elsewhere = os.path.join(self.tmp, 'chromium', 'src', self.CLANG_RT)
+        os.makedirs(os.path.dirname(elsewhere)); open(elsewhere, 'wb').write(ar(('int_util.o', obj(b'rt-a', platform=1))))
+        self.lld_map('ShipIt', elsewhere)
+        s = json.load(open(self.survey('--mac')))
+        self.assertEqual(s['xcode'], []); self.assertEqual([u['path'] for u in s['unknown']], [elsewhere])
+
+    def test_xcode_toolchain_in_the_inputs_stays_the_toolchain(self):
+        # Bazel links Xcode's developer folder into the tree: Apple's runtime there is still the trusted toolchain
+        x = self.put('bazel-x/__bazel_developer_dir/Toolchains/XcodeDefault.xctoolchain/usr/lib/clang/17/lib/darwin/libclang_rt.ios.a',
+                     ar(('w.o', obj(b'apple rt'))))
+        self.linkmap(self.lib, 'XcodeDefault.xctoolchain/usr/lib/clang/17/lib/darwin/libclang_rt.ios.a')
+        s = json.load(open(self.survey()))
+        self.assertFalse(next(i for i in s['items'] if i['name'] == 'clang_rt.ios')['linked'])
+        self.assertEqual(s['xcode'], ['XcodeDefault.xctoolchain/usr/lib/clang/17/lib/darwin/libclang_rt.ios.a']); del x
+
+    def test_xcode_toolchain_outside_the_inputs_stays_the_toolchain(self):
+        x = '/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/lib/clang/17/lib/darwin/libclang_rt.ios.a'
+        self.linkmap(self.lib, x)
+        s = json.load(open(self.survey()))
+        self.assertEqual(s['xcode'], ['XcodeDefault.xctoolchain/usr/lib/clang/17/lib/darwin/libclang_rt.ios.a'])
+        self.assertTrue(s['items'][0]['linked']); self.assertEqual(s['unknown'], [])
+
+    def two_variants(self, in_app):
         bv = struct.pack('<6I', 0x32, 24, 2, 0x110000, 0x110000, 0)
         fw = signed(executable(plain=b'sdk!', extra=bv))
         a = self.put('A.xcframework/ios-arm64/A.framework/A', fw)
         self.put('AE.xcframework/ios-arm64/A.framework/A', fw + b'\0' * 16)          # another file, the same code
-        self.build = self.c.app('b5', signed(executable()), **{'Frameworks/A.framework/A': fw})
+        self.build = self.c.app('b5', signed(executable()), **{'Frameworks/A.framework/A': in_app(fw)})
         self._copy = self.c.app('c5', signed(executable(), self.certificates),
                                 **{'Frameworks/A.framework/A': signed(executable(plain=b'sdk!', extra=bv), self.certificates)})
         self.linkmap()
         sv = self.survey()
         self.rebuild(a, fw, '--prebuilt', EMPTY_SURVEY)
+        return fw, sv
+
+    def test_rule_11_reads_manifests_of_earlier_versions(self):
+        j = lambda x: json.dumps(x).encode()
+        one = dict(resolvableInputTypes=[{'a': 1}, {'b': 2}], typeSpecificMetadata=['x', 1, 'y', 2], systemProtocols=['p', 'q'], n=1)
+        two = dict(one, resolvableInputTypes=[{'b': 2}, {'a': 1}], typeSpecificMetadata=['y', 2, 'x', 1])
+        old = tool.actions_sha(j(one), first=True)
+        self.assertNotEqual(old, tool.actions_sha(j(one)))                     # what an earlier version wrote is another hash
+        self.assertEqual(old, tool.actions_sha(j(two), first=True))
+        for bad in (dict(two, n=2), dict(two, typeSpecificMetadata=['y', 1, 'x', 2]), dict(two, systemProtocols=['q', 'p'])):
+            self.assertNotEqual(old, tool.actions_sha(j(bad), first=True))
+        data = 'Metadata.appintents/extract.actionsdata'
+        b, c = (self.c.app(n, signed(executable(), *k), **{data: j(x)}) for n, x, k in (('b11', one, ()), ('c11', two, (self.certificates,))))
+        man = os.path.join(self.tmp, 'm11.json'); self.run_tool('manifest', b, '-o', man)
+        m = json.load(open(man)); m['files'][data]['actions'] = old; json.dump(m, open(man, 'w'))
+        code, out = self.run_tool(c, man, survey=False); self.assertIn('the same App Intents metadata', out); self.assertNotIn('beyond rule 11', out)
+        m['files'][data]['actions'] = 'e' * 64; json.dump(m, open(man, 'w'))
+        code, out = self.run_tool(c, man, survey=False); self.assertEqual(code, 1, out); self.assertIn('beyond rule 11', out)
+
+    def test_two_prebuilt_variants_with_the_same_code(self):
+        # the build's file is neither of them byte for byte (signed again): which one it was made from is not known
+        fw, sv = self.two_variants(lambda fw: fw + b'\0' * 32)
+        code, out = self.check(self.manifest(sv))                # only the same sha256 is the same code
+        self.assertNotIn('counted once', out)
+        self.assertEqual(code, 3, out); self.assertIn('AE (executable, embedded as Frameworks/A.framework/A): not rebuilt', out)
+        ae = os.path.join(self.inputs, 'AE.xcframework/ios-arm64/A.framework/A')
+        self.rebuild(ae, fw + b'\0' * 16, '--prebuilt', EMPTY_SURVEY)
+        code, out = self.check(self.manifest(sv)); self.assertEqual(code, 0, out)
+
+    def test_the_variant_the_build_holds_byte_for_byte_is_the_one(self):
+        fw, sv = self.two_variants(lambda fw: fw)
         code, out = self.check(self.manifest(sv))
-        self.assertIn('the same code as A (embedded as Frameworks/A.framework/A): counted once', out)
-        self.assertEqual(code, 0, out)
+        self.assertEqual(code, 0, out); self.assertIn('the same code, but another file than the one in the app: not counted', out)
+        self.assertIn('Every prebuilt library inside (1) was rebuilt', out)
+
+    def test_the_variant_the_build_holds_must_be_rebuilt_itself(self):
+        # the app holds AE byte for byte, only A was rebuilt: nothing about A accounts for AE
+        fw, sv = self.two_variants(lambda fw: fw + b'\0' * 16)
+        code, out = self.check(self.manifest(sv))
+        self.assertEqual(code, 3, out); self.assertIn('AE (executable, embedded as Frameworks/A.framework/A): not rebuilt', out)
+
+    def test_an_unchosen_proof_leaves_nothing_in_the_report(self):
+        # two proofs of one library: the first one's survey also listed our own output among its inputs, the second one's is clean
+        t = tool; fw = 'a' * 64; out = 'b' * 64
+        st = lambda items: dict(subject=[dict(name='tor', digest=dict(sha256=fw))], predicateType=t.REBUILT, predicate=dict(
+            name='tor', result='MATCH', rebuilt=[out], source=dict(uri='https://example.org/tor', commit='c' * 40),
+            compared={'arm64': dict(kind='static', objects=1, identical=1, differ=0, missing=0)}, prebuilt=dict(items=items, unknown=[], outputs=['x'])))
+        own = st([dict(sha256=out, name='tor', kind='static', linked=True, paths=['out/tor.a'])])
+        for proofs, bad in (([own, st([])], 0), ([st([]), own], 0), ([own], 1)):
+            pool = {fw: proofs}; t.OURS_ONLY.clear(); t.REBUILT_INSIDE.clear()
+            state = t.resolve(fw, pool, 'tor', ours=t.ours_index(pool))[0]
+            self.assertEqual(bool(t.OURS_ONLY) or state != 'rebuilt', bool(bad), (state, t.OURS_ONLY))
+
+    def uuid_twins(self, with_same=True):
+        # the Flutter SDK holds ios-release (13754d04, the app's LC_UUID) and its extension_safe twin
+        # (458b12f2: every section the same, another LC_UUID); only the first was rebuilt
+        bv = struct.pack('<6I', 0x32, 24, 2, 0x110000, 0x110000, 0)
+        same = signed(executable(plain=b'sdk!', extra=bv))
+        twin = signed(executable(plain=b'sdk!', extra=bv).replace(b'U' * 16, b'V' * 16))
+        a = self.put('ios-release/Flutter.xcframework/ios-arm64/Flutter.framework/Flutter', same) if with_same else None
+        self.put('ios-release/extension_safe/Flutter.xcframework/ios-arm64/Flutter.framework/Flutter', twin)
+        self.build = self.c.app('b9', signed(executable()), **{'Frameworks/Flutter.framework/Flutter': same})
+        self._copy = self.c.app('c9', signed(executable(), self.certificates),
+                                **{'Frameworks/Flutter.framework/Flutter': signed(executable(plain=b'sdk!', extra=bv), self.certificates)})
+        self.linkmap()
+        return a, same, self.survey()
+
+    def test_a_twin_with_another_uuid_is_not_the_file_the_app_holds(self):
+        a, same, sv = self.uuid_twins()
+        self.rebuild(a, same, '--prebuilt', EMPTY_SURVEY)
+        code, out = self.check(self.manifest(sv))
+        self.assertEqual(code, 0, out); self.assertNotIn('not rebuilt', out)
+
+    def test_a_twin_with_another_uuid_alone_stays_not_rebuilt(self):
+        _, _, sv = self.uuid_twins(with_same=False)
+        code, out = self.check(self.manifest(sv))
+        self.assertEqual(code, 3, out); self.assertIn('Flutter (dylib, embedded as Frameworks/Flutter.framework/Flutter): not rebuilt'
+                                                      if 'dylib' in out else 'not rebuilt', out)
+
+    def sdk_tree(self):
+        """An Xcode moved to a recovered path (no toolchain pattern in it) with an SDK, reached from the source tree
+        through a link (Flutter's prebuilts/SDKs)."""
+        x = os.path.join(self.tmp, 'Volumes/Work/s/w/ir/cache/osx_sdk/xcode_16c5032a/XCode.app')
+        self.put('Contents/version.plist', plistlib.dumps({'ProjectName': 'IDEApplication', 'ProductBuildVersion': '16C5032a',
+                                                           'CFBundleShortVersionString': '16.2'}), root=x)
+        sdk = os.path.join(x, 'Contents/Developer/SDKs/iPhoneOS18.2.sdk')
+        self.put('SDKSettings.json', b'{}', root=sdk)
+        tbd = self.put('usr/lib/libSystem.tbd', b'--- !tapi-tbd\ntbd-version: 4\ninstall-name: /usr/lib/libSystem.B.dylib\n...\n', root=sdk)
+        os.makedirs(os.path.join(self.inputs, 'prebuilts/SDKs'), exist_ok=True)
+        link = os.path.join(self.inputs, 'prebuilts/SDKs/iPhoneOS18.2.sdk'); os.symlink(sdk, link)
+        return x, sdk, os.path.join(link, 'usr/lib/libSystem.tbd')
+
+    def map_of(self, *paths):
+        with open(os.path.join(self.maps, 'Example-LinkMap-normal-arm64.txt'), 'w') as f:
+            f.write('# Path: Example\n# Arch: arm64\n# Object files:\n[  0] linker synthesized\n')
+            for i, p in enumerate(paths, 1): f.write(f'[{i:3}] {p}\n')
+            f.write('# Sections:\n')
+
+    def test_sdk_text_stubs_through_a_link_and_xcode_at_a_recovered_path(self):
+        x, sdk, via = self.sdk_tree()
+        lib = self.put('usr/lib/libmoved.a', ar(('m.o', obj(b'xcode own'))), root=os.path.join(x, 'Contents/Developer'))
+        self.map_of(via, lib + '(m.o)')
+        sv = json.load(open(self.survey()))
+        self.assertEqual(sv['unknown'], [], sv['unknown'])
+        self.assertEqual(sv['sdk_stubs'], ['iPhoneOS18.2.sdk/usr/lib/libSystem.tbd'])
+        self.assertTrue(any('libmoved.a' in x_ for x_ in sv['xcode']), sv['xcode'])
+        # strict: a .tbd outside any SDK, a .tbd that hides a Mach-O, an .app that is not Xcode: unknown
+        loose = self.put('stubs/libfoo.tbd', b'--- !tapi-tbd\n...\n', root=os.path.join(self.tmp, 'elsewhere'))
+        hidden = self.put('usr/lib/libbad.tbd', b'--- !tapi-tbd\n' + obj(b'code'), root=sdk)
+        other = os.path.join(self.tmp, 'Other.app'); self.put('Contents/version.plist', plistlib.dumps({'ProjectName': 'Foo'}), root=other)
+        olib = self.put('Contents/Developer/usr/lib/libx.a', ar(('x.o', obj(b'not xcode'))), root=other)
+        self.map_of(loose, hidden, olib + '(x.o)')
+        sv = json.load(open(self.survey()))
+        self.assertEqual(sorted(os.path.basename(u['path']) for u in sv['unknown']), ['libbad.tbd', 'libfoo.tbd', 'libx.a'])
+
+    def rlib(self, crate, h, crate_hash=b'C' * 16, code=b'code', link_extra=b'', hexlen=16):
+        """A wasm32 rlib as cargo names it: lib.rmeta (rustc's header with the crate hash), lib.rmeta-link (with the
+        file-name hashes of the crate and a dependency), one object crate-<hash>.crate.<cgu>-cgu.0.rcgu.o."""
+        h = (h * 4)[:hexlen]
+        rmeta = b'\0asm\x01\0\0\0' + wasm_section(0, b'rust\0\0\0\x0b' + bytes(16) + crate_hash + b'rustc 1.101.0-nightly', '.rmeta')
+        link = b'\0asm\x01\0\0\0' + wasm_section(0, b'\x11-' + h.encode() + b'\x11-0f9d68ac2f6dc5cc' + link_extra, '.rmeta-link')
+        obj_ = wasm_object([], [], code)
+        return gnu_ar(('lib.rmeta', rmeta), ('lib.rmeta-link', link), (f'{crate}-{h}.{crate}.7e80dd1f9dd7f479-cgu.0.rcgu.o', obj_))
+
+    def test_rlib_objects_under_another_cargo_hash_are_the_same_code(self):
+        # Brave's aux wasm32 std: every object the same, its name (and the metadata) with another cargo hash
+        theirs = self.rlib('cfg_if', '3503ed9a')
+        r, lines, det = tool.compare_library(theirs, [self.rlib('cfg_if', '6edc442d')])
+        self.assertEqual(r, 'MATCH', lines); self.assertIn('same code, other cargo hash 2', lines[0])
+        self.assertTrue(any('CARGO   cfg_if-3503ed9a3503ed9a.cfg_if.7e80dd1f9dd7f479-cgu.0.rcgu.o = your cfg_if-6edc442d6edc442d' in l
+                            for l in lines), lines)
+        for ours, why in ((self.rlib('cfg_ig', '6edc442d'), 'another crate name'),
+                          (self.rlib('cfg_if', '6edc442d', crate_hash=b'D' * 16), 'another crate hash'),
+                          (self.rlib('cfg_if', '6edc442d', code=b'other'), 'other content'),
+                          (self.rlib('cfg_if', '6edc442d', link_extra=b'x'), 'other metadata')):
+            r, lines, _ = tool.compare_library(theirs, [ours]); self.assertEqual(r, 'DIFFERS', why)
+        for n in (15, 17):                                # not exactly 16 hex: no pairing
+            r, lines, _ = tool.compare_library(self.rlib('cfg_if', '3503ed9a', hexlen=n), [self.rlib('cfg_if', '6edc442d', hexlen=n)])
+            self.assertEqual(r, 'DIFFERS', (n, lines)); self.assertNotIn('other cargo hash', lines[0])
+
+    def test_wasm_ld_lto_object_is_part_of_the_link_unless_an_input_has_its_name(self):
+        # onnxruntime-web 1.26.0: wasm-ld's map names its LTO object ort-wasm-simd-threaded.wasm.lto.o
+        module = wasm_module(['OrtRun', 'main'], imports=1, data=b'ort')
+        def survey_with(name):
+            for f in os.listdir(self.maps): os.remove(os.path.join(self.maps, f))
+            with open(os.path.join(self.maps, 'ort.map'), 'w') as f:
+                f.write(wasm_ld_map_text(module, [('CODE', name, 'OrtRun'), ('CODE', own, 'main')]))
+            return json.load(open(self.survey('--build', os.path.dirname(own))))
+        own = self.put('ort-build/own.o', wasm_object(['main']), root=self.tmp)
+        sv = survey_with('ort-wasm-simd-threaded.wasm.lto.o')
+        self.assertEqual(sv['unknown'], [])
+        sv = survey_with('other.lto.o.txt')                         # not that name form: still unknown
+        self.assertEqual([u['path'] for u in sv['unknown']], ['other.lto.o.txt'])
+        real = self.put('obj/ort-wasm-simd-threaded.wasm.lto.o', wasm_object(['OrtRun']))   # a real input of that name
+        sv = survey_with('ort-wasm-simd-threaded.wasm.lto.o')
+        it = [i for i in sv['items'] if i['sha256'] == hashlib.sha256(open(real, 'rb').read()).hexdigest()]
+        self.assertTrue(it and it[0]['linked'], sv['items'])
+        # a survey made before: its "no longer on disk" entry for the LTO object does not hold the check
+        old = dict(sv, items=[], unknown=[dict(path='ort-wasm-simd-threaded.wasm.lto.o', why=tool.GONE_WHY)], link_maps=1)
+        sp = os.path.join(self.tmp, 'old.json'); json.dump(old, open(sp, 'w'))
+        code, out = self.check(self.manifest(sp))
+        self.assertEqual(code, 0, out); self.assertIn("the linker's own LTO object of this link", out)
+        old['unknown'] = [dict(path='ort.wasm.lto.o', why=tool.GONE_WHY, sha256='0' * 64)]     # a hashed file: still held
+        json.dump(old, open(sp, 'w')); code, out = self.check(self.manifest(sp)); self.assertEqual(code, 3, out)
+        old['unknown'] = [dict(path='ort-wasm-simd-threaded.wasm.lto.o', why=tool.GONE_WHY)]   # an input has that name
+        old['items'] = [dict(it[0], linked=False)]
+        json.dump(old, open(sp, 'w')); code, out = self.check(self.manifest(sp)); self.assertEqual(code, 3, out)
+
+    def test_an_internal_stub_is_the_undefined_weak_name(self):
+        # emscripten 4.0.23: the map has <internal>:(_ZTH15ThreadedBufSize), the name section
+        # undefined_weak:_ZTH15ThreadedBufSize: one stub the linker made, from no input
+        m = self.code_module([b'\x00\x41\x01\x0b', b'\x00\x41\x02\x0b'], names=['undefined_weak:_ZTH15ThreadedBufSize', 'real_fn'])
+        def bound(entries):
+            mp = self.put('stub.map', wasm_ld_map_text(m, entries).encode(), root=self.tmp)
+            return tool.map_bound_by_content(tool.wasm_ld_map(mp), m)[0]
+        self.assertEqual(bound([('CODE', '<internal>', '_ZTH15ThreadedBufSize'), ('CODE', '/x/a.o', 'real_fn')]), [])
+        for entries in ([('CODE', '<internal>', '_ZTH15Other'), ('CODE', '/x/a.o', 'real_fn')],     # another stub name
+                        [('CODE', '/x/a.o', '_ZTH15ThreadedBufSize'), ('CODE', '/x/a.o', 'real_fn')],   # not the linker's
+                        [('CODE', '<internal>', '_ZTH15ThreadedBufSize'), ('CODE', '/x/a.o', 'real_fn2')]):  # a real name
+            self.assertTrue(bound(entries), entries)
 
     def test_linked_from_an_unknown_place(self):
         elsewhere = self.put('libz.a', ar(('z.o', obj(b'z'))), root=os.path.join(self.tmp, 'downloads'))
@@ -1288,6 +2622,147 @@ class AntiAliasedRim(unittest.TestCase):
 
     def test_rim_colour_brighter_than_its_alpha_fails(self):
         self.assertIn('not a valid premultiplied colour', self.why(self.disc(rim_colour=(200, 0, 0))))
+
+
+class RenderedIconsOutsideTheirRenditions(unittest.TestCase):
+    """Rule 6 for the .icns actool renders next to its catalog and for the packed atlas (ZZZZPackedAsset) its small icon
+    sizes are drawn into: the same block-mean rule and the same limit (ICON_TOLERANCE) as a rendered icon rendition."""
+
+    @staticmethod
+    def image(w, h, seed=0):
+        return bytes(((x * 7 + y * 3 + c * 50 + seed) % 200) + 20 if c < 3 else 255 for y in range(h) for x in range(w) for c in range(4))
+
+    @staticmethod
+    def png(w, h, px):
+        raw = b''.join(b'\0' + px[y * w * 4:(y + 1) * w * 4] for y in range(h))
+        def chunk(t, b): return struct.pack('>I', len(b)) + t + b + struct.pack('>I', zlib.crc32(t + b))
+        return b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('>IIBBBBB', w, h, 8, 6, 0, 0, 0)) + chunk(b'IDAT', zlib.compress(raw)) + chunk(b'IEND', b'')
+
+    @staticmethod
+    def icns(entries, toc=False):
+        body = b''.join(t + struct.pack('>I', len(b) + 8) + b for t, b in entries)
+        if toc:
+            listing = b''.join(t + struct.pack('>I', len(b) + 8) for t, b in entries)
+            body = b'TOC ' + struct.pack('>I', len(listing) + 8) + listing + body
+        return b'icns' + struct.pack('>I', len(body) + 8) + body
+
+    @staticmethod
+    def bump(px, w, points, by):
+        px = bytearray(px)
+        for x, y in points: px[(y * w + x) * 4] = min(255, px[(y * w + x) * 4] + by)
+        return bytes(px)
+
+    def setUp(self):
+        self.big = self.image(128, 128)                 # 128 px: blocks of 2 x 2 pixels
+        self.argb = b'ARGB' + bytes(range(64))          # a non-PNG entry (ic04): exact
+        self.ref = tool.icns_manifest(self.icns([(b'ic07', self.png(128, 128, self.big)), (b'ic04', self.argb)]))
+
+    def check(self, big=None, argb=None, entries=None, toc=False, strict=False):
+        e = entries if entries is not None else [(b'ic07', self.png(128, 128, big if big is not None else self.big)), (b'ic04', argb or self.argb)]
+        return tool.check_icns(self.icns(e, toc), self.ref, strict)
+
+    def test_icns_identical_passes(self):
+        self.assertEqual(self.check(), (None, []))
+
+    def test_icns_just_inside_passes(self):          # one 2 x 2 block's mean moves by exactly 4/255
+        why, ds = self.check(big=self.bump(self.big, 128, [(10, 10), (11, 10), (10, 11), (11, 11)], 4))
+        self.assertIsNone(why); self.assertEqual(ds, [4.0])
+        why, ds = self.check(big=self.bump(self.big, 128, [(10, 10)], 16))
+        self.assertIsNone(why); self.assertEqual(ds, [4.0])
+
+    def test_icns_just_outside_fails(self):          # one pixel more: the block's mean moves by 4.25/255
+        why, _ = self.check(big=self.bump(self.big, 128, [(10, 10)], 17))
+        self.assertIn('entry ic07 differs in pixels beyond rule 6 (4.25)', why)
+
+    def test_icns_changed_picture_fails(self):
+        why, _ = self.check(big=self.image(128, 128, seed=90))
+        self.assertIn('beyond rule 6', why)
+
+    def test_icns_missing_or_extra_entry_fails(self):
+        self.assertIn('other entries', self.check(entries=[(b'ic07', self.png(128, 128, self.big))])[0])
+        self.assertIn('other entries', self.check(entries=[(b'ic04', self.argb), (b'ic07', self.png(128, 128, self.big))])[0])
+        self.assertIn('other entries', self.check(entries=[(b'ic07', self.png(128, 128, self.big)), (b'ic04', self.argb),
+                                                           (b'ic08', self.png(128, 128, self.big))])[0])
+
+    def test_icns_non_png_entry_is_exact(self):
+        self.assertIn('entry ic04 differs (not a PNG', self.check(argb=b'ARGB' + bytes(range(1, 65)))[0])
+
+    def test_icns_strict_allows_no_pixel_noise(self):
+        self.assertIn('(--strict)', self.check(big=self.bump(self.big, 128, [(10, 10)], 1), strict=True)[0])
+
+    def test_icns_table_of_contents(self):
+        self.ref = tool.icns_manifest(self.icns([(b'ic07', self.png(128, 128, self.big)), (b'ic04', self.argb)], toc=True))
+        self.assertIsNone(self.check(big=self.bump(self.big, 128, [(3, 3)], 2), toc=True)[0])
+        lying = bytearray(self.icns([(b'ic07', self.png(128, 128, self.big)), (b'ic04', self.argb)], toc=True))
+        lying[20] ^= 1                                  # the first size the table lists
+        self.assertIn('table of contents', tool.check_icns(bytes(lying), self.ref, False)[0])
+
+    def test_icns_only_next_to_its_catalog_and_by_its_name(self):
+        car = dict(renditions={'k': dict(icon='Icon16x16_NSAppearanceNameSystem')})
+        self.assertTrue(tool.rendered_icns('Contents/Resources/icon.icns', dict(renditions={'k': dict(icon='Icon16x16_NSAppearanceNameSystem')})))
+        self.assertFalse(tool.rendered_icns('Contents/Resources/other.icns', car))
+        self.assertFalse(tool.rendered_icns('Contents/Resources/icon.icns', dict(renditions={'k': dict(sha256='x')})))
+
+    # -- the packed atlas: three pictures and row padding of 8 bytes
+    W, H, PAD = 70, 40, 8
+    PICS = [('Icon16x16_NSAppearanceNameSystem', 2, 2, 32, 32, True), ('Icon8x8_NSAppearanceNameSystem', 36, 2, 16, 16, True),
+            ('plain-image', 36, 20, 8, 8, False)]
+
+    def atlas(self, edit=None, pad=b'\0'):
+        core = bytearray(self.image(self.W, self.H, seed=5))
+        if edit: edit(core)
+        return b''.join(bytes(core[y * self.W * 4:(y + 1) * self.W * 4]) + pad * self.PAD for y in range(self.H))
+
+    def at(self, pics=None):
+        return json.loads(json.dumps(tool.atlas_entry(self.atlas(), self.W, self.H, 4, pics or self.PICS)))   # as stored
+
+    def poke(self, x, y, by):
+        def f(core): core[(y * self.W + x) * 4 + 1] = (core[(y * self.W + x) * 4 + 1] + by) % 256
+        return f
+
+    def test_atlas_identical_passes(self):
+        self.assertEqual(tool.check_atlas(self.atlas(), self.at()), (None, [0.0, 0.0]))
+
+    def test_atlas_just_inside_passes(self):         # pictures under 64 px: every pixel is a block
+        why, ds = tool.check_atlas(self.atlas(self.poke(10, 10, 4)), self.at())
+        self.assertIsNone(why); self.assertEqual(ds, [4.0, 0.0])
+
+    def test_atlas_just_outside_fails(self):
+        why, _ = tool.check_atlas(self.atlas(self.poke(10, 10, 5)), self.at())
+        self.assertIn('picture Icon16x16_NSAppearanceNameSystem (32x32 at 2,2) differs in pixels beyond rule 6 (5.0)', why)
+
+    def test_atlas_changed_picture_fails(self):
+        def other(core):
+            for y in range(2, 18):
+                for x in range(36, 52): core[(y * self.W + x) * 4:(y * self.W + x) * 4 + 4] = bytes([255 - core[(y * self.W + x) * 4], 0, 0, 255])
+        self.assertIn('picture Icon8x8_NSAppearanceNameSystem', tool.check_atlas(self.atlas(other), self.at())[0])
+
+    def test_atlas_missing_picture_fails(self):       # the picture's place is empty
+        def gone(core):
+            for y in range(2, 34): core[(y * self.W + 2) * 4:(y * self.W + 34) * 4] = bytes(32 * 4)
+        self.assertIn('beyond rule 6', tool.check_atlas(self.atlas(gone), self.at())[0])
+
+    def test_atlas_picture_that_is_no_rendered_icon_is_exact(self):
+        self.assertIn('plain-image (8x8 at 36,20) differs (not a rendered icon', tool.check_atlas(self.atlas(self.poke(40, 22, 1)), self.at())[0])
+
+    def test_atlas_rest_is_exact_unless_every_picture_is_a_rendered_icon(self):
+        self.assertIn('pixels in no picture differ (not every picture', tool.check_atlas(self.atlas(self.poke(60, 35, 1)), self.at())[0])
+        every = self.at([p[:5] + (True,) for p in self.PICS])
+        self.assertIsNone(tool.check_atlas(self.atlas(self.poke(60, 35, 1)), every)[0])
+        self.assertIn('pixels in no picture differ beyond rule 6', tool.check_atlas(self.atlas(self.poke(60, 35, 60)), every)[0])
+
+    def test_atlas_row_padding_and_size_are_exact(self):
+        self.assertIn('row padding', tool.check_atlas(self.atlas(pad=b'\1'), self.at())[0])
+        self.assertIn('another row length', tool.check_atlas(self.atlas() + bytes(self.H * 4), self.at())[0])
+
+    def test_atlas_picture_outside_it_is_not_taken(self):
+        with self.assertRaises(ValueError): tool.atlas_entry(self.atlas(), self.W, self.H, 4, [('x', 60, 30, 16, 16, True)])
+
+    def test_internal_link_as_actool_writes_it(self):
+        b = bytes.fromhex('4b4c4e4900000000840000004400000020000000200000000c0010000000010009000200b5000c00020000000000')
+        tlv = struct.pack('<II', 1010, len(b)) + b
+        self.assertEqual(tool.csi_link(tlv), (132, 68, 32, 32, {1: 9, 2: 181, 12: 2}))
+        self.assertIsNone(tool.csi_link(tlv[:-1]))
 
 
 if __name__ == '__main__':

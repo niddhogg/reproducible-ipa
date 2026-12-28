@@ -26,7 +26,9 @@ Results
                                tool does not check whether closed code runs in a sandbox: count it as having the app's rights
   INCOMPLETE                   no result yet: some prebuilt code is not accounted for (listed). If the app's own code
                                already differs, the differences are listed too, and the exit code is 1
-  NO MATCH                     the app differs, and all prebuilt code inside is accounted for
+  NO MATCH                     the app differs, and all prebuilt code inside is accounted for (a library the build took
+                               from our own rebuild from source counts, by the proof that names that file as ours; such a
+                               proof never makes a MATCH)
 With your own build as the reference, only proofs you made yourself count; with a published manifest, the proofs in it.
 
 Where to get the App Store copy: the tool only reads files and never talks to Apple; getting the copy is up to you
@@ -36,7 +38,9 @@ third-party downloader of the .ipa, with the Watch app inside).
 Every difference the App Store makes is allowed only by a fixed rule (see RULES below); anything else is NO MATCH.
 Exit code: 0 MATCH, 4 MATCH WITH CLOSED LIBRARIES, 3 INCOMPLETE (nothing differs so far), 1 NO MATCH or INCOMPLETE with
 differences, 2 the check could not be made.
-Python 3.8+, standard library only. Read-only on the inputs (it writes only proofs, to ~/.reproducible-ipa).
+Python 3.8+, standard library only. Read-only on the inputs (it writes only proofs, to ~/.reproducible-ipa). A check never
+goes online, unless you ask for a signature (--signed-by). A proof made with --replay-tool or --replay-crate does: it
+fetches the published checksum of each tool, then runs that tool in a macOS sandbox without network.
 """
 import argparse, base64, hashlib, json, os, plistlib, re, shutil, struct, subprocess, sys, tempfile, unicodedata, zipfile, zlib
 
@@ -69,7 +73,11 @@ RULES = """Allowed differences (each checked, nothing else is):
      time (named <icon><W>x<H>_<appearance>_<UUID>-<pid>-<hex>.png) may differ: by that random name, and in pixels by
      the build machine's rendering noise, at most 4/255 in the mean of any channel over a 64x64 grid of blocks; an
      asset name may point at another part of the same rendered icon. The same pixel rule covers an app icon PNG
-     (<icon><W>x<H>[@Nx][~ipad].png, Xcode-crushed) whose <icon> is rendered in the catalog next to it; every other PNG
+     (<icon><W>x<H>[@Nx][~ipad].png, Xcode-crushed) whose <icon> is rendered in the catalog next to it, each PNG entry of
+     the <icon>.icns actool writes next to that catalog (other entries exact), and each picture of a packed atlas
+     (ZZZZPackedAsset-*, where actool draws small sizes of rendered icons; a picture is the rectangle a rendered icon's
+     link names; other pictures, row padding and, unless every picture is a rendered icon, pixels in no picture are
+     exact; an atlas with no rendered icon is exact as a whole); every other PNG
      and everything else in a catalog is exact, but for images derived from PDFs (rules 13-15). Only the means of the
      blocks are compared: a fine pattern inside one block that keeps its mean is not seen. --strict allows only the
      random name: pixel noise and moved names fail.
@@ -1263,16 +1271,26 @@ def bitmap_pixels(data, w=None, h=None):
 
 def cgbi_pixels(data):
     """(width, height, pixels) of an Xcode-crushed PNG (CgBI: raw deflate, BGRA): actool's rendered app icons."""
+    return png_pixels(data, plain=False)
+
+
+def png_pixels(data, plain=True):
+    """(width, height, pixels) of an 8-bit RGBA PNG, not interlaced: plain (zlib stream, RGBA, as in an .icns) or, with
+    plain=False, Xcode-crushed (CgBI: raw deflate, BGRA). Anything else raises ValueError."""
+    if plain and data[:8] != b'\x89PNG\r\n\x1a\n': raise ValueError('not a PNG')
     p, idat, w = 8, b'', None
     while p + 8 <= len(data):
         n, t = struct.unpack('>I4s', data[p:p + 8]); body = data[p + 8:p + 8 + n]; p += 12 + n
         if t == b'IHDR':
             w, h, depth, ctype = struct.unpack('>IIBB', body[:10])
-            if (depth, ctype) != (8, 6): raise ValueError('CgBI PNG is not 8-bit RGBA')
+            if (depth, ctype) != (8, 6): raise ValueError(f'{"" if plain else "CgBI "}PNG is not 8-bit RGBA')
+            if plain and body[12:13] != b'\0': raise ValueError('interlaced PNG')
+        elif t == b'CgBI' and plain: raise ValueError('a CgBI PNG where a plain one is expected')
         elif t == b'IDAT': idat += body
         elif t == b'IEND': break
     if w is None: raise ValueError('PNG without IHDR')
-    raw = zlib.decompress(idat, -15)
+    raw = zlib.decompress(idat) if plain else zlib.decompress(idat, -15)
+    if plain and len(raw) != h * (w * 4 + 1): raise ValueError('PNG pixel data of the wrong size')
     stride, out, prev = w * 4, bytearray(), bytearray(w * 4)
     for y in range(h):
         f, row = raw[y * (stride + 1)], bytearray(raw[y * (stride + 1) + 1:(y + 1) * (stride + 1)])
@@ -2297,22 +2315,24 @@ def _no_dup_keys(pairs):
     return dict(pairs)
 
 
-def actions_canon(x):
-    """extract.actionsdata with its Swift Sets and Dictionaries in a fixed order (rule 11); everything else as it is."""
+def actions_canon(x, first=False):
+    """extract.actionsdata with its Swift Sets and Dictionaries in a fixed order (rule 11); everything else as it is.
+    first: the form versions before 25 December 2026 wrote into manifests, which knew only resolvableInputTypes and
+    typeSpecificMetadata: stricter, so a copy that equals it equals the full form too."""
     if isinstance(x, dict):
         out = {}
         for k, v in x.items():
             if k == 'resolvableInputTypes' and isinstance(v, list):          # a Swift Set
-                out[k] = sorted((actions_canon(i) for i in v), key=lambda z: json.dumps(z, sort_keys=True))
-            elif (k == 'systemProtocols' and isinstance(v, list) and all(isinstance(t, str) for t in v)
+                out[k] = sorted((actions_canon(i, first) for i in v), key=lambda z: json.dumps(z, sort_keys=True))
+            elif (not first and k == 'systemProtocols' and isinstance(v, list) and all(isinstance(t, str) for t in v)
                   and len(set(v)) == len(v)):                                 # a Swift Set of names
                 out[k] = {'set': sorted(v)}
-            elif (k in ('typeSpecificMetadata', 'systemProtocolMetadata', 'systemProtocolMetadataV2') and isinstance(v, list) and len(v) % 2 == 0
+            elif (k in ('typeSpecificMetadata', 'systemProtocolMetadata', 'systemProtocolMetadataV2')[:1 if first else 3] and isinstance(v, list) and len(v) % 2 == 0
                   and all(isinstance(t, str) for t in v[0::2]) and len(set(v[0::2])) == len(v) // 2):
-                out[k] = {'flattened dictionary': {t: actions_canon(val) for t, val in zip(v[0::2], v[1::2])}}
-            else: out[k] = actions_canon(v)
+                out[k] = {'flattened dictionary': {t: actions_canon(val, first) for t, val in zip(v[0::2], v[1::2])}}
+            else: out[k] = actions_canon(v, first)
         return out
-    if isinstance(x, list): return [actions_canon(i) for i in x]
+    if isinstance(x, list): return [actions_canon(i, first) for i in x]
     return x
 
 
@@ -2332,11 +2352,11 @@ def intent_masked(data):
     return sha(data[:m[0].start(2)] + data[m[0].end(2):]), m[0].group(2).decode()
 
 
-def actions_sha(data):
+def actions_sha(data, first=False):
     """Hash of the canonical form, or None if the file is not JSON without duplicate keys."""
     try:
         j = json.loads(data, object_pairs_hook=_no_dup_keys)
-        return sha(json.dumps(actions_canon(j), sort_keys=True, separators=(',', ':'), ensure_ascii=False).encode())
+        return sha(json.dumps(actions_canon(j, first), sort_keys=True, separators=(',', ':'), ensure_ascii=False).encode())
     except (ValueError, RecursionError): return None
 
 
@@ -2360,11 +2380,193 @@ def car_facet_attrs(v):
 ATTR_PART, ATTR_IDENTIFIER = 2, 17
 
 
+# -- rule 6 where actool puts its rendered icons outside their own renditions: small sizes are drawn into a packed atlas
+# (a bitmap rendition named ZZZZPackedAsset-...; each icon size is a rendition with no pixels, only an internal link: a
+# rectangle in the atlas and the atlas's key), and the .icns actool writes next to the catalog. Each picture is held to
+# the same rule and the same limit as a rendered icon rendition: the means of a GRID x GRID grid of blocks, at most
+# ICON_TOLERANCE apart. Pictures that are not rendered icons, the atlas's row padding and every .icns entry that is not
+# a PNG are exact; so is the rest of the atlas (pixels in no picture), unless every picture in it is a rendered icon:
+# then the rest is held to the same rule as one more picture.
+
+PACKED_ATLAS = re.compile(r'^ZZZZPackedAsset-')
+CSI_LINK, CSI_PIXEL_BYTES = 1010, {b'BGRA': 4, b'GA8 ': 2}
+
+
+def csi_tlv(tlv):
+    """{tag: value} of a CSI rendition's TLV area (None: malformed or a tag twice)."""
+    out, q = {}, 0
+    while q + 8 <= len(tlv):
+        t, n = struct.unpack('<II', tlv[q:q + 8])
+        if t in out or q + 8 + n > len(tlv): return None
+        out[t] = tlv[q + 8:q + 8 + n]; q += 8 + n
+    return out if q == len(tlv) else None
+
+
+def csi_link(tlv):
+    """(x, y, w, h, {attribute: value}) of an internal link ('KLNI': a rectangle in another rendition, the packed atlas,
+    and that rendition's key as attribute/value pairs), or None."""
+    t = csi_tlv(tlv) or {}
+    b = t.get(CSI_LINK)
+    if not b or b[:4] != b'KLNI' or len(b) < 30: return None
+    x, y, w, h = struct.unpack('<4I', b[8:24])
+    n = struct.unpack('<H', b[26:28])[0]
+    if n % 4 or 30 + n > len(b): return None
+    pairs = [struct.unpack('<HH', b[30 + i:34 + i]) for i in range(0, n, 4)]
+    return x, y, w, h, {a: v for a, v in pairs if a}
+
+
+def _rows(px, stride, w, bpp, h):
+    return b''.join(px[y * stride:y * stride + w * bpp] for y in range(h))
+
+
+def _crop(px, stride, bpp, x, y, w, h):
+    return b''.join(px[(y + j) * stride + x * bpp:(y + j) * stride + (x + w) * bpp] for j in range(h))
+
+
+def atlas_layout(px, w, h, bpp, pics):
+    """(stride, the atlas without row padding, the row padding, the rest: pixels in no picture, pictures zeroed).
+    pics: [(x, y, w, h)]. Raises ValueError if the pixels or a picture do not fit."""
+    if not h or len(px) % h: raise ValueError('atlas: pixels do not fill whole rows')
+    stride = len(px) // h
+    if stride < w * bpp: raise ValueError('atlas: rows shorter than its width')
+    core = _rows(px, stride, w, bpp, h)
+    pad = b''.join(px[y * stride + w * bpp:(y + 1) * stride] for y in range(h))
+    rest = bytearray(core)
+    for x, y, pw, ph in pics:
+        if not pw or not ph or x + pw > w or y + ph > h: raise ValueError(f'atlas: a picture at ({x},{y}) {pw}x{ph} is outside it')
+        for j in range(ph): rest[((y + j) * w + x) * bpp:((y + j) * w + x + pw) * bpp] = bytes(pw * bpp)
+    return stride, core, pad, bytes(rest)
+
+
+def atlas_entry(px, w, h, bpp, pics):
+    """Manifest entry of a packed atlas. pics: [(name, x, y, w, h, rendered)]: rendered pictures get a grid (rule 6),
+    the others a hash (exact)."""
+    stride, core, pad, rest = atlas_layout(px, w, h, bpp, [p[1:5] for p in pics])
+    out = []
+    for name, x, y, pw, ph, rendered in pics:
+        c = _crop(core, w * bpp, bpp, x, y, pw, ph)
+        out.append(dict(name=name, rect=[x, y, pw, ph], **({'grid': grid_of(c, pw, ph)} if rendered else {'sha256': sha(c)})))
+    every = bool(pics) and all(p[5] for p in pics)
+    return dict(w=w, h=h, bpp=bpp, stride=stride, pad=sha(pad), pics=out,
+                rest=dict(grid=grid_of(rest, w, h)) if every else dict(sha256=sha(rest)))
+
+
+def check_atlas(px, at):
+    """Rule 6 for the pictures of a packed atlas. Returns (None, [block change of each rendered picture]) or (reason, None)."""
+    w, h, bpp = at['w'], at['h'], at['bpp']
+    try: stride, core, pad, rest = atlas_layout(px, w, h, bpp, [p['rect'] for p in at['pics']])
+    except ValueError as ex: return str(ex), None
+    if stride != at['stride']: return 'the atlas has another row length', None
+    if sha(pad) != at['pad']: return 'the row padding differs', None
+    ds = []
+    for p in at['pics']:
+        x, y, pw, ph = p['rect']; c = _crop(core, w * bpp, bpp, x, y, pw, ph)
+        if 'grid' in p:
+            d = grid_distance(grid_of(c, pw, ph), p['grid'])
+            if d is None or d > ICON_TOLERANCE: return f'picture {p["name"]} ({pw}x{ph} at {x},{y}) differs in pixels beyond rule 6 ({d})', None
+            ds.append(d)
+        elif sha(c) != p['sha256']:
+            return f'picture {p["name"]} ({pw}x{ph} at {x},{y}) differs (not a rendered icon: compared exactly)', None
+    r = at['rest']
+    if 'grid' in r:
+        d = grid_distance(grid_of(rest, w, h), r['grid'])
+        if d is None or d > ICON_TOLERANCE: return f'pixels in no picture differ beyond rule 6 ({d})', None
+    elif sha(rest) != r['sha256']:
+        return 'pixels in no picture differ (not every picture is a rendered icon: compared exactly)', None
+    return None, ds
+
+
+def car_atlases(bom, fmt, renditions):
+    """{key hex of a packed atlas: (manifest entry, sha256 of its fixed header + name + TLV)} for every packed atlas
+    whose pictures (the links into it) all fit; any other atlas stays exact."""
+    atlases, links = {}, []
+    for k, v in renditions:
+        parts = csi_parts(v)
+        if not parts: continue
+        lk = csi_link(parts[2])
+        if lk: links.append((parts[1], lk))
+        elif PACKED_ATLAS.match(parts[1]) and parts[3][:4] == b'MLEC' and v[24:28] in CSI_PIXEL_BYTES:
+            atlases[k] = parts
+    out = {}
+    for k, (fixed, name, tlv, body) in atlases.items():
+        attrs = {a: car_key_attr(k, fmt, a) for a in fmt}
+        pics = []
+        for lname, (x, y, pw, ph, key) in links:
+            if {a: val for a, val in attrs.items() if val} == {a: val for a, val in key.items() if val}:   # the link names this atlas
+                m = RENDERED_ICON.match(lname)
+                pics.append((m.group(1) if m else lname, x, y, pw, ph, bool(m)))
+        if not any(p[5] for p in pics): continue           # no rendered icon in it: compared exactly, as every image
+        try:
+            w, h = struct.unpack('<II', fixed[12:20])
+            e = atlas_entry(bitmap_pixels(body, w, h), w, h, CSI_PIXEL_BYTES[fixed[24:28]], pics)
+        except (ValueError, LZFSEError, struct.error, IndexError):
+            continue                                          # not readable here: the atlas is compared exactly
+        out[k.hex()] = (e, sha(fixed + name.encode() + tlv))
+    return out
+
+
+def icns_chunks(data):
+    """[(type, body)] of an .icns file; a table of contents ('TOC ') must list exactly the entries that follow it."""
+    if data[:4] != b'icns' or len(data) < 8 or struct.unpack('>I', data[4:8])[0] != len(data): raise ValueError('not an icns file')
+    out, p = [], 8
+    while p < len(data):
+        if p + 8 > len(data): raise ValueError('icns: a cut entry')
+        t, n = struct.unpack('>4sI', data[p:p + 8])
+        if n < 8 or p + n > len(data): raise ValueError('icns: an entry beyond the file')
+        out.append((t.decode('latin1'), data[p + 8:p + n], n)); p += n
+    if len({t for t, _, _ in out}) != len(out): raise ValueError('icns: the same type twice')
+    for i, (t, b, _) in enumerate(out):
+        if t == 'TOC ':
+            listed = [struct.unpack('>4sI', b[j:j + 8]) for j in range(0, len(b), 8)] if len(b) % 8 == 0 else None
+            if listed != [(x.encode('latin1'), n) for x, _, n in out[i + 1:]]: raise ValueError('icns: the table of contents does not list its entries')
+    return [(t, b) for t, b, _ in out]
+
+
+def icns_manifest(data):
+    """[[type, sha256, grid or None]] of an .icns actool rendered: PNG entries get a grid (rule 6), the rest is exact."""
+    out = []
+    for t, b in icns_chunks(data):
+        g = None
+        if t != 'TOC ' and b[:8] == b'\x89PNG\r\n\x1a\n':
+            try: w, h, px = png_pixels(b); g = grid_of(px, w, h)
+            except (ValueError, zlib.error, struct.error): g = None
+        out.append([t, sha(b), g])
+    return out
+
+
+def rendered_icns(rel, car):
+    """Is this .icns the one actool rendered with the catalog next to it? Its name (case aside, as actool writes
+    CFBundleIconFile) must be that of an icon the catalog holds as rendered."""
+    name = rel.rpartition('/')[2]
+    if not name.endswith('.icns') or rel.rpartition('/')[0] != catalog_next_to(rel).rpartition('/')[0]: return False
+    stems = {re.match(r'^(.+?)\d+x\d+_', e['icon']).group(1).lower() for e in car['renditions'].values() if 'icon' in e}
+    return name[:-5].lower() in stems
+
+
+def check_icns(data, ref, strict):
+    """Rule 6 for an .icns actool rendered. Returns (None, [block change of each PNG entry that differs]) or (reason, None).
+    The same entries in the same order; a table of contents only as its entries; PNG entries within ICON_TOLERANCE."""
+    try: theirs = icns_chunks(data)
+    except ValueError as ex: return str(ex), None
+    if [t for t, _ in theirs] != [t for t, _, _ in ref]:
+        return f'other entries ({" ".join(t for t, _ in theirs)}; the reference build: {" ".join(t for t, _, _ in ref)})', None
+    ds = []
+    for (t, b), (_, s, g) in zip(theirs, ref):
+        if sha(b) == s or t == 'TOC ': continue          # the table of contents is checked against its entries above
+        if strict or g is None:
+            return f'entry {t} differs' + (' (--strict)' if strict else ' (not a PNG: compared exactly)'), None
+        try: w, h, px = png_pixels(b); d = grid_distance(grid_of(px, w, h), g)
+        except (ValueError, zlib.error, struct.error) as ex: return f'entry {t}: {ex}', None
+        if d is None or d > ICON_TOLERANCE: return f'entry {t} differs in pixels beyond rule 6 ({d})', None
+        ds.append(d)
+    return None, ds
+
+
 def car_manifest(data, images=None):
     """Everything in a catalog, for an exact comparison; rendered icons also get a pixel fingerprint (rule 6); images
     derived from PDFs get rule 15, or where they come from with --source-root (rules 13, 14)."""
     bom = BOM(data)
-    out = dict(blocks={}, trees={}, facets={}, renditions={}, grids={})
+    out = dict(blocks={}, trees={}, facets={}, renditions={}, grids={}, atlases={})
     for name in sorted(bom.vars):
         if name in ('RENDITIONS', 'FACETKEYS'): continue
         if bom.is_tree(name): out['trees'][name] = {k.hex(): sha(v) for k, v in bom.tree(name)}
@@ -2385,6 +2587,12 @@ def car_manifest(data, images=None):
                     out['grids'][gid] = None                 # not a bitmap: compared exactly
             e.update(icon=m.group(1), fixed=sha(fixed + tlv), data=gid)
         out['renditions'][k.hex()] = e
+    rends = bom.tree('RENDITIONS')
+    try: atlases = car_atlases(bom, car_keyformat(bom), rends)
+    except (ValueError, KeyError, struct.error, IndexError): atlases = {}  # no readable key format: every atlas stays exact
+    for kh, (at, fixed) in atlases.items():
+        gid = sha(csi_parts(dict(rends)[bytes.fromhex(kh)])[3])
+        out['atlases'][gid] = at; out['renditions'][kh].update(atlas=fixed, data=gid)
     if images: out['images'] = images
     return out
 
@@ -2416,7 +2624,7 @@ def check_car(rel, data, ref, strict, notes, failures, stats):
         if ident in icon_ids: icon_ids[ident].add(car_key_attr(key, fmt, ATTR_PART))
     if set(theirs) != set(ours):
         bad.append(f'{len(set(theirs) - set(ours))} rendition(s) only in the App Store copy, {len(set(ours) - set(theirs))} only in ours')
-    decoded = {}; imgs_ok = []
+    decoded = {}; imgs_ok = []; atl = []
     for kh in sorted(set(theirs) & set(ours)):
         v, e = theirs[kh], ours[kh]
         stats['renditions'] += 1
@@ -2432,6 +2640,16 @@ def check_car(rel, data, ref, strict, notes, failures, stats):
             if why is None and not strict:
                 stats['images'] += 1; stats['image_rules'].add(img['rule']); imgs_ok.append(f'{parts[1]} (rule {img["rule"]}{IMAGE_CTX.get("detail", "") if img["rule"] == 15 else ""})'); continue
             bad.append(f'rendition {parts[1]} differs' + (f': {why}' if why else ' (--strict)')); continue
+        if 'atlas' in e:                               # rule 6 for the pictures of a packed atlas
+            at = ref.get('atlases', {}).get(e['data'])
+            if strict or not at or not parts or sha(parts[0] + parts[1].encode() + parts[2]) != e['atlas']:
+                bad.append(f'rendition {parts[1] if parts else kh[:16]} differs' + (' (--strict)' if strict else '')); continue
+            try:
+                w, h = struct.unpack('<II', v[12:20]); why, ds = check_atlas(bitmap_pixels(parts[3], w, h), at)
+            except (ValueError, LZFSEError, struct.error, IndexError) as ex:
+                why, ds = str(ex), None
+            if why: bad.append(f'rendition {parts[1]} differs: {why}'); continue
+            atl.append((parts[1], len(ds), max(ds, default=0.0))); stats['atlas'] = stats.get('atlas', 0) + 1; continue
         m = RENDERED_ICON.match(parts[1]) if parts and 'icon' in e else None
         if not m or m.group(1) != e['icon'] or sha(parts[0] + parts[2]) != e['fixed']:
             bad.append(f'rendition {parts[1] if parts else kh[:16]} differs'); continue
@@ -2464,11 +2682,13 @@ def check_car(rel, data, ref, strict, notes, failures, stats):
         notes.append(f'{rel}: {len(imgs_ok)} image(s) derived from PDFs differ within rules 13-15: {", ".join(imgs_ok)}')
     if bad:
         failures.append(f'{rel}: {"; ".join(bad[:6])}{" ..." if len(bad) > 6 else ""}')
-    elif tol or fp:
+    elif tol or fp or atl:
         said = []
         if tol: said.append(f'{len(tol)} rendered icon(s) within rule 6 (largest block change {max(tol):.2f}/255, '
                             f'allowed {ICON_TOLERANCE:g})')
         if fp: said.append(f'{fp} icon name(s) point at another part of the same rendered icon (rule 6)')
+        for name, n, d in atl: said.append(f'packed atlas {name}: {n} rendered icon picture(s) within rule 6 (largest block '
+                                           f'change {d:.2f}/255, allowed {ICON_TOLERANCE:g}); its other pixels checked as well')
         notes.append(f'{rel}: {"; ".join(said)}')
     stats['facet_part'] += fp
 
@@ -2730,9 +2950,10 @@ def tool_sha():
 
 
 def ar_members(d):
-    """[(name, bytes)] of a static library (BSD ar, as Apple's tools write it)."""
+    """[(name, bytes)] of a static library: BSD ar (as Apple's tools write it) or GNU ar (as rustc writes the rlibs of
+    other targets, e.g. wasm32: a '/' symbol table, a '//' table of long names, names ending in '/')."""
     if d[:8] != AR_MAGIC: raise ValueError('not a static library')
-    i, out = 8, []
+    i, out, longnames = 8, [], b''
     while i < len(d):
         if i + 60 > len(d) or d[i + 58:i + 60] != b'`\n': raise ValueError('a damaged static library')
         h = d[i:i + 60]; name = h[:16].decode('latin-1').strip()
@@ -2741,8 +2962,17 @@ def ar_members(d):
         body = d[i + 60:i + 60 + size]
         if name.startswith('#1/'):
             n = int(name[3:]); name = body[:n].rstrip(b'\0').decode('utf-8', 'replace'); body = body[n:]
+        elif name == '//':
+            longnames = body; i += 60 + size + (size & 1); continue
+        elif name[:1] == '/' and name[1:].isdigit() and longnames:
+            o = int(name[1:]); e = longnames.find(b'\n', o)
+            name = longnames[o:e if e >= 0 else len(longnames)].decode('utf-8', 'replace').rstrip('/')
+        elif name not in ('/', '/SYM64/') and name.endswith('/'): name = name[:-1]
         out.append((name, body)); i += 60 + size + (size & 1)
     return out
+
+
+AR_INDEX = ('__.SYMDEF', '/', '/SYM64/')                  # an archive's symbol table, not an object
 
 
 def code_slices(d):
@@ -2756,10 +2986,43 @@ def code_slices(d):
         return out
     if d[:4] in THIN_MAGIC: return {cpu_name(*struct.unpack('<2I', d[4:12])): d}
     if d[:8] == AR_MAGIC:
-        for n, b in ar_members(d):
+        ms = ar_members(d)
+        # mostly wasm objects: a Rust rlib for wasm32, also where a few C objects of another kind sit in it
+        # (compiler_builtins: Rust CI's x86-64 ELF objects; a rebuild's placeholders)
+        nw = sum(b[:8] == WASM_MAGIC for _, b in ms)
+        if nw and nw * 2 > sum(n not in AR_INDEX for n, _ in ms): return {'wasm': d}
+        for n, b in ms:
             if b[:4] in THIN_MAGIC: return {cpu_name(*struct.unpack('<2I', b[4:12])): d}
+        if nw: return {'wasm': d}
         return {'?': d}
     return {}
+
+
+def macho_symbols_sections(b):
+    """(defined symbols {name: external?}, section names {(segment, section)}) of a thin Mach-O; ({}, set()) if damaged.
+    Debug (stab) entries are not symbols."""
+    syms, sects = {}, set()
+    try:
+        is64 = b[:4] == THIN_MAGIC[0]; off = 32 if is64 else 28; st = None
+        for _ in range(min(struct.unpack_from('<I', b, 16)[0], 10000)):
+            cmd, size = struct.unpack_from('<II', b, off)
+            if cmd in (0x1, 0x19):
+                nsect = struct.unpack_from('<I', b, off + (64 if is64 else 48))[0]; so = off + (72 if is64 else 56)
+                for _ in range(min(nsect, 256)):
+                    sects.add((b[so + 16:so + 32].rstrip(b'\0').decode('latin-1'), b[so:so + 16].rstrip(b'\0').decode('latin-1')))
+                    so += 80 if is64 else 68
+            elif cmd == 0x2: st = struct.unpack_from('<IIII', b, off + 8)
+            if size < 8: break
+            off += size
+        if st:
+            symoff, nsyms, stroff, strsize = st; ent = 16 if is64 else 12
+            for i in range(min(nsyms, 5_000_000)):
+                strx, ntype = struct.unpack_from('<IB', b, symoff + i * ent)
+                if ntype & 0xe0 or (ntype & 0x0e) == 0: continue          # a stab, or undefined
+                e = b.find(b'\0', stroff + strx, stroff + strsize)
+                syms[b[stroff + strx:e].decode('latin-1')] = bool(ntype & 0x01)
+    except (struct.error, IndexError, ValueError): pass
+    return syms, sects
 
 
 def macho_platform(b):
@@ -2785,13 +3048,61 @@ def code_kind(d):
     for arch, b in sl.items():
         if b[:8] == AR_MAGIC:
             kind = 'static'
-            plat[arch] = next((macho_platform(m) for _, m in ar_members(b) if m[:4] in THIN_MAGIC), None)
+            plat[arch] = 'wasm' if arch == 'wasm' else next((macho_platform(m) for _, m in ar_members(b) if m[:4] in THIN_MAGIC), None)
         else:
             ft = struct.unpack_from('<I', b, 12)[0]
             if ft == 10: return None                   # MH_DSYM: debug information only, no code
             kind = {1: 'object', 2: 'executable', 6: 'dylib', 8: 'bundle'}.get(ft, 'mach-o')
             plat[arch] = macho_platform(b)
     return kind, plat
+
+
+def slice_uuids(d):
+    """{arch: LC_UUID hex} of a thin or universal Mach-O (slices without one left out)."""
+    out = {}
+    for arch, b in code_slices(d).items():
+        if b[:4] not in THIN_MAGIC: continue
+        is64 = b[:4] == THIN_MAGIC[0]; off = 32 if is64 else 28
+        try:
+            for _ in range(min(struct.unpack_from('<I', b, 16)[0], 10000)):
+                cmd, size = struct.unpack_from('<2I', b, off)
+                if cmd == 0x1B: out[arch] = b[off + 8:off + 24].hex(); break
+                if size < 8: break
+                off += size
+        except struct.error: pass
+    return out
+
+
+def xcode_path(p):
+    """True if p, its links resolved, lies in Xcode: its toolchain pattern, or inside an .app bundle that is Xcode by its
+    Contents/version.plist (an Xcode moved to a recovered path such as /Volumes/Work/.../XCode.app)."""
+    rp = os.path.realpath(p)
+    if TOOLCHAIN.search(p) or TOOLCHAIN.search(rp): return True
+    parts = rp.split('/')
+    for i in range(len(parts) - 1, 0, -1):
+        if not parts[i].endswith('.app') or i + 2 >= len(parts) or parts[i + 1:i + 3] != ['Contents', 'Developer']: continue
+        vp = '/'.join(parts[:i + 1]) + '/Contents/version.plist'
+        try:
+            with open(vp, 'rb') as f: v = plistlib.load(f)
+        except (OSError, ValueError, plistlib.InvalidFileException): return False
+        return isinstance(v, dict) and str(v.get('ProjectName', '')).startswith('IDE') and bool(v.get('ProductBuildVersion'))
+    return False
+
+
+def sdk_tbd(p):
+    """True if p is a text stub (.tbd) of an SDK: inside a folder NAME.sdk that has its SDKSettings, and text only (a TAPI
+    YAML or JSON stub, no Mach-O hidden in it). It names a system library for dynamic linking and carries no code."""
+    if not p.endswith('.tbd'): return False
+    rp = os.path.realpath(p); parts = rp.split('/')
+    sdk = next(('/'.join(parts[:i + 1]) for i in range(len(parts) - 2, 0, -1) if parts[i].endswith('.sdk')), None)
+    if not sdk or not any(os.path.isfile(os.path.join(sdk, n)) for n in ('SDKSettings.json', 'SDKSettings.plist')): return False
+    try: d = open(rp, 'rb').read(1 << 24)
+    except OSError: return False
+    if not (d.lstrip().startswith(b'--- !tapi') or d.lstrip().startswith(b'{')): return False
+    if any(m in d for m in (*THIN_MAGIC, *FAT_MAGIC, AR_MAGIC, WASM_MAGIC)): return False
+    try: d.decode('utf-8')
+    except UnicodeDecodeError: return False
+    return True
 
 
 def text_hashes(d):
@@ -2830,23 +3141,560 @@ def member_hashes(d):
     """sha256 of every object inside a static library (all architectures), or of the file itself."""
     out = set()
     for b in code_slices(d).values():
-        if b[:8] == AR_MAGIC: out |= {sha(m) for n, m in ar_members(b) if not n.startswith('__.SYMDEF')}
+        if b[:8] == AR_MAGIC: out |= {sha(m) for n, m in ar_members(b) if not n.startswith(AR_INDEX)}
         else: out.add(sha(b))
     return out
 
 
-def linkmap_paths(path, outputs=None):
-    """The files a link loaded, from the linker's map file (-map, Xcode: LD_GENERATE_MAP_FILE=YES). outputs: a set that
-    gets the name of the file the link wrote."""
+def linkmap_paths(path, outputs=None, members=None):
+    """The files a link loaded, from the linker's map file (-map, Xcode: LD_GENERATE_MAP_FILE=YES; ld64.lld writes the
+    same form). outputs: a set that gets the name of the file the link wrote. members: a dict that gets, for each
+    archive, the names of the members the map says were taken from it (path(member.o) lines)."""
     out, on = set(), False
+    wl = wasm_ld_map(path)
+    if wl is not None:                                   # wasm-ld --Map: no output name in it; the members it took
+        for fp, ms in wl['inputs'].items():
+            out.add(fp)
+            if members is not None and ms: members.setdefault(fp, set()).update(ms)
+        return out
     with open(path, encoding='utf-8', errors='replace') as f:
         for line in f:
             if line.startswith('# Path:') and outputs is not None: outputs.add(os.path.basename(line[7:].strip()))
             if line.startswith('# Object files:'): on = True; continue
             if on and line.startswith('#'): break
             mm = re.match(r'\[\s*\d+\]\s+(.*?)(\(([^()]*)\))?\s*$', line)
-            if on and mm and mm.group(1) not in ('linker synthesized',): out.add(mm.group(1))
+            if on and mm and mm.group(1) not in ('linker synthesized',):
+                out.add(mm.group(1))
+                if members is not None and mm.group(3): members.setdefault(mm.group(1), set()).add(mm.group(3))
     return out
+
+
+WASM_LD_HEAD = re.compile(r'^\s*Addr\s+Off\s+Size\s+Out\s+In\s+Symbol\s*$')
+WASM_LD_LINE = re.compile(r'^\s*(\S+)\s+([0-9a-f]+)\s+([0-9a-f]+) (.*)$')
+WASM_SECTION_NAMES = {1: 'TYPE', 2: 'IMPORT', 3: 'FUNCTION', 4: 'TABLE', 5: 'MEMORY', 6: 'GLOBAL', 7: 'EXPORT', 8: 'START',
+                      9: 'ELEM', 10: 'CODE', 11: 'DATA', 12: 'DATACOUNT', 13: 'TAG'}
+ARCHIVE_MEMBER = re.compile(r'^(.*\.(?:rlib|a|lib))\(([^()]+)\)$')
+
+
+def wasm_ld_map(path):
+    """A map wasm-ld wrote (--Map=FILE): dict(sections=[(name, offset, size)] of the output it wrote, inputs={file: set of
+    archive members taken from it}), or None if the file is not such a map."""
+    secs, inputs, code, syms, cur, code_in = [], {}, [], [], None, []
+    with open(path, encoding='utf-8', errors='replace') as f:
+        if not WASM_LD_HEAD.match(f.readline()): return None
+        for line in f:
+            m = WASM_LD_LINE.match(line.rstrip('\n'))
+            if not m: continue
+            rest = m.group(4)
+            if rest[:1] != ' ':                          # the Out column: a section of the output (no address), or
+                if m.group(1) == '-':                    # a data segment inside DATA (with its address): not a section
+                    secs.append((rest.strip(), int(m.group(2), 16), int(m.group(3), 16))); cur = rest.strip()
+                continue
+            t = rest.strip(); i = t.find(':(')
+            if i <= 0: continue                          # a symbol line, or an input without a file
+            fp = t[:i]; am = ARCHIVE_MEMBER.match(fp); sym = t[i + 2:-1] if t.endswith(')') else t[i + 2:]
+            syms.append(sym)
+            if cur == 'CODE': code.append((int(m.group(2), 16), int(m.group(3), 16), sym)); code_in.append(fp)
+            if am: inputs.setdefault(am.group(1), set()).add(am.group(2))
+            else: inputs.setdefault(fp, set())
+    return dict(sections=secs, inputs=inputs, code=code, symbols=syms, code_inputs=code_in)
+
+
+def wasm_code_layout(b):
+    """[(offset as wasm-ld's map gives it: section start + place in the section's contents, size with its length prefix)]
+    of every function body of a WASM module, in order; [] if it has no code section."""
+    i = 8
+    while i < len(b):
+        sid = b[i]; n, j = _uleb(b, i + 1)
+        if sid == 10:
+            c, k = _uleb(b, j); out = []
+            for _ in range(c):
+                m, k2 = _uleb(b, k); out.append((i + (k - j), k2 + m - k)); k = k2 + m
+            return out
+        i = j + n
+    return []
+
+
+def map_bound_by_content(wl, out):
+    """The map must be of this very output, not only of one with the same section table. Every
+    function body wasm-ld put in CODE must sit in the output at the offset and with the size the map gives (all of them,
+    in order), and where the output has a name section, the function at each place must have the map's symbol (Rust
+    legacy names compared demangled, with their hash). Returns (problems, what was checked)."""
+    pr, done = [], {}
+    try: lay = wasm_code_layout(out)
+    except (IndexError, ValueError): lay = None
+    chunks = [(o, n) for o, n, _ in wl.get('code') or []]
+    if lay is None: pr.append('the link output\'s code section does not parse')
+    elif chunks != lay:
+        pr.append(f'the map\'s {len(chunks)} function bodies are not the link output\'s {len(lay)} (offset and size)')
+    else: done['function_bodies'] = len(lay)
+    imp, names = wasm_function_index_names(out)
+    if names:
+        syms = [x for _, _, x in wl.get('code') or []]
+        if not syms and not lay:                         # no code section at all (a test module): every symbol named
+            syms = [x for x in wl.get('symbols') or [] if not x.startswith('.')]
+            have = {rust_demangle_legacy(v) for k, v in names.items() if k >= imp}
+            miss = [x for x in syms if rust_demangle_legacy(x) not in have]
+        else:
+            ins = wl.get('code_inputs') or []
+            def same(k, x):
+                have = names.get(imp + k, '')
+                if rust_demangle_legacy(x) == rust_demangle_legacy(have): return True
+                # a stub wasm-ld makes itself for an undefined weak function: <internal>:(F) in the map,
+                # undefined_weak:F in the name section; the same stub, from no input
+                return k < len(ins) and ins[k] == '<internal>' and have == 'undefined_weak:' + x
+            miss = [x for k, x in enumerate(syms) if not same(k, x)]
+        if miss: pr.append(f'the map names {len(miss)} function(s) the link output does not have there, e.g. {miss[0][:80]}')
+        else: done['function_names'] = len(syms)
+    return pr, done
+
+
+def wasm_layout(b):
+    """[(name, offset, size)] of a WASM module's sections, named as wasm-ld's map names them (CUSTOM(name))."""
+    if b[:8] != WASM_MAGIC: return []
+    i, out = 8, []
+    while i < len(b):
+        sid = b[i]; n, j = _uleb(b, i + 1)
+        if sid == 0:
+            ln, k = _uleb(b, j); name = f'CUSTOM({b[k:k + ln].decode("utf-8", "replace")})'
+        else: name = WASM_SECTION_NAMES.get(sid, f'SECTION{sid}')
+        out.append((name, i, j + n - i)); i = j + n
+    if i != len(b): raise ValueError('a damaged WASM module')
+    return out
+
+
+def member_reason(name, b):
+    """Why a member that is not in the link map does not count, by what it is."""
+    if b[:8] == WASM_MAGIC:
+        ss = wasm_sections(b)
+        if ss and all(sid == 0 and nm in ('.rmeta', 'rmeta') for sid, nm, _ in ss) or name == 'lib.rmeta':
+            return 'crate metadata (lib.rmeta), not in the link map'
+        return 'a WASM object, not in the link map'
+    if b[:4] == b'\x7fELF':
+        mach = {0x3e: 'x86-64', 0xb7: 'arm64', 0x03: 'x86', 0xf3: 'riscv'}.get(int.from_bytes(b[18:20], 'little'), 'other')
+        return f'an ELF object ({mach}), not in the link map'
+    if b[:4] in THIN_MAGIC: return 'a Mach-O object, not in the link map'
+    return 'not in the link map'
+
+
+def producers_text(body):
+    """The producers section of a WASM file in words ("language: Rust; processed-by: rustc 1.86.0-nightly"), or its
+    printable bytes where it does not parse."""
+    try:
+        n, i = _uleb(body, 0); parts = []
+        for _ in range(n):
+            ln, i = _uleb(body, i); field = body[i:i + ln].decode(); i += ln
+            k, i = _uleb(body, i); vals = []
+            for _ in range(k):
+                ln, i = _uleb(body, i); nm = body[i:i + ln].decode(); i += ln
+                ln, i = _uleb(body, i); ver = body[i:i + ln].decode(); i += ln
+                vals.append(f'{nm} {ver}'.strip())
+            parts.append(f'{field}: {", ".join(vals)}')
+        if i != len(body): raise ValueError
+        return '; '.join(parts)
+    except (ValueError, IndexError, UnicodeDecodeError):
+        return ''.join(chr(c) if 32 <= c < 127 else '.' for c in body)
+
+
+def without_producers(b):
+    """(the bytes of a WASM file with its producers sections cut out, [their texts]); None if not WASM."""
+    try: lay = wasm_layout(b)
+    except (ValueError, IndexError): return None
+    if not lay: return None
+    keep, prod = [b[:8]], []
+    for nm, off, size in lay:
+        if nm == 'CUSTOM(producers)':
+            sid_end = off + size; _, j = _uleb(b, off + 1); ln, k = _uleb(b, j)
+            prod.append(producers_text(b[k + ln:sid_end]))
+        else: keep.append(b[off:off + size])
+    return b''.join(keep), prod
+
+
+def producers_only(theirs, ours):
+    """Two WASM objects that differ only in their producers sections (everything else byte for byte: code, data,
+    types, imports, linking, relocations, target features): (their text, our text), else None."""
+    a, b = without_producers(theirs), without_producers(ours)
+    if a is None or b is None or a[0] != b[0] or a[1] == b[1]: return None
+    return '; '.join(a[1]) or '(none)', '; '.join(b[1]) or '(none)'
+
+
+RUN_TOOLS = re.compile(r'\b(wasm-opt|wasm-bindgen|wasm-pack|wasm2js|binaryen|emcc|wasm-ld|wasm-strip|wasm-snip)\b[^\n]{0,160}'
+                       r'|\b[A-Z_]*OPT[A-Z_]*=[^\n]{1,160}')             # a script's flag variable (OPT="-O4 ...")
+
+
+# Tool releases a replay may run, pinned here with the sum their project publishes beside them.
+# Any other release is checked against the sum fetched from its project's own URL; a sum file the operator supplies
+# never counts.
+PINNED_RELEASES = {
+    'https://github.com/rustwasm/wasm-bindgen/releases/download/0.2.95/wasm-bindgen-0.2.95-aarch64-apple-darwin.tar.gz':
+        ('7d924ae562494e7bbdd81ce673ebdcfd1b343d0b00850587035a85bbbaf0ab7c',
+         'https://github.com/rustwasm/wasm-bindgen/releases/download/0.2.95/wasm-bindgen-0.2.95-aarch64-apple-darwin.tar.gz.sha256sum'),
+    'https://github.com/WebAssembly/binaryen/releases/download/version_116/binaryen-version_116-arm64-macos.tar.gz':
+        ('d8c978aec366629eae6fefbcedaf5093b829e4c5ab0e2990973b6e337c544867',
+         'https://github.com/WebAssembly/binaryen/releases/download/version_116/binaryen-version_116-arm64-macos.tar.gz.sha256'),
+    'https://github.com/WebAssembly/binaryen/releases/download/version_117/binaryen-version_117-arm64-macos.tar.gz':
+        ('f2d962ff294b38ea3cfbbae8f6c728089d9375a57bac9a1880eb86779d6d3a84',
+         'https://github.com/WebAssembly/binaryen/releases/download/version_117/binaryen-version_117-arm64-macos.tar.gz.sha256'),
+}
+RELEASE_URL = re.compile(r'https://github\.com/[\w.-]+/[\w.-]+/releases/download/[^/\s]+/[^/\s]+$')
+
+
+def fetch_published_sum(url):
+    """The text of a published sum file (https only), or None."""
+    import urllib.request
+    if not url.startswith('https://'): return None
+    try:
+        with urllib.request.urlopen(urllib.request.Request(url, headers={'User-Agent': 'reproducible-ipa'}), timeout=60) as r:
+            return r.read(4096).decode('utf-8', 'replace')
+    except Exception: return None
+
+
+def release_sum(url, sum_url=None):
+    """(sha256, sum URL, how) the release at url publishes: pinned in the tool, or fetched from its project's own sum
+    URL (url + .sha256 / .sha256sum unless given); (None, ..., why) if neither."""
+    if url in PINNED_RELEASES:
+        h, su = PINNED_RELEASES[url]; return h, su, 'pinned in the tool'
+    if not RELEASE_URL.match(url): return None, sum_url, 'not a release download URL of its project'
+    for su in ([sum_url] if sum_url else [url + '.sha256', url + '.sha256sum']):
+        if not su or not su.startswith(url.rsplit('/', 1)[0] + '/'): continue   # the sum from the same release only
+        t = fetch_published_sum(su)
+        w = (t or '').split()
+        if len(w) >= 2 and re.fullmatch('[0-9a-f]{64}', w[0].lower()) and os.path.basename(w[1].lstrip('*')) == url.rsplit('/', 1)[1]:
+            release_sum.lines[su] = ' '.join(w[:2])
+            return w[0].lower(), su, 'fetched from the release'
+    return None, sum_url, 'no published sum could be read from the release'
+
+
+release_sum.lines = {}
+
+
+def fetch_crate_index(name):
+    """The crates.io sparse index entry of a crate (JSON lines, one per version), or None."""
+    import urllib.request
+    try:
+        with urllib.request.urlopen(urllib.request.Request(crate_index_url(name), headers={'User-Agent': 'reproducible-ipa'}), timeout=60) as r:
+            return r.read(1 << 22).decode('utf-8', 'replace')
+    except Exception: return None
+
+
+def crate_index_url(name):
+    n = name.lower()
+    pre = {1: '1', 2: '2', 3: f'3/{n[0]}'}.get(len(n), f'{n[:2]}/{n[2:4]}')
+    return f'https://index.crates.io/{pre}/{n}'
+
+
+CRATE_FILE = re.compile(r'([A-Za-z0-9_-]+?)-(\d+\.\d+\.\d+[0-9A-Za-z.+-]*)\.crate$')
+
+
+def crate_tool(crate_path, binary_path, rust_version):
+    """A replay tool built with `cargo install --locked` from a crates.io crate under a recorded Rust
+    version. The crate's sha256 must be the cksum the crates.io index gives for that version. Returns (record, problems)."""
+    m = CRATE_FILE.match(os.path.basename(crate_path))
+    cb, bb = open(crate_path, 'rb').read(), open(binary_path, 'rb').read()
+    t = dict(kind='crate', crate=m.group(1) if m else None, version=m.group(2) if m else None, crate_sha256=sha(cb),
+             index_url=crate_index_url(m.group(1)) if m else None, index_cksum=None, rust_version=rust_version,
+             built_with='cargo install --locked', binary=os.path.basename(binary_path), binary_sha256=sha(bb))
+    if not m: return t, [f'{os.path.basename(crate_path)} is not named NAME-VERSION.crate']
+    if not (rust_version or '').strip(): return t, [f'{t["crate"]}: no Rust version recorded']
+    for line in (fetch_crate_index(t['crate']) or '').splitlines():
+        try: e = json.loads(line)
+        except ValueError: continue
+        if isinstance(e, dict) and e.get('name', '').lower() == t['crate'].lower() and e.get('vers') == t['version']:
+            t['index_cksum'] = str(e.get('cksum') or '').lower(); break
+    if t['index_cksum'] is None: return t, [f'{t["crate"]} {t["version"]}: no cksum in the crates.io index']
+    if t['index_cksum'] != t['crate_sha256']: return t, [f'{t["crate"]} {t["version"]}: the crate is not the one the crates.io index names']
+    return t, []
+
+
+def published_ok(tb_sha, tb_name, pub):
+    """True if a published .sha256 file (the text) names this tarball with this sha256."""
+    w = pub.split()
+    return len(w) >= 2 and w[0].lower() == tb_sha and os.path.basename(w[1].lstrip('*')) == tb_name
+
+
+_STEP_PATH = re.compile(r'[/~]|\.\.')
+
+
+def step_argv(st, k, inputs=()):
+    """A replay step's arguments, refused (ValueError) unless every file it names is inside the step's own temp folder:
+    {in} only as a whole argument, {outdir} only at the start of an argument, {inputs}/NAME for a link input given to
+    the tool; no other path, no '..', in no part of an argument (--x=VAL, k@VAL, a,b)."""
+    import shlex
+    argv = shlex.split(st)
+    if argv.count('{in}') + (1 if inputs else 0) < 1: raise ValueError(f'step {k}: {{in}} is not a whole argument')
+    if not any(a.startswith('{outdir}') for a in argv): raise ValueError(f'step {k}: no {{outdir}}')
+    for a in argv[1:]:
+        if a == '{in}': continue
+        rest = a
+        if rest.startswith('{outdir}'): rest = rest[len('{outdir}'):]
+        elif rest.startswith('{inputs}/'):
+            nm = rest[len('{inputs}/'):]
+            if nm not in inputs: raise ValueError(f'step {k}: {a} is not one of the link inputs')
+            continue
+        parts = re.split(r'[=@,:]', rest)
+        if '{in}' in rest or '{outdir}' in rest or '{inputs}' in rest:
+            raise ValueError(f'step {k}: a placeholder inside another argument: {a[:80]}')
+        if a.startswith('{outdir}'):
+            if '..' in rest: raise ValueError(f'step {k}: {a[:80]} leaves the output folder')
+            continue
+        if any(_STEP_PATH.search(p) for p in parts): raise ValueError(f'step {k}: {a[:80]} names a file outside the step')
+    if '/' in argv[0] or argv[0].startswith('.'): raise ValueError(f'step {k}: the program is named by a path: {argv[0][:80]}')
+    return argv
+
+
+def _sandbox_profile(read_dirs, write_dir):
+    q = lambda p: '"' + os.path.realpath(p).replace('\\', '\\\\').replace('"', '\\"') + '"'
+    reads = ' '.join(f'(subpath {q(d)})' for d in read_dirs)
+    return ('(version 1)(deny default)(allow process-exec* process-fork signal sysctl-read mach-lookup ipc-posix-shm)'
+            '(allow file-read-metadata)'
+            '(allow file-read* (literal "/") (subpath "/usr/lib") (subpath "/usr/share") (subpath "/System") (subpath "/bin") '
+            '(subpath "/usr/bin") (subpath "/private/var/db/dyld") (subpath "/Library/Apple") (subpath "/dev") '
+            '(literal "/private/etc/localtime") (subpath "/private/var/db/timezone") ' + reads + ')'
+            f'(allow file-write* (subpath {q(write_dir)}) (literal "/dev/null"))')
+
+
+def replay_run(tools, steps, link_output, link_name, run_end, inputs=()):
+    """Every recorded step after the link run again with its recorded version and flags, from tool releases
+    whose tarballs have the sum their project publishes (pinned in the tool or fetched from the release URL). tools:
+    [(tarball path, release URL, sum URL or None)]; steps: command lines whose program is in one of the tarballs. With
+    `inputs` ([(name, bytes)]) the first step is the link itself ({inputs}/NAME): its result is compared with the link
+    output, and its own --trace output is kept. Each step runs under sandbox-exec: it reads only the temp folder (its
+    input, the tool tarballs) and writes only its own {outdir}; its result is the one .wasm it leaves there. Returns
+    (record, problems)."""
+    import tarfile
+    rec = dict(tools=[], steps=list(steps)); pr = []
+    if not tools or not steps: return rec, ['no replay: the steps after the link were not run again']
+    with tempfile.TemporaryDirectory() as td0:
+        td = os.path.realpath(td0); progs = {}
+        for k, (tarball, url, sum_url) in enumerate(tools):
+            if tarball == 'crate':                       # a crates.io crate and the binary cargo built from it
+                t, p2 = crate_tool(*url); rec['tools'].append(t)
+                if p2: pr += p2; return rec, pr
+                dest = os.path.join(td, f'tool{k}'); os.makedirs(dest)
+                q = os.path.join(dest, t['binary']); shutil.copyfile(url[1], q); progs.setdefault(t['binary'], []).append(q)
+                continue
+            tb = open(tarball, 'rb').read()
+            h, su, how = release_sum(url, sum_url)
+            t = dict(tarball=os.path.basename(tarball), tarball_sha256=sha(tb), release_url=url, sum_url=su,
+                     published_sha256=h, sum_from=how)
+            if how == 'fetched from the release': t['published_sum_line'] = release_sum.lines.get(su)
+            rec['tools'].append(t)
+            if os.path.basename(tarball) != url.rsplit('/', 1)[-1]:
+                pr.append(f'{t["tarball"]} is not the file of {url}'); return rec, pr
+            if h is None: pr.append(f'{t["tarball"]}: {how} ({url})'); return rec, pr
+            if h != t['tarball_sha256']: pr.append(f'{t["tarball"]} is not the tarball its release publishes ({how})'); return rec, pr
+            dest = os.path.join(td, f'tool{k}'); os.makedirs(dest)
+            with tarfile.open(tarball) as tf:
+                for mb in tf.getmembers():
+                    if mb.name.startswith('/') or '..' in mb.name.split('/') or (mb.issym() or mb.islnk()) and (
+                            mb.linkname.startswith('/') or '..' in mb.linkname.split('/')):
+                        pr.append(f'{t["tarball"]} has a path outside itself: {mb.name[:80]}'); return rec, pr
+                if hasattr(tarfile, 'data_filter'): tf.extractall(dest, filter='data')
+                else: tf.extractall(dest)
+            for dp, _, fs in os.walk(dest):
+                for f in fs:
+                    q = os.path.join(dp, f)
+                    if os.path.isfile(q) and not os.path.islink(q): progs.setdefault(f, []).append(q)
+        ind = os.path.join(td, 'inputs'); os.makedirs(ind)
+        for nm, b in inputs:
+            with open(os.path.join(ind, os.path.basename(nm)), 'wb') as f: f.write(b)
+        cur = os.path.join(td, 'in', os.path.basename(link_name)); os.makedirs(os.path.dirname(cur))
+        with open(cur, 'wb') as f: f.write(link_output)
+        rec['versions'] = []
+        for k, st in enumerate(steps):
+            link_step = bool(inputs) and k == 0
+            try: argv = step_argv(st, k + 1, [os.path.basename(n) for n, _ in inputs] if link_step else ())
+            except ValueError as ex: pr.append(str(ex)); return rec, pr
+            exe = progs.get(argv[0], [])
+            if len(exe) != 1:
+                pr.append(f'step {k + 1}: {argv[0]} is not one program of the checked tool tarballs'); return rec, pr
+            os.chmod(exe[0], 0o755)
+            out = os.path.join(td, f'step{k + 1}'); os.makedirs(out)
+            cmd = [exe[0]] + [a.replace('{in}', cur).replace('{outdir}', out).replace('{inputs}', ind) for a in argv[1:]]
+            prof = _sandbox_profile([td], out)
+            env = dict(PATH='/usr/bin:/bin', HOME=out, TMPDIR=out + '/', LANG='C')
+            try:
+                v = subprocess.run(['/usr/bin/sandbox-exec', '-p', prof, exe[0], '--version'], capture_output=True, timeout=120, env=env, cwd=out)
+                rec['versions'].append(v.stdout.decode('utf-8', 'replace').strip()[:200])
+                r = subprocess.run(['/usr/bin/sandbox-exec', '-p', prof] + cmd, capture_output=True, timeout=1800, cwd=out, env=env)
+            except (OSError, subprocess.TimeoutExpired) as ex: pr.append(f'step {k + 1} did not run: {ex}'); return rec, pr
+            if r.returncode != 0:
+                pr.append(f'step {k + 1} failed ({r.returncode}): {r.stderr.decode("utf-8", "replace")[:200]}'); return rec, pr
+            ws = [os.path.join(dp, f) for dp, _, fs in os.walk(out) for f in fs if f.endswith('.wasm')]
+            if len(ws) != 1: pr.append(f'step {k + 1} left {len(ws)} .wasm files, not one'); return rec, pr
+            cur = ws[0]
+        got = open(cur, 'rb').read()
+    rec['output_sha256'] = sha(got); rec['same'] = got == run_end
+    if not rec['same']: pr.append(f'the replayed steps give {rec["output_sha256"][:12]}, not the run end')
+    return rec, pr
+
+
+def run_step(log_bytes, link_output, run_end, replay=None, link_name='link-output.wasm'):
+    """The run log is kept beside the proof (its sha and tool lines, for the reader); nothing in it decides
+    anything. The run end is tied to the link output only by replay_run; without a replay the linked members do not
+    settle (the archive must then come out whole). Returns (record, problems)."""
+    text = log_bytes.decode('utf-8', 'replace')
+    rec = dict(log_sha256=sha(log_bytes), tool_lines=sorted({m.group(0).strip() for m in RUN_TOOLS.finditer(text)})[:40])
+    tools, steps = replay or ((), ())
+    r, pr = replay_run(list(tools), list(steps), link_output, link_name, run_end)
+    rec['replay'] = r
+    return rec, pr
+
+
+def wasm_ld_trace(path):
+    """wasm-ld --trace: the files and archive members the linker LOADED, as {file: set(members)}; None if it lists none."""
+    inputs = {}
+    with open(path, encoding='utf-8', errors='replace') as f:
+        for line in f:
+            t = line.strip()
+            if not t or t.startswith(('wasm-ld:', 'clang', 'warning', 'error', '<internal>')): continue
+            am = ARCHIVE_MEMBER.match(t)
+            if am: inputs.setdefault(am.group(1), set()).add(am.group(2))
+            elif t.startswith('/') or re.search(r'\.(o|obj|a|rlib|wasm)$', t): inputs.setdefault(t, set())
+    return dict(sections=None, inputs=inputs, code=[], symbols=[]) if inputs else None
+
+
+def linked_members_check(theirs, theirs_name, ours, map_path, link_output, shipped, run_end=None, objects=(), run_log=None,
+                         replay=None, trace_path=None, no_map_reason=None, link_name='link-output.wasm'):
+    """An archive only partly linked into a shipped file. Settled only if (a) the linked members come from the
+    linker's own map, and that map is of a link whose output is the shipped file byte for byte (or the end of the same run
+    is, where wasm-bindgen or wasm-opt follow); (b) every mapped member is byte for byte the vendor's in our rebuild; (c)
+    every member that differs is named with its reason and none of them is in the map. The whole-archive verdict stays.
+    A single object (THEIR-FILE a .o, or `objects`: [(name, theirs, ours)] beside an archive, e.g. wasi-libc's
+    crt1-reactor.o beside libc.a) counts as an archive of one member, under the same rules; the map names it as a file."""
+    res = dict(settled=False, map_sha256=None, link_output_sha256=sha(link_output), shipped_sha256=sha(shipped),
+               run_end_sha256=sha(run_end) if run_end is not None else None, archive=theirs_name,
+               linked=0, same=0, members=[], differing=[], problems=[])
+    pr = res['problems']
+    if trace_path:                                       # wasm-ld --trace when the linker cannot write a map
+        tr = open(trace_path, 'rb').read(); res['trace_sha256'] = sha(tr); res['list_from'] = '--trace'
+        res['note'] = 'list from --trace, no map: ' + (no_map_reason or '').strip()
+        if not (no_map_reason or '').strip(): pr.append('a --trace list needs the reason there is no map (--no-map-reason)')
+        wl = wasm_ld_trace(trace_path)
+        if wl is None: pr.append('the trace lists no input'); return res
+        lay = None
+    else:
+        mp = open(map_path, 'rb').read(); res['map_sha256'] = sha(mp)
+        wl = wasm_ld_map(map_path)
+        if wl is None:
+            pr.append('the map is not a wasm-ld map (--Map): the link output it belongs to cannot be checked'); return res
+        try: lay = wasm_layout(link_output)
+        except (ValueError, IndexError): lay = None
+    if trace_path: pass
+    elif not lay or [tuple(x) for x in wl['sections']] != lay:
+        pr.append('the map is not of this link output: its sections are not the output\'s sections (offset and size)')
+    else:
+        p2, done = map_bound_by_content(wl, link_output)
+        res['map_bound'] = dict(sections=len(lay), **done)
+        pr += ['the map is not of this link output: ' + x for x in p2]
+    if link_output == shipped: res['bound'] = 'the link output is the shipped file byte for byte'
+    elif run_end is not None and run_end == shipped:
+        res['bound'] = 'the end of the same run (after wasm-bindgen/wasm-opt) is the shipped file byte for byte'
+        if not wasm_module_ok(run_end): pr.append('the run end is not a WASM module')
+        elif run_log is None: pr.append('no run log (--run-log): nothing records what made the run end from the link output')
+        else:
+            rec, p2 = run_step(run_log, link_output, run_end, replay, link_name); res['run_step'] = rec; pr += p2
+    else: pr.append('neither the link output nor the end of its run is the shipped file byte for byte')
+    single = theirs[:8] != AR_MAGIC                      # one object: an archive of one member, named as the file
+    mapped = set()
+    for fp, ms in wl['inputs'].items():
+        if os.path.basename(fp) == theirs_name: mapped |= ({theirs_name} if single and not ms else ms)
+    if not mapped: pr.append(f'the {"trace" if trace_path else "map"} takes no member from {theirs_name}')
+    def group(d, name):
+        if d[:8] != AR_MAGIC: return {name: [d]}
+        g = {}
+        for n, b in ar_members(d): g.setdefault(n, []).append(b)
+        return g
+    tg, og = group(theirs, theirs_name), group(ours, theirs_name)
+    res['objects'] = []
+    for name, tb, ob in objects:                        # single objects beside the archive, named as their files
+        if name in tg: pr.append(f'object {name} has the name of a member of {theirs_name}'); continue
+        tg[name] = [tb]; og[name] = [ob]; res['objects'].append(dict(name=name, sha256=sha(tb), ours_sha256=sha(ob)))
+        if any(os.path.basename(fp) == name and not ms for fp, ms in wl['inputs'].items()): mapped.add(name)
+        else: pr.append(f'the map does not take the object {name}')
+    res['linked'] = len(mapped); res['members'] = sorted(mapped)
+    ship_prod = shipped[:8] != WASM_MAGIC or any(sid == 0 and nm == 'producers' for sid, nm, _ in wasm_sections(shipped))
+    prod = []
+    for m in sorted(mapped):
+        if m not in tg: pr.append(f'the map names member {m}, which the archive does not have'); continue
+        if m not in og: pr.append(f'linked member {m} is not in our rebuild'); continue
+        if tg[m] != og[m]:
+            po = [producers_only(t, o) if t != o else 'same' for t, o in zip(tg[m], og[m])] if len(tg[m]) == len(og[m]) else [None]
+            if all(po) and not ship_prod:                # only the compiler's name, and the app does not hold it
+                prod += [(m, x) for x in po if x != 'same']; res['same'] += 1; continue
+            pr.append(f'linked member {m} differs from the vendor\'s' + (
+                ' only in its producers section, but the shipped module has a producers section' if all(po) else '')); continue
+        res['same'] += 1
+    if prod:
+        res['producers_only'] = dict(members=len({m for m, _ in prod}), pairs=sorted({x for _, x in prod}),
+                                     shipped_has_producers=False)
+    for m in sorted(set(tg) | set(og)):
+        if tg.get(m) == og.get(m): continue
+        if m in mapped: continue                         # already a problem above
+        b = (tg.get(m) or og.get(m))[0]
+        why = ('the archive\'s symbol table (an index of the members, no code), not in the link map' if m.startswith(AR_INDEX)
+               else member_reason(m, b))
+        if m not in og: why = 'not in our rebuild; ' + why
+        elif m not in tg: why = 'only in our rebuild; ' + why
+        res['differing'].append(dict(member=m, reason=why))
+    res['settled'] = not pr and res['linked'] > 0 and res['same'] == res['linked']
+    return res
+
+
+def linked_members_text(lm):
+    po = lm.get('producers_only')
+    if isinstance(po, dict) and po.get('members'):
+        pairs = '; '.join(f'vendor "{a}", ours "{b}"' for a, b in po.get('pairs') or [])
+        t = (f'linked members: {lm["same"]} of {lm["linked"]} equal ({lm["same"] - po["members"]} byte for byte, '
+             f'{po["members"]} except the compiler\'s name in the producers section; that section is not in the shipped '
+             f'module: {pairs}) (link map sha256 {lm["map_sha256"]})')
+    else: t = f'linked members: {lm["same"]} of {lm["linked"]} byte for byte (link map sha256 {lm["map_sha256"]})'
+    if lm.get('list_from') == '--trace':
+        t = t.replace(f'(link map sha256 {lm["map_sha256"]})', f'(loaded members, {lm.get("note")}; trace sha256 {lm.get("trace_sha256")})')
+    return t if lm.get('settled') else t + '; NOT SETTLED: ' + '; '.join(lm.get('problems') or ['not every linked member matches'])
+
+
+def replay_tool_ok(t):
+    """A replay tool record whose tarball is the file of its release URL with the sum that release publishes: pinned
+    in the tool, or fetched from the same release (its line kept in the record). A sum file of the operator never is."""
+    if not isinstance(t, dict) or not t.get('file'): return False
+    if t.get('kind') == 'crate':
+        return (all(re.fullmatch('[0-9a-f]{64}', str(t.get(k))) for k in ('crate_sha256', 'index_cksum', 'binary_sha256'))
+                and t['crate_sha256'] == t['index_cksum'] and bool(str(t.get('rust_version') or '').strip())
+                and t.get('built_with') == 'cargo install --locked' and bool(t.get('crate_file'))
+                and t.get('index_url') == crate_index_url(str(t.get('crate') or '')))
+    url, h, su = str(t.get('release_url') or ''), str(t.get('tarball_sha256')), str(t.get('sum_url') or '')
+    if not re.fullmatch('[0-9a-f]{64}', h) or t.get('published_sha256') != h or str(t.get('tarball')) != url.rsplit('/', 1)[-1]: return False
+    if url in PINNED_RELEASES: return PINNED_RELEASES[url] == (h, su)
+    return (bool(RELEASE_URL.match(url)) and su.startswith(url.rsplit('/', 1)[0] + '/') and t.get('sum_from') == 'fetched from the release'
+            and published_ok(h, str(t.get('tarball')), str(t.get('published_sum_line') or '')))
+
+
+def linked_members_settled(st, shipped):
+    """A DIFFERS proof whose linked members settle it for this shipped file, from the proof's own record."""
+    lm = st['predicate'].get('linked_members')
+    if not isinstance(lm, dict) or lm.get('settled') is not True or lm.get('problems'): return None
+    if not shipped or lm.get('shipped_sha256') != shipped: return None
+    ms, df = lm.get('members'), lm.get('differing')
+    if not isinstance(ms, list) or not isinstance(df, list) or not ms: return None
+    if lm.get('linked') != len(ms) or lm.get('same') != len(ms): return None
+    if any(not isinstance(d, dict) or not d.get('reason') or d.get('member') in ms for d in df): return None
+    if lm.get('list_from') == '--trace':                 # the members the linker loaded, every one reproduced
+        if not re.fullmatch('[0-9a-f]{64}', str(lm.get('trace_sha256'))) or not lm.get('trace_file'): return None
+        if not str(lm.get('note') or '').startswith('list from --trace, no map: ') or len(str(lm.get('note'))) <= 27: return None
+    else:
+        if not re.fullmatch('[0-9a-f]{64}', str(lm.get('map_sha256'))): return None
+        mb = lm.get('map_bound')                         # bound to the link output by content, not only its section table
+        if not isinstance(mb, dict) or not (mb.get('function_bodies') or mb.get('function_names')): return None
+    if lm.get('link_output_sha256') != shipped:          # the run end is the shipped file: its step must be recorded
+        rs = lm.get('run_step')
+        if lm.get('run_end_sha256') != shipped or not isinstance(rs, dict) or not rs.get('log_sha256') or not rs.get('log_file'): return None
+        rp = rs.get('replay')                            # only a replay of every step after the link ties it
+        if not isinstance(rp, dict) or rp.get('same') is not True or rp.get('output_sha256') != shipped: return None
+        ts = rp.get('tools')
+        if not isinstance(ts, list) or not ts or not rp.get('steps'): return None
+        if any(not replay_tool_ok(t) for t in ts): return None
+    return lm
 
 
 BAZEL_SOLIB = re.compile(r'^bazel-out/[^/]+/bin/_solib_')   # Bazel's own links to libraries its actions made
@@ -2902,11 +3750,208 @@ def under(path, dirs):
 
 
 RUSTLIB = re.compile(r'(^|[ /])rustlib/')                 # a Rust toolchain's library folder
+# a compiler's own runtime folder (clang's lib/clang/VERSION/lib/darwin, compiler-rt's libclang_rt.*): what of it goes
+# into a program is decided by the link (os_version_check for @available, builtins), not by the build's sources
+COMPILER_RUNTIME = re.compile(r'/lib/clang/[^/]+/lib/[^/]+/|(^|/)libclang_rt\.[^/]*\.a$')
+# Xcode's Swift back-deployment archives, seen in a program by the sections they put there
+SWIFT_COMPAT_SECTIONS = {'__swift_hooks': 'libswiftCompatibility50.a', '__swift51_hooks': 'libswiftCompatibility51.a',
+                         '__swift56_hooks': 'libswiftCompatibility56.a', '__s_async_hook': 'libswiftCompatibilityConcurrency.a'}
 RUSTC_PATH = re.compile(rb'/rustc/([0-9a-f]{40})/')      # Rust code: its compiler's commit, in panic locations
 RUST_STD = re.compile(r'^(std|core|alloc|compiler_builtins)-[0-9a-f]{16}\.')
 SYSTEM_LIB = re.compile(r'^/(usr/lib|System/Library)/')     # loaded from iOS at run time, never inside the app
-TOOLCHAIN = re.compile(r'/Contents/Developer/(Toolchains|Platforms)/|\.xctoolchain/|/Library/Developer/CommandLineTools/'
-                       r'|/third_party/llvm-build/Release\+Asserts/lib/clang/')   # Chromium's clang and its runtime
+WASM_LTO = re.compile(r'[^/]+\.lto(\.\d+)?\.o')    # wasm-ld's own LTO object, named after its output (OUT.wasm.lto.o)
+GONE_WHY = 'linked, but no longer on disk to identify'
+LTO_TMP = re.compile(r'(^|/)lto\.tmp(\d*|\.\d+(\.o)?)$')   # ld64.lld names its ThinLTO objects so (/tmp/lto.tmp), gone after the link
+# Xcode's toolchain (Apple's, trusted like the compiler). Not Chromium's clang (third_party/llvm-build): it comes
+# ready-made from Chromium's storage, and its runtime (libclang_rt.*.a) goes into the program like any prebuilt library,
+# so it is surveyed and must be accounted for.
+TOOLCHAIN = re.compile(r'/Contents/Developer/(Toolchains|Platforms)/|\.xctoolchain/|/Library/Developer/CommandLineTools/')
+
+
+def _uleb(b, i):
+    r = sh = 0
+    while True:
+        x = b[i]; i += 1; r |= (x & 0x7f) << sh; sh += 7
+        if x < 0x80: return r, i
+
+
+def wasm_sections(b):
+    """[(id, custom section name or None, bytes)] of a WASM module or object."""
+    if b[:8] != WASM_MAGIC: return []
+    i, out = 8, []
+    while i < len(b):
+        sid = b[i]; n, j = _uleb(b, i + 1); body = b[j:j + n]; i = j + n
+        name = None
+        if sid == 0:
+            ln, k = _uleb(body, 0); name = body[k:k + ln].decode('utf-8', 'replace'); body = body[k + ln:]
+        out.append((sid, name, body))
+    return out
+
+
+def wasm_function_names(b):
+    """The names of the functions a WASM module defines (its 'name' section, imports left out); empty if it has none."""
+    imports = 0; names = {}
+    try:
+        for sid, name, body in wasm_sections(b):
+            if sid == 2:                                   # imports: functions among them have the low indices
+                c, j = _uleb(body, 0)
+                for _ in range(c):
+                    for _ in range(2): ln, j = _uleb(body, j); j += ln
+                    k = body[j]; j += 1
+                    if k == 0: _, j = _uleb(body, j); imports += 1
+                    elif k == 1:
+                        j += 1; fl = body[j]; j += 1; _, j = _uleb(body, j)
+                        if fl & 1: _, j = _uleb(body, j)
+                    elif k == 2:
+                        fl = body[j]; j += 1; _, j = _uleb(body, j)
+                        if fl & 1: _, j = _uleb(body, j)
+                    elif k == 3: j += 2
+                    else: return set()
+            if sid == 0 and name == 'name':
+                j = 0
+                while j < len(body):
+                    sub = body[j]; n, j = _uleb(body, j + 1); end = j + n
+                    if sub == 1:
+                        c, k = _uleb(body, j)
+                        for _ in range(c):
+                            idx, k = _uleb(body, k); ln, k = _uleb(body, k)
+                            names[idx] = body[k:k + ln].decode('utf-8', 'replace'); k += ln
+                    j = end
+    except (IndexError, ValueError): return set()
+    return {n for i, n in names.items() if i >= imports}
+
+
+def wasm_function_index_names(b):
+    """(number of imported functions, {function index: name}) of a WASM module's name section; (0, {}) if none."""
+    imports = 0; names = {}
+    try:
+        for sid, name, body in wasm_sections(b):
+            if sid == 2:
+                c, j = _uleb(body, 0)
+                for _ in range(c):
+                    for _ in range(2): ln, j = _uleb(body, j); j += ln
+                    k = body[j]; j += 1
+                    if k == 0: _, j = _uleb(body, j); imports += 1
+                    elif k == 1:
+                        j += 1; fl = body[j]; j += 1; _, j = _uleb(body, j)
+                        if fl & 1: _, j = _uleb(body, j)
+                    elif k == 2:
+                        fl = body[j]; j += 1; _, j = _uleb(body, j)
+                        if fl & 1: _, j = _uleb(body, j)
+                    elif k == 3: j += 2
+                    elif k == 4: j += 1; _, j = _uleb(body, j)
+                    else: return 0, {}
+            if sid == 0 and name == 'name':
+                j = 0
+                while j < len(body):
+                    sub = body[j]; n, j = _uleb(body, j + 1); end = j + n
+                    if sub == 1:
+                        c, k = _uleb(body, j)
+                        for _ in range(c):
+                            idx, k = _uleb(body, k); ln, k = _uleb(body, k)
+                            names[idx] = body[k:k + ln].decode('utf-8', 'replace'); k += ln
+                    j = end
+    except (IndexError, ValueError): return 0, {}
+    return imports, names
+
+
+RUST_ESC = {'$SP$': '@', '$BP$': '*', '$RF$': '&', '$LT$': '<', '$GT$': '>', '$LP$': '(', '$RP$': ')', '$C$': ','}
+
+
+def rust_demangle_legacy(sym):
+    """A Rust legacy symbol (_ZN...17h<16 hex>E) as rustc's demangler writes it with the hash: a::b::c::h<hash>; any other
+    name as it is (minus an .llvm.<n> suffix)."""
+    s = sym.split('.llvm.')[0]
+    if not (s.startswith('_ZN') and s.endswith('E')): return s
+    i, parts = 3, []
+    try:
+        while s[i] != 'E':
+            j = i
+            while s[j].isdigit(): j += 1
+            n = int(s[i:j]); parts.append(s[j:j + n]); i = j + n
+    except (IndexError, ValueError): return s
+    def unesc(p):
+        if p.startswith('_$'): p = p[1:]
+        out, k = '', 0
+        while k < len(p):
+            if p[k] == '$':
+                e = p.find('$', k + 1)
+                if e < 0: return None
+                t = p[k:e + 1]
+                if t in RUST_ESC: out += RUST_ESC[t]
+                elif t.startswith('$u') and len(t) > 3:
+                    try: out += chr(int(t[2:-1], 16))
+                    except ValueError: return None
+                else: return None
+                k = e + 1
+            elif p.startswith('..', k): out += '::'; k += 2
+            elif p[k] == '.': out += '.'; k += 1   # demangler keeps a single dot
+            else: out += p[k]; k += 1
+        return out
+    ps = [unesc(p) for p in parts]
+    if any(x is None for x in ps): return s
+    return '::'.join(ps)
+
+
+def wasm_object_functions(b):
+    """The functions a WASM object file (a member of an rlib for wasm32) defines for other files to call: defined,
+    not local symbols of its 'linking' section."""
+    out = set()
+    try:
+        for sid, name, body in wasm_sections(b):
+            if sid != 0 or name != 'linking': continue
+            _, j = _uleb(body, 0)                          # version
+            while j < len(body):
+                sub = body[j]; n, j = _uleb(body, j + 1); end = j + n
+                if sub == 8:                               # WASM_SYMBOL_TABLE
+                    c, k = _uleb(body, j)
+                    for _ in range(c):
+                        kind = body[k]; k += 1; fl, k = _uleb(body, k)
+                        undefined, explicit = fl & 0x10, fl & 0x40
+                        if kind in (0, 2, 4, 5):           # function, global, tag, table
+                            _, k = _uleb(body, k); nm = None
+                            if not undefined or explicit:
+                                ln, k = _uleb(body, k); nm = body[k:k + ln].decode('utf-8', 'replace'); k += ln
+                            if kind == 0 and not undefined and not fl & 0x2 and nm: out.add(nm)
+                        elif kind == 1:                    # data
+                            ln, k = _uleb(body, k); k += ln
+                            if not undefined:
+                                for _ in range(3): _, k = _uleb(body, k)
+                        elif kind == 3: _, k = _uleb(body, k)
+                        else: break
+                j = end
+    except (IndexError, ValueError): pass
+    return out
+
+
+RUST_LEGACY_HASH = re.compile(r'(?:17h|::h)([0-9a-f]{16})E?$')
+
+
+def wasm_name_key(n):
+    """One key for a function name, mangled (rustc, wasm-ld) or demangled (wasm-bindgen writes the name section so):
+    a Rust legacy symbol by its hash, any other by its name."""
+    n = n.split('.llvm.')[0]; m = RUST_LEGACY_HASH.search(n)
+    return 'h' + m.group(1) if m and (n.startswith('_ZN') or '::' in n) else n
+
+
+SURVEY_B64_MAX = 256 << 20     # a file the survey reads whole for base64 WASM (JavaScript bundles, programs with js2c)
+
+
+def survey_b64(items, data, root, rel, pins, p):
+    """The WASM modules written in base64 inside one input file (as wasm-scan finds them): each an item of kind wasm,
+    named by the file and where in it (FILE#base64@OFFSET), found later in the app or the outputs by its whole sha256."""
+    if not any(m in data for m in (B64_WASM, B64_WASM_LE, B64_WASM_BE)): return
+    for enc, at, m in base64_wasm(data):
+        if len(m) < WASM_EMBED_MIN: continue       # a few bytes prove no link (find_wasm needs a whole file for those)
+        h = sha(m)
+        it = items.setdefault(h, dict(sha256=h, size=len(m), kind='wasm', platforms={'wasm': 'wasm'}, paths=[],
+                                      name=guess_name(rel), linked=False))
+        it['paths'].append(f'{os.path.basename(os.path.abspath(root))}/{rel}#{enc}@{at}')
+        it.setdefault('in_base64', True)
+        off = max(8, len(m) // 2 - 32); it.setdefault('probe', [off, m[off:off + 64].hex()])
+        if 'origin' not in it:
+            o = origin_of(rel, m, pins, p)
+            if o: it['origin'] = o
 
 
 def survey(inputs, linkmaps=(), builds=(), for_mac=False, outputs=(), link_logs=()):
@@ -2936,21 +3981,26 @@ def survey(inputs, linkmaps=(), builds=(), for_mac=False, outputs=(), link_logs=
                 if os.path.islink(p) or not os.path.isfile(p) or os.path.realpath(p) in skip_files: continue
                 try:
                     with open(p, 'rb') as f: head = f.read(8)
-                    if not (is_macho(head) or head == AR_MAGIC or head == WASM_MAGIC): continue
+                    code = is_macho(head) or head == AR_MAGIC or head == WASM_MAGIC
+                    if not code and os.path.getsize(p) > SURVEY_B64_MAX: continue
                     data = open(p, 'rb').read()
                 except OSError as ex:
                     unreadable.append(dict(path=f'{os.path.basename(os.path.abspath(root))}/{os.path.relpath(p, root)}',
                                            why=f'the survey cannot read it ({ex.strerror or ex}): it may hold code')); continue
+                survey_b64(items, data, root, os.path.relpath(p, root), pins, p)   # WASM in base64 (JavaScript, js2c)
+                if not code: continue
                 try: k = code_kind(data)
                 except (ValueError, struct.error, IndexError): k = None
                 if not k: continue
                 kind, plat = k
-                if kind != 'wasm' and not (set(plat.values()) & want): continue
+                if kind != 'wasm' and 'wasm' not in plat.values() and not (set(plat.values()) & want): continue
                 h = sha(data); rel = os.path.relpath(p, root); where.setdefault(h, p)
                 it = items.setdefault(h, dict(sha256=h, size=len(data), kind=kind, platforms=plat, paths=[],
                                               name=guess_name(rel), linked=False))
                 it['paths'].append(f'{os.path.basename(os.path.abspath(root))}/{rel}')
-                if kind in ('dylib', 'executable', 'bundle'): it['text'] = text_hashes(data)
+                if kind in ('dylib', 'executable', 'bundle'):
+                    it['text'] = text_hashes(data); u = slice_uuids(data)
+                    if u: it['uuid'] = u
                 if kind in ('static', 'object'): it['members'] = len(member_hashes(data))
                 rc = RUSTC_PATH.search(data)
                 if rc: it['rustc'] = rc.group(1).decode()
@@ -2969,12 +4019,45 @@ def survey(inputs, linkmaps=(), builds=(), for_mac=False, outputs=(), link_logs=
         for o, d in outs: used |= member_hashes(d)
         for it in items.values():
             if it['kind'] == 'wasm' and find_wasm(it, outs): it['linked'] = True
+        # a WASM output with a name section: an archive of WASM objects (an rlib for wasm32) went in exactly
+        # where a function one of its members defines (not local) is named in the output; those members are named
+        def is_wasm(d):                                    # a WASM module, or an archive of WASM objects (an rlib)
+            if d[:8] == WASM_MAGIC: return True
+            try: return d[:8] == AR_MAGIC and 'wasm' in code_slices(d)
+            except (ValueError, struct.error, IndexError): return False
+        wasm_class = [d for _, d in outs if is_wasm(d)]
+        wasm_outs = [d for d in wasm_class if d[:8] == WASM_MAGIC]
+        wnames = {wasm_name_key(n) for d in wasm_outs for n in wasm_function_names(d)}
+        if wnames:
+            defs = {}                                      # item -> member -> the output's names it defines
+            for h, it in items.items():
+                if it['kind'] != 'static' or 'wasm' not in (it.get('platforms') or {}).values(): continue
+                try: ms = ar_members(open(where[h], 'rb').read())
+                except (OSError, ValueError, KeyError): continue
+                for n, m in ms:
+                    if m[:8] != WASM_MAGIC: continue
+                    k = {wasm_name_key(x) for x in wasm_object_functions(m)} & wnames
+                    if k: defs.setdefault(h, {})[n] = k
+            owners = {}
+            for h, mm in defs.items():
+                for k in set().union(*mm.values()): owners.setdefault(k, set()).add(h)
+            for h, mm in defs.items():
+                it = items[h]
+                it['linked'] = True; it['linked_members'] = sorted(mm)
+                it['linked_functions'] = len(set().union(*mm.values())); it['linked_by'] = 'the WASM name section'
+                shared = sorted(k for k in set().union(*mm.values()) if len(owners[k]) > 1)
+                if shared:                                 # a plain name (no Rust hash) two rlibs define, e.g.
+                    it['shared_names'] = shared            # __rust_start_panic of panic_abort and panic_unwind: both count
         # Rust code of compiler X in the output: X's standard library went in, also where LTO merged it into the
-        # library's own objects (then no object of it is there to match)
-        rc = {m.decode() for _, d in outs for m in RUSTC_PATH.findall(d)}
+        # library's own objects (then no object of it is there to match). Only a library of the output's own kind:
+        # a WASM output takes no Mach-O library (rustup's host rlibs), a Mach-O output no WASM one; a WASM output with
+        # a name section was decided above, by the names.
+        rc_wasm = {m.decode() for d in wasm_class for m in RUSTC_PATH.findall(d)} if not wnames else set()
+        rc_macho = {m.decode() for _, d in outs if not is_wasm(d) for m in RUSTC_PATH.findall(d)}
         for it in items.values():
-            if it['kind'] == 'static' and it.get('rustc') in rc and RUSTLIB.search(' '.join(it['paths'])):
-                it['linked'] = True
+            if it['kind'] != 'static' or not RUSTLIB.search(' '.join(it['paths'])): continue
+            rc = rc_wasm if 'wasm' in (it.get('platforms') or {}).values() else rc_macho
+            if it.get('rustc') in rc: it['linked'] = True
         for root in inputs:
             for d, subdirs, names in os.walk(root):
                 subdirs[:] = [x for x in subdirs if x != '.git' and not os.path.islink(os.path.join(d, x))]
@@ -3001,33 +4084,71 @@ def survey(inputs, linkmaps=(), builds=(), for_mac=False, outputs=(), link_logs=
             for x in hs[1:]:
                 items[x]['linked'] = False; items[x]['same_objects_as'] = items[hs[0]]['name']
     unknown, maps, from_xcode, linked_outputs, built_linked = list(unreadable), 0, set(), set(), []
+    sdk_stubs = set()                                    # SDK text stubs (.tbd) the links named: no code
     inputs_r = [os.path.realpath(r) for r in inputs]; builds_r = [os.path.realpath(b) for b in builds]
-    seen = {}
+    seen, taken, named = {}, {}, {}                      # named: path in a map -> the surveyed file it is
+    wasm_mapped = False                                  # a wasm-ld map was read: it, not the name section, says what went in
     for lm in linkmaps:
         files = [lm] if os.path.isfile(lm) else [os.path.join(d, n) for d, _, ns in os.walk(lm) for n in ns
                                                  if 'LinkMap' in n or n.endswith('.map') or n.endswith('-map.txt')]
         for f in files:
             maps += 1
-            for p in linkmap_paths(f, linked_outputs):
-                if p in seen: continue
-                if TOOLCHAIN.search(p):
-                    seen[p] = 'toolchain'; from_xcode.add(re.sub(r'^.*/(Toolchains|Platforms)/', '', p)); continue
-                if SYSTEM_LIB.match(p):
-                    seen[p] = 'system'; continue           # an OS library by its install name (re-exported by a .tbd)
+            this_wasm = wasm_ld_map(f) is not None
+            if this_wasm: wasm_mapped = True
+            for p0 in linkmap_paths(f, linked_outputs, taken):
+                if p0 in seen: continue
+                if p0 == '<internal>': seen[p0] = 'linker'; continue   # wasm-ld's own synthetic input, no file
+                if TOOLCHAIN.search(p0):
+                    seen[p0] = 'toolchain'; from_xcode.add(re.sub(r'^.*/(Toolchains|Platforms)/', '', p0)); continue
+                if SYSTEM_LIB.match(p0):
+                    seen[p0] = 'system'; continue          # an OS library by its install name (re-exported by a .tbd)
+                if LTO_TMP.search(p0):
+                    seen[p0] = 'built'; continue           # lld's ThinLTO objects of this link: the build's own code
+                p, h = p0, None
                 if not os.path.isabs(p):                  # relative to the linker's folder: find it by its tail
                     q = resolve_relative(p, list(inputs) + list(builds))
                     if q: p = q
-                if not os.path.isfile(p):
+                if this_wasm and '/' not in p0 and WASM_LTO.fullmatch(p0) and not os.path.isfile(p):
+                    same = [h_ for h_, it_ in items.items() if any(os.path.basename(x) == p0 for x in it_['paths'])]
+                    if not same: seen[p0] = 'built'; continue   # wasm-ld's LTO object of this link: no input has its name
+                    if len(same) == 1:                        # an input file of that name: it is that input
+                        items[same[0]]['linked'] = True; seen[p0] = 'prebuilt'; named[p0] = same[0]; continue
+                    seen[p0] = 'unknown'
+                    unknown.append(dict(path=p0, why='linked; several input files have this name, so which one is not known')); continue
+                if os.path.isfile(p) and sdk_tbd(p):        # an SDK's text stub: a dynamic link, no code goes in
+                    seen[p0] = 'sdk stub'; sdk_stubs.add(re.sub(r'^.*/([^/]+\.sdk/)', r'\1', os.path.realpath(p))); continue
+                if os.path.isfile(p) and not p.endswith('.tbd') and xcode_path(p):   # Xcode via a link, or moved
+                    seen[p0] = 'toolchain'; from_xcode.add(re.sub(r'^.*/(Toolchains|Platforms)/', '', os.path.realpath(p))); continue
+                if os.path.isfile(p):
+                    h = sha(open(p, 'rb').read())
+                    if h in items: items[h]['linked'] = True; seen[p0] = 'prebuilt'; named[p0] = h; continue
+                if h is None:
                     if os.path.isabs(p) and under(p, builds_r):
-                        seen[p] = 'built'; continue       # this build's own product, moved or deleted since (Xcode archive)
-                    seen[p] = 'gone'; unknown.append(dict(path=p, why='linked, but no longer on disk to identify')); continue
-                h = sha(open(p, 'rb').read())
-                if h in items: items[h]['linked'] = True; seen[p] = 'prebuilt'; continue
+                        seen[p0] = 'built'; continue      # this build's own product, moved or deleted since (Xcode archive)
+                    seen[p0] = 'gone'; unknown.append(dict(path=p, why=GONE_WHY)); continue
                 if under(p, builds_r):
-                    seen[p] = 'built'; built_linked.append(p); continue
-                if under(p, inputs_r): seen[p] = 'input'; continue
-                seen[p] = 'unknown'
+                    seen[p0] = 'built'; built_linked.append(p); continue
+                if under(p, inputs_r): seen[p0] = 'input'; continue
+                seen[p0] = 'unknown'
                 unknown.append(dict(path=p, sha256=h, why='linked from outside the surveyed inputs and the build'))
+    # which members of a prebuilt archive went in, where the map says so (a real -map does; a list of the files given
+    # to the linker names only the archive, so then the whole archive counts as linked)
+    if wasm_mapped:                                      # the map wins over the survey's guess by names
+        by_map = set(named.values())
+        for h, it in items.items():
+            if it.get('linked_by') != 'the WASM name section': continue
+            for k in ('linked_members', 'linked_functions', 'shared_names'): it.pop(k, None)
+            if h in by_map: it['linked_by'] = 'the link map'
+            else: it['linked'] = False; it['linked_by'] = 'not in the link map (its names in the output are another library\'s)'
+        for h, it in items.items():                      # every other guess too (the same rustc commit, shared objects):
+            if it['kind'] == 'wasm' or 'wasm' not in (it.get('platforms') or {}).values() or h in by_map: continue
+            if it.get('linked'):                         # a WASM library counts only when the map names it
+                for k in ('linked_members', 'linked_functions', 'shared_names'): it.pop(k, None)
+                it['linked'] = False; it['linked_by'] = 'not in the link map'
+        for h in by_map:
+            if 'wasm' in (items[h].get('platforms') or {}).values(): items[h]['linked_by'] = 'the link map'
+    for p0, h in named.items():
+        if taken.get(p0): items[h]['linked_members'] = sorted(set(items[h].get('linked_members', ())) | taken[p0])
     # a library built here may still hold prebuilt objects: a Rust static library carries the standard library rustup
     # downloaded ready-made. Match the objects of every library the link used against the prebuilt files' objects.
     if built_linked:
@@ -3078,8 +4199,43 @@ def survey(inputs, linkmaps=(), builds=(), for_mac=False, outputs=(), link_logs=
                 seen[p] = 'unknown'
                 unknown.append(dict(path=p, sha256=h, why='linked, prebuilt, but not in the surveyed inputs '
                                     '(Bazel: add the output base\'s external/ folder to --inputs)'))
+    if outputs:                                          # what the outputs' own symbols and sections show
+        out_syms, out_local, out_sects = set(), 0, set()
+        for o in outputs:
+            try: sl = code_slices(open(o, 'rb').read())
+            except (OSError, ValueError, struct.error, IndexError): continue
+            for b in sl.values():                        # a program or library, or the objects of an archive
+                for _, m in (ar_members(b) if b[:8] == AR_MAGIC else [('', b)]):
+                    if m[:4] not in THIN_MAGIC: continue
+                    sy, se = macho_symbols_sections(m)
+                    out_syms |= set(sy); out_local += sum(1 for x in sy.values() if not x) + (b[:8] == AR_MAGIC and bool(sy))
+                    out_sects |= {x[1] for x in se}
+        for sec, lib in SWIFT_COMPAT_SECTIONS.items():
+            if sec in out_sects: from_xcode.add(f'{lib} (Xcode, seen by its {sec} section in the output)')
+        for h, it in items.items():                      # a compiler's runtime archive not decided by a map or a log
+            if it['linked'] or it['kind'] not in ('static', 'object') or not any(COMPILER_RUNTIME.search(x) for x in it['paths']):
+                continue
+            if all(TOOLCHAIN.search('/' + x) for x in it['paths']): continue   # Xcode's own (a copy of its toolchain)
+            if maps or link_logs: continue               # the map (or Bazel's link actions) decided it
+            try: d = open(where[h], 'rb').read()
+            except (OSError, KeyError): continue
+            names = set()
+            for b in code_slices(d).values():
+                for _, m in (ar_members(b) if b[:8] == AR_MAGIC else [('', b)]):
+                    if m[:4] in THIN_MAGIC: names |= {n for n, ext in macho_symbols_sections(m)[0].items() if ext}
+            hit = sorted(names & out_syms)
+            if hit:
+                it['linked'] = True; it['linked_by'] = f'symbols (no map): {", ".join(hit[:8])}'
+            elif out_local:                              # the output keeps its own symbols: none of the runtime's is there
+                it['linked_by'] = 'not linked: none of its symbols is in the output (no map)'
+            else:                                        # stripped, no map: nothing can decide
+                it['linked_by'] = 'not known: the output is stripped and there is no link map'
+                unknown.append(dict(path=it['paths'][0], sha256=h, why='a compiler runtime archive; whether it is linked is not '
+                                    'known: the output is stripped and there is no link map (relink with -Wl,-map,FILE, or '
+                                    'give the unstripped output)'))
     return dict(format=SURVEY, for_platforms=sorted(want), inputs=[os.path.basename(os.path.abspath(r)) for r in inputs],
-                link_maps=maps, linked_outputs=sorted(linked_outputs), outputs=len(outputs), xcode=sorted(from_xcode), items=sorted(items.values(), key=lambda e: e['paths'][0]), unknown=unknown,
+                link_maps=maps, linked_outputs=sorted(linked_outputs), outputs=len(outputs), xcode=sorted(from_xcode),
+                **({'sdk_stubs': sorted(sdk_stubs)} if sdk_stubs else {}), items=sorted(items.values(), key=lambda e: e['paths'][0]), unknown=unknown,
                 tool=dict(version=VERSION, sha256=tool_sha()))
 
 
@@ -3301,6 +4457,33 @@ def unsigned_view(b):
 XCODE_UNIQUE_SUFFIX = re.compile(r'(.+)-[0-9a-f]{32}(\.o)')    # two sources with one basename (a.cpp, a.mm): a-<hex>.o
 
 
+CARGO_MEMBER = re.compile(r'([A-Za-z0-9_]+)-([0-9a-f]{16})(\..+)')   # crate-<cargo's 16-hex file-name hash>.rest
+CARGO_HASH_TEXT = re.compile(rb'-[0-9a-f]{16}(?![0-9a-f])')
+
+
+def cargo_masked(b):
+    """Metadata bytes with every -<16 hex> (cargo's file-name hashes of this crate and its dependencies) masked."""
+    return CARGO_HASH_TEXT.sub(b'-' + b'H' * 16, b)
+
+
+def rlib_crate_id(b):
+    """The crate's identity in an rlib: its lib.rmeta member (rustc's header with the crate hash and the compiler
+    version), with cargo's file-name hashes masked; (crate hash hex, digest) or None if it is not an rlib."""
+    try: r = dict(ar_members(b)).get('lib.rmeta') if b[:8] == AR_MAGIC else None
+    except (ValueError, struct.error, IndexError): return None
+    i = r.find(b'rust\0\0\0') if r else -1
+    if i < 0 or len(r) < i + 40: return None
+    return r[i + 24:i + 40].hex(), sha(cargo_masked(r))
+
+
+def survey_lto_object(sv, u):
+    """True if an unknown entry of a survey is wasm-ld's own LTO object of the link (OUT.wasm.lto.o): named bare in a
+    map, not on disk, not hashed, and no surveyed input file has that name."""
+    pth = str(u.get('path'))
+    return bool(sv.get('link_maps')) and bool(WASM_LTO.fullmatch(pth)) and u.get('why') == GONE_WHY and not u.get('sha256') \
+        and not any(os.path.basename(x) == pth for it in sv.get('items') or [] for x in it.get('paths') or [])
+
+
 def compare_library(theirs, ours_files):
     """Their prebuilt file against our rebuild (one or more files: e.g. one thin library per architecture).
     Returns (result, lines, details): result MATCH or DIFFERS."""
@@ -3336,14 +4519,29 @@ def compare_library(theirs, ours_files):
         pool = {}
         for b in mine:
             for n, m in (ar_members(b) if b[:8] == AR_MAGIC else [('(file)', b)]):
-                if n.startswith('__.SYMDEF'): continue
+                if n.startswith(AR_INDEX): continue
                 pool.setdefault((n, sha(m)), []).append(1)
         names = {n for n, _ in pool}
-        same, stub, differ, missing, renamed = 0, [], [], [], []
-        tm = [(n, m) for n, m in ar_members(tb) if not n.startswith('__.SYMDEF')]
+        same, stub, differ, missing, renamed, cargo = 0, [], [], [], [], []
+        tm = [(n, m) for n, m in ar_members(tb) if not n.startswith(AR_INDEX)]
+        # an rlib of the same crate (the same crate hash and metadata apart from cargo's file-name hashes) may
+        # name its objects with another cargo hash: those with the very same bytes are the same code
+        tid = rlib_crate_id(tb)
+        crate_same = tid is not None and any(rlib_crate_id(b) == tid for b in mine)
+        ours_named = {n: m for b in mine if b[:8] == AR_MAGIC for n, m in ar_members(b)} if crate_same else {}
         for n, m in tm:
             k = (n, sha(m))
             if pool.get(k): pool[k].pop(); same += 1; continue
+            if crate_same:
+                cm = CARGO_MEMBER.fullmatch(n); twin = None
+                if cm:
+                    twin = next((key for key, v in pool.items() if v and key[1] == k[1] and key[0] != n and
+                                 (lambda w: w and w.group(1) == cm.group(1) and w.group(3) == cm.group(3))(
+                                     CARGO_MEMBER.fullmatch(key[0]))), None)
+                elif n in ('lib.rmeta', 'lib.rmeta-link') and n in ours_named and cargo_masked(m) == cargo_masked(ours_named[n]):
+                    twin = next((key for key, v in pool.items() if v and key[0] == n), None)
+                if twin:
+                    pool[twin].pop(); cargo.append(f'{n} = your {twin[0]}'); continue
             twin = None
             u = XCODE_UNIQUE_SUFFIX.fullmatch(n)
             if u:                                      # rule 17: the same bytes under another random -<32 hex> suffix
@@ -3358,11 +4556,16 @@ def compare_library(theirs, ours_files):
         left = sum(len(v) for v in pool.values())
         lines.append(f'[{arch}] {len(tm)} objects: identical {same}, Xcode version stub {len(stub)}, '
                      + (f'identical under another random name {len(renamed)}, ' if renamed else '')
+                     + (f'same code, other cargo hash {len(cargo)}, ' if cargo else '')
                      + f'differ {len(differ)}, not in your build {len(missing)}; yours left over {left}')
         lines += [f'   STUB    {n}: only the expected text and the number 1.0' for n in stub]
         lines += [f'   RENAMED {r}: the same bytes; Xcode names objects of one basename with a random suffix (rule 17)' for r in renamed]
+        lines += [f'   CARGO   {r}: same code, other cargo hash (crate hash {tid[0]} the same in both; metadata the same '
+                  f'apart from cargo\'s file-name hashes)' for r in cargo[:30]]
         lines += [f'   DIFFERS {n}' for n in differ[:30]] + [f'   MISSING {n}' for n in missing[:30]]
         details[arch] = dict(kind='static', objects=len(tm), identical=same, version_stub=stub, renamed=renamed, differ=len(differ),
+                             **({'cargo_hash': dict(pairs=cargo, crate_hash=tid[0])} if cargo else {}),
+                             differ_objects=differ[:30], missing_objects=missing[:30],
                              missing=len(missing))
         bad += len(differ) + len(missing)
     return ('MATCH' if not bad else 'DIFFERS'), lines, details
@@ -3447,11 +4650,53 @@ def cmd_library(a):
         if why: die(f'{a.prebuilt}: {why}')
     result, lines, details = compare_library(theirs, ours)
     print('\n'.join(map(esc, lines)))
+    lm = None
+    if a.link_map or a.link_trace or a.link_output or a.shipped or a.run_end or a.linked_object:
+        if bool(a.link_map) == bool(a.link_trace): die('give --link-map, or --link-trace where the linker cannot write a map (not both)')
+        if not (a.link_output and a.shipped): die('--link-map / --link-trace need --link-output and --shipped (and --run-end where wasm-bindgen/wasm-opt follow the link)')
+        if len(ours) != 1: die('--link-map: give one rebuilt archive')
+        rd = lambda p: open(p, 'rb').read() if os.path.isfile(p) else die(f'{p}: no such file')
+        objs = []
+        for x in a.linked_object or []:
+            t_, _, o_ = x.partition('=')
+            if not t_ or not o_: die('--linked-object THEIR-OBJECT=YOUR-OBJECT')
+            objs.append((os.path.basename(t_), rd(t_), rd(o_)))
+        tools = []
+        for x in a.replay_tool or []:
+            t_, _, u_ = x.partition('=')
+            if not t_ or not u_: die('--replay-tool TARBALL=RELEASE-URL')
+            rd(t_); tools.append((t_, u_, None))
+        for x in a.replay_crate or []:
+            w = x.split('=')
+            if len(w) != 3 or not all(w): die('--replay-crate CRATE-FILE=BINARY=RUST-VERSION')
+            rd(w[0]); rd(w[1]); tools.append(('crate', (w[0], w[1], w[2]), None))
+        if (a.replay_step or tools) and not (a.replay_step and tools): die('--replay-step needs --replay-tool, and the other way round')
+        lm = linked_members_check(theirs, os.path.basename(a.map_archive or a.copy), ours[0], a.link_map, rd(a.link_output),
+                                  rd(a.shipped), rd(a.run_end) if a.run_end else None, objs, rd(a.run_log) if a.run_log else None,
+                                  (tools, a.replay_step or []), a.link_trace, a.no_map_reason, os.path.basename(a.link_output))
+        beside = []                                      # kept beside the proof: run log, trace, replay tools and sums
+        if a.run_log and isinstance(lm.get('run_step'), dict):
+            lm['run_step']['log_file'] = f'run-log-{lm["run_step"]["log_sha256"][:12]}.txt'; beside.append((a.run_log, lm['run_step']['log_file']))
+            for t, (tp, u_, _) in zip(lm['run_step'].get('replay', {}).get('tools', []), tools):
+                if tp == 'crate':                        # the built binary and its crate, kept beside the proof
+                    t['file'] = f'{t["binary_sha256"][:12]}-{t["binary"]}'; t['crate_file'] = f'{t["crate_sha256"][:12]}-{os.path.basename(u_[0])}'
+                    beside += [(u_[1], t['file']), (u_[0], t['crate_file'])]; continue
+                t['file'] = f'{t["tarball_sha256"][:12]}-{os.path.basename(tp)}'; beside.append((tp, t['file']))
+        if a.link_trace:
+            lm['trace_file'] = f'link-trace-{lm["trace_sha256"][:12]}.txt'; beside.append((a.link_trace, lm['trace_file']))
+        print(esc(linked_members_text(lm)))
+        for d in lm['differing']: print(esc(f'   differs, not linked: {d["member"]}: {d["reason"]}'))
     pred = dict(base, result=result, source=dict(uri=uri, commit=commit), how=a.how or None,
                 rebuilt=[sha(o) for o in ours], compared=details, prebuilt=nested,
                 recovered_inputs=a.recovered_input or [])
+    if lm is not None: pred['linked_members'] = lm
     st = dict(_type=STATEMENT, subject=[dict(name=name, digest=dict(sha256=h))], predicateType=REBUILT, predicate=pred)
     p = save_statement(st, name, a.version)
+    for src, nm in (beside if lm is not None else []):
+        q = os.path.join(os.path.dirname(p), nm)
+        if not os.path.exists(q): shutil.copyfile(src, q)
+        elif open(q, 'rb').read() != open(src, 'rb').read(): die(f'{q} exists with other bytes')
+        print(esc(f'kept beside the proof: {q}'))
     if result == 'MATCH':
         print('\n' + esc(f'MATCH: rebuilt from {uri} at {commit}; proof written:')); print('  ' + esc(p))
         for r in a.recovered_input or []: print(esc(f'  with an input recovered from their own build (its file or log), not from the source: {r}'))
@@ -3462,32 +4707,134 @@ def cmd_library(a):
     return 1
 
 
-def resolve(sha256, pool, path, depth=0, origin=None):
-    """How one prebuilt file is accounted for: (state, detail, closed, missing). state: rebuilt, closed or missing;
-    closed: [(path, vendor, official, signer)]; missing: [(path, why, sha256, origin)]. pool: {sha256: [statement]}."""
+def ours_index(pool):
+    """{sha256 of OUR rebuilt file: [statement]}: proofs by what our rebuild made (predicate "rebuilt"), not by their file.
+    An app build that took our own source build of a library has that file as its input, not the developer's."""
+    out = {}
+    for sts in pool.values():
+        for st in sts:
+            if st['predicateType'] != REBUILT: continue
+            for h in ours_of(st) or []:
+                if st not in out.setdefault(h, []): out[h].append(st)
+    return out
+
+
+def ours_of(st):
+    """The sha256 of each file our rebuild made, as the proof records them, or None if it records none."""
+    r = st['predicate'].get('rebuilt')
+    if not isinstance(r, list) or not r or not all(re.fullmatch('[0-9a-f]{64}', str(x)) for x in r): return None
+    return r
+
+
+def compared_text(pred):
+    """What a proof's comparison of our rebuild with the developer's file found, in a few words: MATCH, MATCH but for the
+    differences rules 17 and 18 allow ("differs only in ..."), or DIFFERS with what differs. Only from the proof."""
+    parts, only = [], []
+    for arch, d in sorted((pred.get('compared') or {}).items()) if isinstance(pred.get('compared'), dict) else []:
+        if not isinstance(d, dict): continue
+        if d.get('missing') is True: parts.append(f'{arch}: not in our rebuild'); continue
+        if d.get('kind') == 'static':
+            if d.get('differ') or d.get('missing'):
+                names = [str(x) for x in (d.get('differ_objects') or []) + (d.get('missing_objects') or [])
+                         if isinstance(d.get('differ_objects') or [], list) and isinstance(d.get('missing_objects') or [], list)]
+                parts.append(f'{arch}: {d.get("differ", 0)} of {d.get("objects", "?")} objects differ, {d.get("missing", 0)} not in our rebuild'
+                             + (f': {", ".join(names[:10])}' if names else ''))
+            if d.get('version_stub'): only.append('the Xcode version stub')
+            if d.get('renamed'): only.append('random object names (rule 17)')
+        elif d.get('kind') == 'mach-o':
+            if not d.get('identical') and not d.get('allowed'): parts.append(f'{arch}: the code differs')
+            only += [{'LC_UUID': 'LC_UUID', 'code signature': 'the code signature (rule 18)'}.get(x, str(x)) for x in d.get('allowed') or []]
+        elif d.get('kind') == 'wasm' and not d.get('identical'): parts.append('the WASM module differs')
+    if pred.get('result') == 'MATCH':
+        only = list(dict.fromkeys(only))
+        return 'MATCH' + (f' (differs only in {", ".join(only)})' if only else '')
+    return 'DIFFERS' + (f' ({"; ".join(parts)})' if parts else '')
+
+
+COUNTED = [0]              # how many prebuilt files prebuilt_report counted as inside the app
+OURS_ONLY = []             # (path, why, sha256, origin) of each file accounted for only by OUR rebuild (not their file)
+PROVEN_DIFFERS = []        # missing entries that are "rebuilt, does not match" with a surveyed, compared, fully accounted proof
+
+
+def _nested(st, pool, path, depth, ours):
+    """The prebuilt code inside the build a proof was made from: (closed, missing), or None if that build was not surveyed."""
+    sub = st['predicate'].get('prebuilt')
+    if sub is None: return None
+    closed, missing = [], []
+    for it in sub['items']:
+        if not counts(it, sub): continue
+        inner = f'{it.get("name")}, inside {path}'
+        st_, det_, c, m = resolve(it['sha256'], pool, inner, depth + 1, it.get('origin'), ours, shipped=subject_sha(st))
+        closed += c; missing += m
+        if st_ == 'rebuilt': REBUILT_INSIDE.append((path, os.path.dirname((it.get('paths') or [''])[0]), det_, it.get('name')))
+    for u in sub['unknown']:
+        if survey_lto_object(sub, u): continue            # wasm-ld's own LTO object of the link
+        missing.append((f'{u.get("path")}, inside {path}', u.get('why', 'unknown origin'), u.get('sha256'), None))
+    return closed, missing
+
+
+def _tried(st, pool, path, depth, ours):
+    """_nested for one of several proofs: its result, with what it noted (OURS_ONLY, REBUILT_INSIDE) taken back out, so that a
+    proof that is not the one chosen leaves nothing in the report. The chosen one's notes are put back by _keep."""
+    a, b = len(OURS_ONLY), len(REBUILT_INSIDE)
+    n = _nested(st, pool, path, depth, ours)
+    notes = (OURS_ONLY[a:], REBUILT_INSIDE[b:]); del OURS_ONLY[a:], REBUILT_INSIDE[b:]
+    return n, notes
+
+
+def _keep(notes):
+    OURS_ONLY.extend(notes[0]); REBUILT_INSIDE.extend(notes[1])
+
+
+def _how(st, by_us=False):
+    src = st['predicate']['source']; rec = st['predicate'].get('recovered_inputs') or []
+    return (f'rebuilt by us from {src["uri"]} at {src["commit"]}' if by_us else f'rebuilt from {src["uri"]} at {src["commit"]}') + (
+        f', with {len(rec)} input(s) recovered from their own build, not the source: {"; ".join(map(str, rec))}' if rec else '')
+
+
+def resolve(sha256, pool, path, depth=0, origin=None, ours=None, shipped=None):
+    """How one prebuilt file is accounted for: (state, detail, closed, missing). state: rebuilt, closed, ours or missing;
+    closed: [(path, vendor, official, signer)]; missing: [(path, why, sha256, origin)]. pool: {sha256: [statement]} by their
+    file; ours: {sha256: [statement]} by our rebuilt file (ours_index), so a build input that IS our own source build of a
+    library counts too. ours: accounted for (our rebuild from source), but the build did not use the developer's file, so
+    no MATCH may rest on it, whatever the proof found (each is added to OURS_ONLY)."""
     if depth > MAX_NESTING: return 'missing', 'nested too deep', [], [(path, 'nested too deep', sha256, origin)]
+    ours = ours if ours is not None else {}
     sts = pool.get(sha256, [])
     good = [s for s in sts if s['predicateType'] == REBUILT and s['predicate']['result'] == 'MATCH']
     best = None                                        # several proofs of one file: the one that accounts for most
+    best_notes = ours_notes = None
     for st in good:
-        sub = st['predicate'].get('prebuilt')
-        if sub is None:
-            continue
-        closed, missing = [], []
-        for it in sub['items']:
-            if not counts(it, sub): continue
-            inner = f'{it.get("name")}, inside {path}'
-            st_, det_, c, m = resolve(it['sha256'], pool, inner, depth + 1, it.get('origin'))
-            closed += c; missing += m
-            if st_ == 'rebuilt': REBUILT_INSIDE.append((path, os.path.dirname((it.get('paths') or [''])[0]), det_, it.get('name')))
-        for u in sub['unknown']:
-            missing.append((f'{u.get("path")}, inside {path}', u.get('why', 'unknown origin'), u.get('sha256'), None))
-        src = st['predicate']['source']; rec = st['predicate'].get('recovered_inputs') or []
-        how = f'rebuilt from {src["uri"]} at {src["commit"]}' + (
-            f', with {len(rec)} input(s) recovered from their own build, not the source: {"; ".join(map(str, rec))}' if rec else '')
-        r = (('rebuilt' if not missing else 'missing'), how, closed, missing)
-        if best is None or (len(missing), len(closed)) < (len(best[3]), len(best[2])): best = r
-    if best: return best
+        n, notes = _tried(st, pool, path, depth, ours)
+        if n is None: continue
+        closed, missing = n
+        r = (('rebuilt' if not missing else 'missing'), _how(st), closed, missing)
+        if best is None or (len(missing), len(notes[0]), len(closed)) < (len(best[3]), len(best_notes[0]), len(best[2])):
+            best, best_notes = r, notes
+    if best and best[0] == 'rebuilt': _keep(best_notes); return best
+    # this file is not theirs but our own rebuild of a library (the app build took our source build): the proof of that
+    # rebuild accounts for it, with what our rebuild found when compared with their file
+    mine, best_ours = [s for s in ours.get(sha256, []) if s not in good], None
+    for st in mine:
+        n, notes = _tried(st, pool, path, depth, ours)
+        res = compared_text(st['predicate']); theirs_ = subject_sha(st)[:12]
+        detail = f'{_how(st, by_us=True)}; compared with the developer\'s file ({theirs_}): {res}'
+        if n is None:
+            r = ('missing', detail + '; but our rebuild was not surveyed for prebuilt code (--prebuilt)', [],
+                 [(path, 'rebuilt by us from source, but that build was not surveyed for prebuilt code (--prebuilt)', sha256, origin)], res)
+        else:
+            closed, missing = n
+            r = ('missing' if missing else 'ours', detail, closed, missing, res)
+        rank = lambda x: (x[0] != 'ours', x[4] != 'MATCH', len(x[3]), len(x[2]))
+        if best_ours is None or rank(r) < rank(best_ours): best_ours, ours_notes = r, notes
+    if best_ours and best_ours[0] == 'ours':
+        _keep(ours_notes)
+        OURS_ONLY.append((path, f'accounted for only by our own rebuild from source (compared with the developer\'s file: '
+                                f'{best_ours[4].split(" (")[0]}); the build did not use their file, so no MATCH can rest on it',
+                          sha256, origin))
+        return best_ours[:4]
+    if best: _keep(best_notes); return best
+    if best_ours: _keep(ours_notes); return best_ours[:4]
     if good:
         return 'missing', 'rebuilt, but that build was not surveyed for prebuilt code inside it', [], \
                [(path, 'rebuilt, but its own build was not surveyed for prebuilt code (--prebuilt)', sha256, origin)]
@@ -3496,30 +4843,59 @@ def resolve(sha256, pool, path, depth=0, origin=None):
         p = cl[0]['predicate']; sig = p.get('signature') or {}
         signer = f'signed by {sig.get("authority")} ({sig.get("team")})' if sig.get('team') else 'no vendor signature checked'
         return 'closed', f'closed, = official release {p["official"]}, {signer}', [(path, p['vendor'], p['official'], signer)], []
+    differ = [s for s in sts if s['predicateType'] == REBUILT and s['predicate']['result'] == 'DIFFERS']
+    for st in differ:
+        # an archive only partly linked into the shipped file (shipped: the file whose proof surveyed it) is
+        # settled by its linked members, if the proof's link map is of that very file and every mapped member matches
+        lm = linked_members_settled(st, shipped)
+        if lm is None or not isinstance(st['predicate'].get('compared'), dict): continue
+        n, notes = _tried(st, pool, path, depth, ours)
+        if n is None or n[1]: continue
+        _keep(notes)
+        return ('rebuilt', f'{_how(st)}; whole archive: {compared_text(st["predicate"])}; {linked_members_text(lm)}, '
+                f'{len(lm["differing"])} other member(s) differ, none linked', n[0], [])
+    for st in differ:
+        # checked, and the check says it differs: a result (NO MATCH when the app differs too), never a MATCH. Only with a
+        # comparison and a survey of our rebuild in which everything is accounted for
+        if not isinstance(st['predicate'].get('compared'), dict) or not st['predicate']['compared']: continue
+        n, notes = _tried(st, pool, path, depth, ours)
+        if n is None or n[1]: continue
+        _keep(notes)
+        why = f'rebuilt, does not match: {_how(st)}; compared with the developer\'s file: {compared_text(st["predicate"])}'
+        entry = (path, why, sha256, origin); PROVEN_DIFFERS.append(entry)
+        return 'missing', why, n[0], [entry]
+    if differ:
+        return 'missing', 'rebuilt, does not match', [], [(path, 'rebuilt, does not match' + (
+            '; its proof has no survey of our rebuild (--prebuilt)' if all(s['predicate'].get('prebuilt') is None for s in differ) else
+            '; its proof is not fully accounted for' if all(isinstance(s['predicate'].get('compared'), dict) and s['predicate']['compared']
+                                                            for s in differ) else '; its proof records no comparison'), sha256, origin)]
     if any(s['predicateType'] == REBUILT for s in sts):
         return 'missing', 'rebuilt, does not match', [], [(path, 'rebuilt, does not match', sha256, origin)]
     return 'missing', 'not rebuilt', [], [(path, 'not rebuilt', sha256, origin)]
 
 
-def rust_commits(sv, pool, depth=0):
-    """The rustc commits whose standard library a survey (and, inside proven libraries, theirs) accounts for."""
-    out = set()
+def rust_commits(sv, pool, depth=0, ours=None):
+    """The rustc commits whose standard library a survey (and, inside proven libraries, theirs) accounts for. ours: proofs
+    by our rebuilt file (ours_index): a library the build took from our own rebuild carries that rebuild's survey."""
+    out, ours = set(), ours or {}
     if depth > MAX_NESTING: return out
     for it in sv.get('items') or []:
         if not counts(it, sv): continue
         if it.get('rustc') and RUSTLIB.search(' '.join(it.get('paths') or [])) or RUST_STD.match(os.path.basename(
                 (it.get('paths') or [''])[0]).replace('lib', '', 1)):
             if it.get('rustc'): out.add(it['rustc'])
-        for st in pool.get(it['sha256'], []):
+        theirs_ = pool.get(it['sha256'], [])
+        for st in theirs_ + [x for x in ours.get(it['sha256'], []) if x not in theirs_]:
             pr = st['predicate']
             # a closed library holding Rust code holds that compiler's standard library too: the record covers the file
             if st['predicateType'] == CLOSED and it.get('rustc'): out.add(it['rustc']); continue
-            if st['predicateType'] != REBUILT or pr.get('result') != 'MATCH': continue
+            if st['predicateType'] != REBUILT: continue
+            if pr.get('result') != 'MATCH' and it['sha256'] not in (ours_of(st) or []): continue
             src = pr.get('source') or {}
             # a library rebuilt from rust-lang/rust is that compiler's standard library: its commit, from the proof
             if re.search(r'github\.com/rust-lang/rust(\.git)?$', str(src.get('uri'))) and re.fullmatch('[0-9a-f]{40}', str(src.get('commit'))):
                 out.add(src['commit'])
-            if pr.get('prebuilt'): out |= rust_commits(pr['prebuilt'], pool, depth + 1)
+            if pr.get('prebuilt'): out |= rust_commits(pr['prebuilt'], pool, depth + 1, ours)
     return out
 
 
@@ -3563,8 +4939,11 @@ def print_missing(extra):
 
 
 def prebuilt_report(man, own, trust=None):
-    """(verdict, lines, extra, trusted): verdict MATCH, CLOSED or INCOMPLETE for the prebuilt code of an app whose own
-    code matched. own: the reference is the user's own build, so only the user's own store counts (others' proofs are
+    """(verdict, lines, extra, trusted): verdict MATCH, CLOSED, INCOMPLETE, PROVEN-DIFFERS or ACCOUNTED for the prebuilt
+    code of an app whose own code matched. PROVEN-DIFFERS: every piece not accounted for is a rebuild of their file that does
+    not match it, each with its own surveyed, compared, accounted proof (extra lists them): NO MATCH if the app differs,
+    INCOMPLETE if not. ACCOUNTED: every piece is accounted for, but some only by our own rebuild from source, which the
+    build used instead of the developer's file (extra lists them): enough for NO MATCH, never for MATCH. own: the reference is the user's own build, so only the user's own store counts (others' proofs are
     shown). trust: {sha256: why} from the checker's --trust policy."""
     lines, trust, g_at = [], trust or {}, {}
     pb = man.get('prebuilt')
@@ -3580,26 +4959,33 @@ def prebuilt_report(man, own, trust=None):
         why = statement_problem(st)
         if why: lines.append(f'  ignored a proof in the manifest: {why}'); continue
         (others if own else pool).setdefault(subject_sha(st), []).append(st)
-    closed, missing, n, groups = [], [], 0, {}
-    alt = {}                                           # the same files embedded: alternatives ('linked' aside)
+    ours = ours_index(pool); PROVEN_DIFFERS.clear()
+    no_ours = {}                                       # proofs that record no sha256 of our rebuilt file, by library name
+    for st in {id(x): x for v in pool.values() for x in v}.values():
+        if st['predicateType'] == REBUILT and ours_of(st) is None:
+            no_ours.setdefault(str(st['predicate'].get('name') or st['subject'][0].get('name')).lower(), []).append(st)
+    closed, missing, n, groups, differs = [], [], 0, {}, []
+    # one item per sha256: only the very same bytes are the same code. Modules that sit in the same file (one
+    # JavaScript file often carries several) are each counted, each needs its own proof
+    # a survey made by an older version names every input with the same code as an embedded file (another platform's build, the
+    # same library with one more architecture). Where the reference build's file IS one of them, byte for byte, it is not the others
+    whole = {it['sha256'] for it in pb['items']}
+    exact = {rel: e['sha256'] for rel, e in (man.get('files') or {}).items() if isinstance(e, dict) and e.get('sha256') in whole}
+    skip, seen = set(), set()
     for it in pb['items']:
-        u = it.get('used_by') or []
-        emb = tuple(x for x in u if x.startswith('embedded as '))
-        if emb and all(x.startswith('embedded as ') or x == 'linked' for x in u): alt.setdefault(emb, []).append(it)
-    skip = set()
-    for key, its in alt.items():
-        if len(its) < 2: continue
-        ranked = sorted(its, key=lambda i: ({'rebuilt': 0, 'closed': 1}.get(resolve(i['sha256'], pool, '')[0], 2),
-                                            'linked' not in (i.get('used_by') or [])))
-        for other in ranked[1:]:
-            skip.add(other['sha256'])
-            lines.append(f'  {other.get("name")}: the same code as {ranked[0].get("name")} ({", ".join(key)}): counted once')
+        used = it.get('used_by') or []
+        if used and all(str(u).startswith('embedded as ') and exact.get(str(u)[12:], it['sha256']) != it['sha256'] for u in used):
+            skip.add(id(it))
+            lines.append(f'  {it.get("name")} ({it["paths"][0]}): the same code, but another file than the one in the app: not counted'); continue
+        if it['sha256'] in seen: skip.add(id(it))
+        seen.add(it['sha256'])
     for it in pb['items']:
-        if not it.get('used_by') or it['sha256'] in skip: continue
+        if not it.get('used_by') or id(it) in skip: continue
         n += 1
         name = it.get('name') or it['sha256'][:12]
-        REBUILT_INSIDE.clear()
-        state, detail, c, m = resolve(it['sha256'], pool, name, origin=it.get('origin'))
+        REBUILT_INSIDE.clear(); OURS_ONLY.clear()
+        state, detail, c, m = resolve(it['sha256'], pool, name, origin=it.get('origin'), ours=ours)
+        differs += OURS_ONLY
         inside = {}
         for outer, fold, how, nm in REBUILT_INSIDE:
             if outer == name and nm not in inside.setdefault((fold, how), []): inside[(fold, how)].append(nm)   # once each
@@ -3620,6 +5006,12 @@ def prebuilt_report(man, own, trust=None):
         lines += [f'    inside it: {pth} ({vendor}): closed, = official release {off}' for pth, vendor, off, _ in c]
         lines += [f'    inside it: {pth}: {why}' + (f' (source hint: {origin_text(o)})' if origin_text(o) else '')
                   for pth, why, _, o in m if pth != name]
+        if state == 'missing' and not ours.get(it['sha256']):
+            # a proof of a library of this name that does not record our rebuilt file: whether this input is our rebuild
+            # cannot be told from it (not guessed)
+            for st in no_ours.get(str(it.get('name')).lower(), []):
+                lines.append(f'    a proof of {it.get("name")} ({subject_sha(st)[:12]}) records no sha256 of our rebuilt file '
+                             f'("rebuilt"): whether this input is our own rebuild cannot be told from it')
         if state != 'rebuilt' and it['sha256'] in others:
             st = others[it['sha256']][0]; pr = st['predicate']
             lines.append(f'    someone else\'s proof exists ({pr.get("builder") or "unnamed"}, {pr.get("result", "closed")}): '
@@ -3627,10 +5019,13 @@ def prebuilt_report(man, own, trust=None):
         closed += c; missing += m
     for u in pb.get('unknown') or []:
         if BAZEL_SOLIB.search(str(u.get('path'))): continue     # older surveys: Bazel's own _solib_ links are built
+        if survey_lto_object(pb, u):                     # older surveys: wasm-ld's own LTO object of the link
+            lines.append(f'  {u.get("path")}: the linker\'s own LTO object of this link (no input file of that name)'); continue
         missing.append((u.get('path'), u.get('why', 'unknown origin'), u.get('sha256'), None)); n += 1
         lines.append(f'  {u.get("path")}: {u.get("why")}')
+    COUNTED[0] = n
     # last safety net: Rust code in the app, but its compiler's standard library is nowhere in the survey or the proofs
-    covered = rust_commits(pb, pool)
+    covered = rust_commits(pb, pool, ours=ours)
     for commit, rels in sorted((pb.get('rustc_in_app') or {}).items()):
         if commit in covered: continue
         why = (f'Rust code of compiler {commit[:12]} is inside, but its standard library is not in the survey: survey the '
@@ -3649,9 +5044,16 @@ def prebuilt_report(man, own, trust=None):
     if unused: lines.append(f'  ({unused} other prebuilt file(s) in the inputs are not in the app: not counted)')
     # trust explains a missing rebuild, it does not replace one: a trusted file stays in the list and the result INCOMPLETE
     trusted = [(pth, trust[h]) for pth, why, h, _ in missing if h in trust]
+    proven = bool(missing) and all(any(m is e for e in PROVEN_DIFFERS) for m in missing)
     missing = [(pth, f'not rebuilt; trusted by your policy: {trust[h]}' if h in trust else why, h, o) for pth, why, h, o in missing]
     for pth, why in trusted: lines.append(f'  TRUSTED by your policy, not rebuilt: {pth} ({why})')
+    # every piece left is a rebuild of their file that does not match it, each with a surveyed, accounted proof: checked, and
+    # found to differ. With an app that differs that is NO MATCH; it never makes a MATCH (cmd_check: INCOMPLETE then)
+    if missing and proven and not trusted: return 'PROVEN-DIFFERS', lines, missing, trusted
     if missing: return 'INCOMPLETE', lines, missing, trusted
+    # accounted for by our own rebuild from source, not by their file: no MATCH can rest on that (the app build did not use
+    # the developer's file), but a difference in the app is then final
+    if differs: return 'ACCOUNTED', lines, differs, trusted
     return ('CLOSED' if closed else 'MATCH'), lines, closed, trusted
 
 
@@ -3666,10 +5068,134 @@ def counts(it, sv, platforms=None):
     return not platforms or bool(set((it.get('platforms') or {}).values()) & platforms)   # no platform known: count
 
 
+WASM_EMBED_MIN = 64     # a smaller module (an empty one, a fuzzer's corpus file) is found only as a whole file
+B64_WASM = b'AGFzbQ'    # base64 of the first bytes of every WASM module (\0asm): JavaScript carries modules so
+B64_WASM_LE, B64_WASM_BE = (b''.join(bytes([c, 0]) for c in B64_WASM), b''.join(bytes([0, c]) for c in B64_WASM))
+B64_CHARS = frozenset(b'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/')
+
+
+def wasm_module_ok(m):
+    """True if m is one whole WASM module: the header, then sections whose ids are known and whose sizes end exactly at
+    the end of m (a cut module or a chance string fails)."""
+    if len(m) < 8 or m[:8] != WASM_MAGIC: return False
+    i = 8
+    try:
+        while i < len(m):
+            sid = m[i]
+            if sid > 13: return False
+            n, j = _uleb(m, i + 1)
+            if j + n > len(m): return False
+            if sid == 0:
+                ln, k = _uleb(m, j)
+                if k + ln > j + n: return False
+            i = j + n
+    except IndexError: return False
+    return i == len(m)
+
+
+_B64_CACHE = {}
+
+
+def wasm_prefix(d):
+    """How far a WASM module reaches at the start of d, which may go on with other bytes (the base64 text of the next
+    string decoded with it): (end, why the walk stopped). The sections are walked by their own lengths. why: 'end' (d
+    ends there), 'other' (the next byte cannot start a section: an unknown id, a section out of the order the format
+    requires, a custom name that is not readable text) or 'cut' (a section runs past the end of d)."""
+    if d[:8] != WASM_MAGIC: return 0, 'no header'
+    i, last = 8, 0
+    while i < len(d):
+        sid = d[i]
+        if sid > 13: return i, 'other'
+        if sid and WASM_ORDER[sid] <= last: return i, 'other'
+        try: n, j = _uleb(d, i + 1)
+        except IndexError: return i, 'cut'
+        if j - i - 1 > 5: return i, 'other'
+        if j + n > len(d): return i, 'cut'
+        if sid == 0:
+            try: ln, k = _uleb(d, j)
+            except IndexError: return i, 'other'
+            if k - j > 5 or k + ln > j + n: return i, 'other'
+            try: nm = d[k:k + ln].decode('utf-8')
+            except UnicodeDecodeError: return i, 'other'
+            if not nm or not nm.isprintable(): return i, 'other'
+        else: last = WASM_ORDER[sid]
+        i = j + n
+    return i, 'end'
+
+
+_B64_UNPARSED = {}
+
+
+def base64_wasm(data, unparsed=None):
+    """The WASM modules written in base64 inside a file (JavaScript, JSON, a program's strings, Hermes bytecode), in
+    Latin-1/UTF-8 and in UTF-16 (little and big endian): [(encoding, offset, module bytes)]. The decode
+    starts at every "AGFzbQ" (the base64 of a module's header) and the sections are walked by their own lengths; the
+    module ends where its last valid section ends, not where the base64 text ends (Hermes keeps its strings one after
+    another, so a module's text may go straight on into the next string's). A start that cannot be walked to a whole
+    module (a section cut by the end of the text, no section, a header that is not WASM's) is not dropped: it goes into
+    `unparsed` as (encoding, offset, why), to be reported as "AGFzbQ found, not parsed". The same module may sit in
+    several places; each place is listed."""
+    key = (id(data), len(data))
+    if key in _B64_CACHE and _B64_CACHE[key][0] is data:
+        if unparsed is not None: unparsed.extend(_B64_UNPARSED.get(key, []))
+        return _B64_CACHE[key][1]
+    out, bad = [], []
+    for enc, width, pat in (('base64', 1, B64_WASM), ('base64 utf-16le', 2, b''.join(bytes([c, 0]) for c in B64_WASM)),
+                            ('base64 utf-16be', 2, b''.join(bytes([0, c]) for c in B64_WASM))):
+        pad = b'=' if width == 1 else (b'=\0' if enc.endswith('le') else b'\0=')
+        i = data.find(pat); run_end, chars_all, run_at = -1, b'', -1
+        while i >= 0:
+            if i >= run_end or (i - run_at) % width:      # a new run of base64 text: read it once
+                j = i; chars = bytearray()
+                while j + width <= len(data):
+                    c = data[j] if width == 1 else (data[j] if enc.endswith('le') else data[j + 1])
+                    z = 0 if width == 1 else (data[j + 1] if enc.endswith('le') else data[j])
+                    if z or c not in B64_CHARS: break
+                    chars.append(c); j += width
+                k = 0
+                while k < 2 and data[j + k * width:j + (k + 1) * width] == pad: k += 1
+                run_end, chars_all, run_at = j, bytes(chars) + b'=' * k, i
+            body = chars_all[(i - run_at) // width:]
+            core = body.rstrip(b'=')
+            if len(core) % 4 == 1: core = core[:-1]
+            try: d = base64.b64decode(core + b'=' * (-len(core) % 4))
+            except ValueError: d = b''
+            e, why = wasm_prefix(d)
+            m = d[:e]; nch = len(body)
+            if why != 'cut' and e > 8 and wasm_module_ok(m): out.append((enc, i, m, nch))
+            elif len(d) < 8: bad.append((enc, i, f'too short: the base64 text decodes to {len(d)} byte(s), not even a header', nch))
+            else: bad.append((enc, i, {'cut': f'a section runs past the end of the base64 text ({len(d)} bytes decoded)',
+                                       'no header': 'not a WASM header (version is not 1)'}.get(why, 'no section'), nch))
+            i = data.find(pat, i + 1)
+    # one UTF-16 string read both ways: the big-endian reading starts one byte before the little-endian one. Keep the
+    # reading that takes more of the text (a big-endian string with no '=' at its end, followed by a byte that is not
+    # zero, loses its last character when read as little endian one byte later); the same length: little endian
+    hits = {(x[0], x[1]): x[3] for x in out + bad}
+    def drop(x):
+        if x[0] == 'base64 utf-16be' and ('base64 utf-16le', x[1] + 1) in hits:
+            return hits[('base64 utf-16le', x[1] + 1)] >= x[3]
+        if x[0] == 'base64 utf-16le' and ('base64 utf-16be', x[1] - 1) in hits:
+            return hits[('base64 utf-16be', x[1] - 1)] > x[3]
+        return False
+    out = [x[:3] for x in out if not drop(x)]
+    bad = [x[:3] for x in bad if not drop(x)]
+    _B64_CACHE[key] = (data, out); _B64_UNPARSED[key] = bad   # keeps the file alive, so its id stays its own
+    if unparsed is not None: unparsed.extend(bad)
+    return out
+
+
 def find_wasm(it, blobs):
-    """Where the app holds this WASM module: [(rel, offset)], found by a probe from its middle, confirmed by sha256."""
+    """Where the app holds this WASM module: [(rel, offset)], found by a probe from its middle, confirmed by sha256.
+    A module under WASM_EMBED_MIN bytes counts only where a file IS that module: its few bytes (8 for an empty module,
+    the header every module starts with) turn up inside any program by chance and show no link."""
     if not it.get('probe'): return []
     off, probe = it['probe'][0], bytes.fromhex(it['probe'][1]); out = []
+    if it['size'] < WASM_EMBED_MIN or len(probe) < 16:
+        return [(rel, 0) for rel, data in blobs if len(data) == it['size'] and sha(data) == it['sha256']]
+    # the module written in base64 (JavaScript), decoded and checked whole: the same sha256, nothing looser
+    for rel, data in blobs:
+        for enc, at, m in base64_wasm(data):
+            if len(m) == it['size'] and sha(m) == it['sha256']: out.append((rel, f'{enc}@{at}')); break
     for rel, data in blobs:
         i = data.find(probe)
         while i >= 0:
@@ -3728,7 +5254,7 @@ def mark_used(survey_, app, files):
     executable of the app needs link evidence (a map or a Bazel link action that wrote it), or the survey counts every
     static library for the app's platforms, as if there were no maps."""
     s = json.loads(json.dumps(survey_))
-    texts, platforms, exes = {}, set(), []
+    texts, platforms, exes, uuids = {}, set(), [], {}
     for rel, e in files.items():
         if 'slices' not in e: continue
         try:
@@ -3736,7 +5262,7 @@ def mark_used(survey_, app, files):
             platforms |= {p for p in (code_kind(d) or (None, {}))[1].values() if p}
         except (OSError, ValueError, struct.error, IndexError): continue
         for arch, t in th.items(): texts.setdefault(t, []).append(rel)
-        exes.append((rel, th))
+        exes.append((rel, th)); uuids[rel] = slice_uuids(d)
     embedded = {t for it in s['items'] for t in (it.get('text') or {}).values()}
     if s.get('link_maps'):
         have = {norm_output(x) for x in s.get('linked_outputs') or []}
@@ -3770,6 +5296,14 @@ def mark_used(survey_, app, files):
             for m in set(RUSTC_PATH.findall(open(os.path.join(app, rel), 'rb').read())): rust.setdefault(m.decode(), []).append(rel)
         except OSError: pass
     if rust: s['rustc_in_app'] = rust
+    # where the app's file has an LC_UUID and one candidate of the same code has that UUID, a candidate whose
+    # UUID differs (an SDK's twin build, e.g. Flutter's extension_safe) is not the file the app holds
+    same_uuid = set()
+    for it in s['items']:
+        for arch, t in (it.get('text') or {}).items():
+            for rel in texts.get(t, []):
+                if (it.get('uuid') or {}).get(arch) and (it.get('uuid') or {}).get(arch) == uuids.get(rel, {}).get(arch):
+                    same_uuid.add((rel, arch))
     blobs = None
     for it in s['items']:
         used = ['linked'] if it.get('linked') else []
@@ -3779,12 +5313,15 @@ def mark_used(survey_, app, files):
             it['linked'] = False; it['not_loaded'] = True
         for arch, t in (it.get('text') or {}).items():
             for rel in texts.get(t, []):
+                iu = (it.get('uuid') or {}).get(arch)
+                if (rel, arch) in same_uuid and iu and iu != uuids.get(rel, {}).get(arch): continue   # another build's twin
                 if f'embedded as {rel}' not in used: used.append(f'embedded as {rel}')
         if it['kind'] == 'wasm':
             if blobs is None:
                 blobs = [(rel, open(os.path.join(app, rel), 'rb').read()) for rel, e in files.items()
                          if e.get('size', 0) >= 64]
-            used += [(f'shipped as {rel}' if off == 0 and files[rel]['size'] == it['size'] else f'embedded in {rel}')
+            used += [(f'embedded as {off.split("@")[0]} in {rel}' if isinstance(off, str) else
+                      f'shipped as {rel}' if off == 0 and files[rel]['size'] == it['size'] else f'embedded in {rel}')
                      for rel, off in find_wasm(it, blobs)]
         if not used and it['kind'] == 'static' and it.get('rustc') in rust and RUSTLIB.search(' '.join(it['paths'])) \
                 and set((it.get('platforms') or {}).values()) & platforms:
@@ -3920,6 +5457,9 @@ def build_manifest(path, source='', entitlements=None, team=None, private_keys=N
                 data = open(os.path.join(app, rel), 'rb').read()
                 if rendered_png(rel, data, cat['car']):
                     w, h, px = cgbi_pixels(data); e['image'] = grid_of(px, w, h)
+            if rel.endswith('.icns') and 'car' in cat and rendered_icns(rel, cat['car']):
+                try: e['icns'] = icns_manifest(open(os.path.join(app, rel), 'rb').read())
+                except ValueError: pass                # not readable: compared exactly
         settings = {}
         for spec in build_settings or []:
             k, eq, v = spec.partition('=')
@@ -3970,12 +5510,14 @@ def proofs_for(pb, extra_dirs=()):
                 if n.endswith('.json'):
                     st = load_json(os.path.join(dd, n), 'proof')
                     if statement_problem(st) is None: pool.setdefault(subject_sha(st), []).append(st)
+    ours = ours_index(pool)                            # and about our rebuilt files the build took instead of theirs
     out, todo, seen = [], [it['sha256'] for it in pb['items'] if it.get('used_by')], set()
     while todo:
         h = todo.pop()
         if h in seen: continue
         seen.add(h)
-        for st in pool.get(h, []):
+        for st in pool.get(h, []) + [x for x in ours.get(h, []) if x not in pool.get(h, [])]:
+            if any(st is o for o in out): continue
             out.append(st)
             sub = st['predicate'].get('prebuilt')
             if sub: todo += [it['sha256'] for it in sub['items'] if counts(it, sub)]
@@ -4112,7 +5654,7 @@ def cmd_check(a):
         if main_exe not in theirs or 'slices' not in ours.get(main_exe, {}):
             failures.append(f'{main_exe}: the main executable is not in the App Store copy, or not in the reference build')
         same = 0
-        cs = dict(renditions=0, identical=0, icon_renamed=0, icon_tolerance=0, facet_part=0, catalogs=0, png=0,
+        cs = dict(renditions=0, identical=0, icon_renamed=0, icon_tolerance=0, facet_part=0, catalogs=0, png=0, icns=0, atlas=0,
                   nlu=0, actions=0, images=0, image_rules=set())
         IMAGE_CTX['source_root'] = a.source_root
         for rel in sorted(set(ours) | set(theirs)):
@@ -4170,6 +5712,12 @@ def cmd_check(a):
                 cs['catalogs'] += 1
                 check_car(rel, data, ref['car'], a.strict, notes, failures, cs)
                 continue
+            if 'icns' in ref:                          # rule 6: the .icns actool rendered next to its catalog
+                why, ds = check_icns(data, ref['icns'], a.strict)
+                if why: failures.append(f'{rel}: {why}')
+                else: cs['icns'] += 1; notes.append(f'{rel}: {len(ds)} rendered icon image(s) within rule 6 (largest block change '
+                                                    f'{max(ds, default=0.0):.2f}/255), every other entry identical')
+                continue
             if rel.endswith('.png') and data[12:16] == b'CgBI':
                 cat = ours.get(catalog_next_to(rel), {})
                 if 'car' not in cat or not rendered_png(rel, data, cat['car']):
@@ -4190,6 +5738,7 @@ def cmd_check(a):
                 continue
             if 'actions' in ref:                       # rule 11
                 h = actions_sha(data)
+                if h != ref['actions'] and actions_sha(data, first=True) == ref['actions']: h = ref['actions']   # an older manifest
                 if a.strict or h != ref['actions']:
                     failures.append(f'{rel}: differs' + (' (--strict)' if a.strict and h == ref['actions'] else ' beyond rule 11'))
                 else:
@@ -4250,6 +5799,8 @@ def cmd_check(a):
         print(f'Asset catalogs: {cs["renditions"]} renditions, {cs["identical"]} identical; actool-rendered icons: '
               f'{cs["icon_renamed"]} with the same pixels under a random temporary name, {cs["icon_tolerance"]} within the '
               f'pixel tolerance of rule 6' + (f'; {cs["png"]} PNG icon(s) within it' if cs['png'] else '')
+              + (f'; {cs["atlas"]} packed atlas(es) of rendered icons within it' if cs['atlas'] else '')
+              + (f'; {cs["icns"]} .icns within it' if cs['icns'] else '')
               + (f'; images derived from PDFs: {cs["images"]} within rule' + ('s ' if len(cs['image_rules']) > 1 else ' ')
                  + ', '.join(map(str, sorted(cs['image_rules']))) if cs['images'] else ''))
     print('Executables:'); print('\n'.join(map(esc, out)) if out else '  all identical')
@@ -4271,6 +5822,13 @@ def cmd_check(a):
             [print('  ! ' + esc(f)) for f in failures]
         else:
             print('\nNO MATCH'); [print('  - ' + esc(f)) for f in failures]
+            if verdict == 'PROVEN-DIFFERS':
+                print(esc(f'  Prebuilt code: all accounted for but {len(extra)} piece(s) rebuilt from source that do not match the '
+                          f'developer\'s file, each by its own proof:'))
+                print_missing(extra)
+            if verdict == 'ACCOUNTED':
+                print(esc(f'  Prebuilt code: all accounted for; {len(extra)} piece(s) only by our own rebuild from source, which the '
+                          f'app build used instead of the developer\'s file (see above).'))
         rec = man.get('recovered_inputs') or []
         if rec:
             print(esc(f'  The reference build took {len(rec)} input(s) from their own build (its file or log), not from the source:'))
@@ -4291,12 +5849,19 @@ def cmd_check(a):
         print('            but nothing is known about prebuilt code in this build: it was not surveyed.')
         print('  Survey the build (reproducible-ipa survey) and give it with --prebuilt; a manifest needs to be made again with it.')
         code = 3
-    elif verdict == 'INCOMPLETE':
+    elif verdict in ('INCOMPLETE', 'PROVEN-DIFFERS'):
         print('\n' + esc(f'INCOMPLETE: the app\'s own code matches ({same_as}),'))
         print(esc(f'            but {len(extra)} piece(s) of prebuilt code are not accounted for:'))
         print_missing(extra)
         if len(trusted) == len(extra): print('  All of them are on your own trust list (--trust). That is your decision, not a check, so this is no MATCH.')
         print('  Rebuild each one from its source and compare: reproducible-ipa THEIR-FILE YOUR-BUILD --source URL@COMMIT')
+        code = 3
+    elif verdict == 'ACCOUNTED':
+        print('\n' + esc(f'INCOMPLETE: the app\'s own code matches ({same_as}),'))
+        print(esc(f'            but {len(extra)} piece(s) of prebuilt code are accounted for only by our own rebuild from source, '
+                  f'which the build used instead of the developer\'s file:'))
+        print_missing(extra)
+        print('  A MATCH cannot rest on a library that is not the developer\'s file: build the app with their file, proven by a rebuild that matches.')
         code = 3
     elif verdict == 'CLOSED':
         print('\n' + esc(f'MATCH WITH CLOSED LIBRARIES: {same_as}'))
@@ -4310,7 +5875,7 @@ def cmd_check(a):
     else:
         print('\n' + esc(f'MATCH: {same_as}'))
         print(rules)
-        n = sum(1 for it in man['prebuilt']['items'] if it.get('used_by'))
+        n = COUNTED[0]
         if n: print(f'       Every prebuilt library inside ({n}) was rebuilt from source and matches.')
         code = 0
     rec = man.get('recovered_inputs') or []
@@ -4354,6 +5919,32 @@ def cmd_default(argv):
     g.add_argument('--recovered-input', action='append', metavar='WHAT',
                    help='a build input that is not in the source but was read back from their own build, its file or its log (e.g. '
                         '"Swift file order: from their dSYM"); repeatable; the proof and every check name it')
+    g.add_argument('--link-map', metavar='MAP', help='an archive only partly linked: the linker\'s map (wasm-ld --Map) of the link '
+                   'that took it; the proof adds "linked members: N of N byte for byte" (the whole-archive result stays)')
+    g.add_argument('--link-output', metavar='FILE', help='with --link-map: the file that link wrote')
+    g.add_argument('--shipped', metavar='FILE', help='with --link-map: the shipped file (the developer\'s), which the link output, '
+                   'or the end of the same run (--run-end), must be byte for byte')
+    g.add_argument('--run-end', metavar='FILE', help='with --link-map: the end of the same run, where wasm-bindgen/wasm-opt follow the link')
+    g.add_argument('--linked-object', action='append', metavar='THEIRS=OURS',
+                   help='with --link-map: a single object of the same package the map names as a file (wasi-libc\'s crt1-reactor.o '
+                        'beside libc.a), checked as an archive of one member; repeatable')
+    g.add_argument('--run-log', metavar='FILE', help='with --run-end: the log (or script) of the run that made the run end from the '
+                   'link output; its tool lines (wasm-bindgen, wasm-opt and their flags) go into the proof')
+    g.add_argument('--replay-tool', action='append', metavar='TARBALL=RELEASE-URL',
+                   help='with --run-end: a tool release that ran after the link (wasm-bindgen, binaryen) and the URL it was '
+                        'published at; checked against the sum pinned in this tool for known releases, or else the sum '
+                        'fetched from the same release; repeatable; kept beside the proof')
+    g.add_argument('--replay-crate', action='append', metavar='CRATE-FILE=BINARY=RUST-VERSION',
+                   help='with --run-end: a replay tool from crates.io: the NAME-VERSION.crate (its sha256 must be the '
+                        'cksum of the crates.io index), the binary `cargo install --locked` built from it, and that Rust '
+                        'version; repeatable; both kept beside the proof')
+    g.add_argument('--replay-step', action='append', metavar='"PROGRAM ARGS"',
+                   help='with --run-end: each recorded step after the link, in order, as --replay-step="wasm-opt -O4 -o '
+                        '{outdir}/m.wasm {in}"; {in} is the step\'s input, {outdir} an empty folder that gets its one .wasm')
+    g.add_argument('--link-trace', metavar='TRACE', help='instead of --link-map, where the linker cannot write a map: its '
+                   '--trace output; every member it LOADED must be reproduced; kept beside the proof')
+    g.add_argument('--no-map-reason', metavar='WHY', help='with --link-trace: why there is no map (written in the proof)')
+    g.add_argument('--map-archive', metavar='NAME', help='with --link-map: the archive\'s file name in the map (default: THEIR-FILE\'s)')
     g.add_argument('--closed', metavar='OFFICIAL-URL', help='closed code: YOUR-BUILD is the vendor\'s official release, downloaded from this URL')
     g.add_argument('--vendor', help='with --closed: who makes it')
     g.add_argument('--license', help='with --closed: its license (an SPDX id, e.g. LicenseRef-Proprietary)')
@@ -4374,11 +5965,126 @@ def cmd_default(argv):
     return cmd_check(a)
 
 
+WASM_ORDER = {1: 1, 2: 2, 3: 3, 4: 4, 5: 5, 13: 6, 6: 7, 7: 8, 8: 9, 9: 10, 12: 11, 10: 12, 11: 13}
+
+
+def wasm_extent(data, at):
+    """The WASM module that starts at `at` inside a larger file (raw, no length around it): its header, then every
+    section that parses (a known id in the order the format requires, a size inside the file, a custom section's name
+    readable UTF-8), up to the first byte that is not such a section. None if no section parses."""
+    if data[at:at + 8] != WASM_MAGIC: return None
+    i, last, n_sec = at + 8, 0, 0
+    while i < len(data):
+        sid = data[i]
+        if sid > 13: break
+        try: n, j = _uleb(data, i + 1)
+        except IndexError: break
+        if j - i - 1 > 5 or j + n > len(data): break
+        if sid == 0:
+            try: ln, k = _uleb(data, j)
+            except IndexError: break
+            if k - j > 5 or k + ln > j + n: break
+            try: nm = data[k:k + ln].decode('utf-8')
+            except UnicodeDecodeError: break
+            if not nm or not nm.isprintable(): break
+        else:
+            if WASM_ORDER[sid] <= last: break
+            last = WASM_ORDER[sid]
+        i = j + n; n_sec += 1
+    return data[at:i] if n_sec else None
+
+
+def raw_wasm(data, skip_whole=True):
+    """The WASM modules written raw inside a file (a program, a resource pack): [(offset, module)]. Only a module of
+    WASM_EMBED_MIN bytes or more with at least one section that is not custom counts: a bare header or a few bytes after
+    it turn up by chance."""
+    out, at = [], data.find(WASM_MAGIC)
+    while at >= 0:
+        if not (skip_whole and at == 0 and wasm_module_ok(data)):
+            m = wasm_extent(data, at)
+            if m and len(m) >= WASM_EMBED_MIN and wasm_module_ok(m) and any(sid for sid, _, _ in wasm_sections(m)):
+                out.append((at, m))
+        at = data.find(WASM_MAGIC, at + 1)
+    return out
+
+
+def pak_entries(data):
+    """The resources of a Chromium .pak file (format 4 or 5): [(id, bytes)], or None if data is not one."""
+    if len(data) < 12: return None
+    ver = struct.unpack_from('<I', data, 0)[0]
+    if ver == 5:
+        count, aliases = struct.unpack_from('<HH', data, 8); off = 12
+    elif ver == 4:
+        count = struct.unpack_from('<I', data, 4)[0]; aliases = 0; off = 9
+    else: return None
+    table = off + (count + 1) * 6
+    if count == 0 or table + aliases * 4 > len(data): return None
+    ents = [struct.unpack_from('<HI', data, off + 6 * k) for k in range(count + 1)]
+    offs = [o for _, o in ents]
+    if offs[0] < table + aliases * 4 or offs[-1] != len(data) or any(b < a for a, b in zip(offs, offs[1:])): return None
+    return [(ents[k][0], data[offs[k]:offs[k + 1]]) for k in range(count)]
+
+
+def pak_open(b):
+    """(how, bytes) of one .pak resource: gzip opened; Chromium's brotli resources (0x1e 0x9b ...) cannot be opened here
+    (Python has no brotli decoder): (how, None)."""
+    if b[:2] == b'\x1f\x8b':
+        try: return 'gzip', zlib.decompressobj(31).decompress(b, 1 << 30)
+        except zlib.error: return 'gzip, damaged', None
+    if b[:2] == b'\x1e\x9b': return 'brotli', None
+    return 'raw', b
+
+
+def wasm_scan(paths, notes=None):
+    """Every distinct WASM module in files or folders: whole .wasm files, modules written raw inside any file, modules
+    written in base64 inside any file, and the same inside the resources of Chromium .pak files (gzip opened).
+    {sha256: dict(size, places=[{file, how, offset}])}. notes: gets what could not be read (a brotli resource)."""
+    mods = {}
+    notes = notes if notes is not None else []
+    def add(m, place):
+        e = mods.setdefault(sha(m), dict(sha256=sha(m), size=len(m), places=[])); e['places'].append(place)
+    def scan(data, rel, pre=''):
+        if wasm_module_ok(data): add(data, dict(file=rel, how=pre + 'file', offset=0))
+        for at, m in raw_wasm(data): add(m, dict(file=rel, how=pre + 'raw', offset=at))
+        bad = []
+        for enc, at, m in base64_wasm(data, bad): add(m, dict(file=rel, how=pre + enc, offset=at))
+        for enc, at, why in bad: notes.append(f'{rel}: AGFzbQ found, not parsed ({pre}{enc} @{at}): {why}')
+    files = []
+    for p in paths:
+        if os.path.isfile(p): files.append((p, os.path.basename(p)))
+        else:
+            for d, subdirs, names in os.walk(p):
+                subdirs.sort()
+                for n in sorted(names):
+                    q = os.path.join(d, n)
+                    if os.path.isfile(q) and not os.path.islink(q): files.append((q, os.path.relpath(q, p)))
+    for q, rel in files:
+        try: data = open(q, 'rb').read()
+        except OSError: notes.append(f'{rel}: not readable'); continue
+        scan(data, rel)
+        ents = pak_entries(data) if q.endswith('.pak') or data[:4] in (b'\x05\0\0\0', b'\x04\0\0\0') else None
+        for rid, b in ents or []:
+            how, body = pak_open(b)
+            if body is None: notes.append(f'{rel} resource {rid}: {how}, not opened'); continue
+            if how != 'raw': scan(body, f'{rel}#{rid}', f'pak {how}, ')    # raw resources were searched with the file
+    return sorted(mods.values(), key=lambda e: (e['places'][0]['file'], e['sha256']))
+
+
+def cmd_wasm_scan(a):
+    notes = []; mods = wasm_scan(a.paths, notes)
+    if a.out:
+        with open(a.out, 'w') as f: json.dump(dict(format='reproducible-ipa/wasm-scan/1', modules=mods, not_searched_or_not_parsed=notes), f, indent=1)
+    for e in mods:
+        print(f'{e["sha256"]}  {e["size"]:>9}  ' + ', '.join(f'{p["file"]} ({p["how"]} @{p["offset"]})' for p in e['places']))
+    for n in notes: print(esc(n if 'AGFzbQ found, not parsed' in n else f'NOT SEARCHED: {n}'))
+    print(f'{len(mods)} distinct WASM module(s)' + (f'; {len(notes)} place(s) not searched or not parsed (see above)' if notes else ''))
+
+
 def main():
     argv = sys.argv[1:]
     if argv[:1] == ['--rules']: print(RULES); return
     if argv[:1] == ['fetch']: die('fetch was removed: the tool only reads files; get the .ipa yourself (see the README)')
-    if argv[:1] not in (['manifest'], ['check'], ['rules'], ['survey']): sys.exit(cmd_default(argv))
+    if argv[:1] not in (['manifest'], ['check'], ['rules'], ['survey'], ['wasm-scan']): sys.exit(cmd_default(argv))
     ap = argparse.ArgumentParser(prog='reproducible-ipa', description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest='cmd', required=True)
@@ -4419,9 +6125,12 @@ def main():
     c.add_argument('--trust', help=argparse.SUPPRESS)
     c.add_argument('--signed-by', help=argparse.SUPPRESS)
     sub.add_parser('rules')
+    w = sub.add_parser('wasm-scan', help='list every WASM module in files or folders: .wasm files, modules inside other files (programs, .pak resource packs) and base64 in JavaScript')
+    w.add_argument('paths', nargs='+'); w.add_argument('-o', '--out')
     a = ap.parse_args()
     if a.cmd == 'manifest': cmd_manifest(a)
     elif a.cmd == 'survey': cmd_survey(a)
+    elif a.cmd == 'wasm-scan': cmd_wasm_scan(a)
     elif a.cmd == 'check': sys.exit(cmd_check(a))
     else: print(RULES)
 

@@ -119,7 +119,8 @@ model for planted changes and cross-checks with Apple's tools; we adopted both.
 
 ## Check it yourself
 
-Python 3.8 or newer, standard library only; the tool only reads its inputs. Tested on macOS and Linux, not yet on Windows.
+Python 3.8 or newer, standard library only; a check only reads its inputs and
+never goes online, unless you ask for a signature (`--signed-by`). Tested on macOS and Linux, not yet on Windows.
 
 ```
 git clone https://github.com/niddhogg/reproducible-ipa && cd reproducible-ipa
@@ -157,7 +158,7 @@ One command, always: no flags to know about images or signing. `--strict` is the
 - **Exit code:** 0 `MATCH`, 4 `MATCH WITH CLOSED LIBRARIES`, 3 `INCOMPLETE` (nothing differs so far), 1 `NO MATCH` or
   `INCOMPLETE` with differences, 2 the check could not be made.
 
-**Getting the App Store copy is up to you; the tool only reads files and never talks to Apple.** Ways we know:
+**Getting the App Store copy is up to you; a check only reads files and never talks to Apple.** Ways we know:
 - On an Apple Silicon Mac, install the iPhone app from the Mac App Store ("iPhone & iPad Apps") and give
   `/Applications/NAME.app`. Most code is checked byte for byte there (one page per executable is encrypted), but this
   copy has no Watch app, and many apps are not offered for Mac.

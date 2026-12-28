@@ -13,7 +13,7 @@ its source and matched too. When that is not (yet) so, the tool says what is mis
 | `MATCH` | 0 | the app's code matches, and every prebuilt library inside was rebuilt from source and matches |
 | `MATCH WITH CLOSED LIBRARIES` | 4 | not a plain `MATCH`: the app's code matches, but some libraries are closed code, each byte for byte the vendor's official release |
 | `INCOMPLETE` | 3 (1 if something already differs) | no result yet: some prebuilt code is not accounted for; the tool lists it, with where its source probably is, and any differences found so far |
-| `NO MATCH` | 1 | the app differs, and all prebuilt code inside is accounted for |
+| `NO MATCH` | 1 | the app differs, and all prebuilt code inside is accounted for. Here a library also counts when it was rebuilt and shown to differ, or when the build took your own rebuild of it instead of the developer's file; neither can ever be part of a `MATCH` |
 
 Closed code is not bad in itself (a payment or identity-check SDK, say); it just cannot be rebuilt. The tool checks that it
 is exactly the vendor's public release, so it was not changed for this one app, and names it. It never gives a plain `MATCH`
@@ -36,7 +36,13 @@ The survey finds static libraries, object files, frameworks and WASM modules for
 Vision Pro (simulator code, Mac tools and debug symbols are skipped). The link maps tell which of them went into the app.
 A file the linker loaded from anywhere else (not the inputs, not the build's own output, not Xcode) is reported as of
 unknown origin. Without link maps nobody knows what was linked, so every static library found counts. A WASM module always
-counts: it can be embedded in other code as bytes, which no link map shows.
+counts: it can be embedded in other code as bytes, which no link map shows. The tool finds modules in programs, in resource
+packs and written as base64 in JavaScript, and each one needs its own proof. `reproducible-ipa wasm-scan APP-OR-FOLDER` lists
+them all; the encrypted pages of an App Store copy cannot be searched, so scan your build too.
+
+A compiler's own runtime (`libclang_rt`) counts as Xcode's only when it comes from Xcode. When a project brings another
+compiler, as Chromium does, its ready-made runtime is prebuilt code like any other. If the output is stripped and there is no
+link map, the tool says it does not know whether the runtime went in, and the result stays `INCOMPLETE`.
 
 For each prebuilt file the survey notes where its source probably is: the Swift package that brought it (from
 `Package.resolved`: repository, version, commit) and the build machine's paths inside it (like
@@ -57,6 +63,22 @@ hand.
 `--prebuilt` is the survey of the library's own build (with `--outputs YOUR-libfoo.a`, which tells it what went into the
 library). Without it the library counts as rebuilt, but whatever prebuilt code is inside it stays unknown, so apps using it
 stay `INCOMPLETE`. Nesting works the same at every depth: a library is accounted for only when everything inside it is.
+
+**When only a part of a library is linked.** Your rebuild may differ from the developer's archive in objects the linker never
+took. With the linker's map the proof can show that every object that did go in matches, byte for byte. The whole archive
+still reads `DIFFERS`, and the proof names what differs. For a WebAssembly module (linked by `wasm-ld`):
+
+```
+reproducible-ipa THEIR-lib.rlib YOUR-lib.rlib --source URL@COMMIT --prebuilt lib-survey.json \
+    --link-map module.map --link-output linked.wasm --shipped THEIR-module.wasm
+```
+
+If other programs changed the module after the link (`wasm-bindgen`, `wasm-opt`), add the end of the run (`--run-end`), those
+programs (`--replay-tool TARBALL=RELEASE-URL`, or `--replay-crate` for one built from crates.io) and each step
+(`--replay-step`). The tool checks each program against the checksum its project published, runs the steps again and requires
+the same bytes. **This is the one thing that goes online and runs other programs**: it fetches checksums from github.com and
+index.crates.io, and runs the programs in a macOS sandbox without network, so it works only on a Mac. A linker that cannot
+write a map can give its `--trace` output instead (`--link-trace`, with `--no-map-reason`).
 
 Closed code cannot be rebuilt. Download the vendor's official release and compare:
 
@@ -106,12 +128,17 @@ hole: anyone can publish a manifest and call it ours.
   URI; uses `cosign`).
 
 Without `--signed-by` the tool says whether a manifest is signed and does not check it. With it, a wrong or missing
-signature is `NO MATCH`. These two checks use `gh` and `cosign`, which go online; everything else stays offline.
+signature is `NO MATCH`. These two checks use `gh` and `cosign`, which go online. So does making a proof with `--replay-tool` or
+`--replay-crate` (see step 2). Everything else stays offline.
 
 ## What this does not cover
 
 - What is inside closed code. The tool checks that it is the vendor's release, not what it does.
 - Code shipped as something other than machine code: JavaScript, Hermes bytecode (React Native). Not surveyed yet.
+- A forged proof. The tool checks a proof's record again, but anyone can write a file in which every field is right. Only
+  your own rebuild, or a signature of someone you trust, closes that.
+- With `--link-trace`, and with a map of a module that has no function names, the tie between the link and the shipped file is
+  weaker: a trace that leaves out an object is not noticed.
 - The compilers themselves (Xcode, Swift, clang). They are the trusted base, as in every reproducible-builds project.
   Not so the code a toolchain puts into the app: the Rust standard library rustup downloads ready-made ends up inside every
   Rust library. Survey `RUSTUP_HOME` too (`--inputs`), and it counts like any other prebuilt code.
