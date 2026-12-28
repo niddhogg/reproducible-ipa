@@ -586,7 +586,8 @@ class Check(unittest.TestCase):
     # rule 20: a compiled nib whose outlet collections ibtool wrote in another order
 
     @staticmethod
-    def nib(order=('a', 'b', 'c'), members=(1, 2), outlet='x', fallback=0, spare=False, end=b'LNE\0', same_name=False):
+    def nib(order=('a', 'b', 'c'), members=(1, 2), outlet='x', fallback=0, spare=False, end=b'LNE\0', same_name=False,
+            views=(1, 2), shared=False):
         """A NIBArchive: a root, two views, outlet collections in this order, one plain outlet."""
         def num(n):
             out = b''
@@ -597,7 +598,7 @@ class Check(unittest.TestCase):
         classes = [(b'NSObject\0', ()), (b'UIView\0', ()), (b'NSArray\0', ()), (b'NSString\0', ()), (tool.NIB_COLLECTION, ()),
                    (b'UIRuntimeOutletConnection\0', ()), (b'MyView\0', (fallback,))]
         objs = [(0, [('UINibObjectsKey', 10, 3), ('UINibConnectionsKey', 10, 4)]), (1, [('tag', 0, b'\1')]), (6, [('tag', 0, b'\2')]),
-                (2, [('NSInlinedValue', 5, b''), ('UINibEncoderEmptyKey', 10, 1), ('UINibEncoderEmptyKey', 10, 2)]), (2, [])]
+                (2, [('NSInlinedValue', 5, b'')] + [('UINibEncoderEmptyKey', 10, v) for v in views]), (2, [])]
         conns = []
         for n in order:
             i = len(objs); conns.append(i); text = b'a' if same_name else n.encode()
@@ -606,6 +607,7 @@ class Check(unittest.TestCase):
         i = len(objs); conns.append(i)
         objs += [(5, [('UILabel', 10, i + 1), ('UISource', 10, 1), ('UIDestination', 10, 2)]), (3, [('NS.bytes', 8, outlet.encode())])]
         objs[4] = (2, [('NSInlinedValue', 5, b'')] + [('UINibEncoderEmptyKey', 10, c) for c in conns])
+        if shared: objs[1][1].append(('subviews', 10, conns[0] + 2))                      # a view reads the first collection's list too
         if spare: objs.append((3, [('NS.bytes', 8, b'hidden')]))
         keys = sorted({k for _, fs in objs for k, _, _ in fs}); o = v = b''; nv = 0
         for c, fs in objs:
@@ -628,10 +630,20 @@ class Check(unittest.TestCase):
         self.assertIn('rule 20', self.assertMatch(copy, reference=manifest))
         self.assertRefused(copy, 'rule 20, --strict', '--strict', reference=manifest)
 
+    def test_nib_with_the_members_of_a_collection_in_another_order(self):
+        manifest = self.nib_reference()
+        for i, order in enumerate((('a', 'b', 'c'), ('b', 'c', 'a'))):
+            copy = self.app(f'copy{i}', self.store(executable()), **{'V.nib': self.nib(order=order, members=(2, 1))})
+            self.assertIn('V.nib: the same interface, its outlet collections written in another order, and the members of some of them too',
+                          self.assertMatch(copy, reference=manifest))
+            self.assertRefused(copy, 'rule 20, --strict', '--strict', reference=manifest)
+        self.assertNotEqual(tool.nib_sha(self.nib(shared=True)), tool.nib_sha(self.nib(shared=True, members=(2, 1))))
+
     def test_nib_changed(self):
         manifest = self.nib_reference()
         for i, data in enumerate((self.nib(order=('a', 'b', 'd')), self.nib(order=('a', 'b')),      # another or a missing property
-                                  self.nib(order=('b', 'a', 'c'), members=(2, 1)),                  # members in another order
+                                  self.nib(members=(1,)), self.nib(members=(1, 1)), self.nib(members=(2, 1, 1)),  # other members
+                                  self.nib(views=(2, 1)),                                           # another list in another order
                                   self.nib(outlet='y'), self.nib(fallback=1), self.nib(end=b'LNE\1'),
                                   self.nib(spare=True), self.nib(same_name=True), self.nib()[:-4], self.nib() + b'more')):
             copy = self.app(f'copy{i}', self.store(executable()), **{'V.nib': data})

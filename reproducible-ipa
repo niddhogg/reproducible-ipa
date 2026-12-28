@@ -39,7 +39,7 @@ Python 3.8+, standard library only. Read-only on the inputs (it writes only proo
 goes online, unless you ask for a signature (--signed-by). A proof made with --replay-tool or --replay-crate does: it
 fetches the published checksum of each tool, then runs that tool in a macOS sandbox without network.
 """
-import argparse, base64, hashlib, json, os, plistlib, re, shutil, struct, subprocess, sys, tempfile, unicodedata, zipfile, zlib
+import argparse, base64, collections, hashlib, json, os, plistlib, re, shutil, struct, subprocess, sys, tempfile, unicodedata, zipfile, zlib
 
 FORMAT = 'ios-build-manifest/1'
 PAGE = 4096
@@ -156,8 +156,9 @@ RULES = """Allowed differences (each checked, nothing else is):
      changes from run to run, and numbers the objects after it. Both files are read whole and compared as graphs: the same
      objects, classes, keys, values and references, every list in the same order; only the connections of class
      UIRuntimeOutletCollectionConnection may have changed places with each other, each filling another property (no two with
-     the same source and name), and the members of each collection keep their order. A file with any byte that this
-     reading does not cover, or an object nothing refers to, is compared exactly. A note; fails with --strict.
+     the same source and name), and the members of a collection, the same ones, may stand in another order (ibtool changes
+     that too; a list something else refers to as well keeps its order). A file with any byte that this reading does not
+     cover, or an object nothing refers to, is compared exactly. A note naming the file; fails with --strict.
 Every executable must carry Apple's App Store signature, or, in a copy the developer signed (a Mac app from their site,
 Developer ID; their own .ipa before upload, iPhone Distribution), the developer's: then nothing may be encrypted, every
 page is compared byte for byte, and the result names the team (--team requires one). Checked in pure Python on any OS (chain to the pinned Apple Root
@@ -4032,9 +4033,9 @@ def nib_read(d):
     return struct.pack('<2I', *head[:2]) + d[i:], objs, keys, vals, classes     # ibtool ends the file with a short mark
 
 
-def nib_sha(d):
-    """sha256 of a compiled nib with its objects numbered in a fixed order and its outlet collections sorted by the object
-    and property they fill (rule 20). None if the file is not such a nib or does not fit the rule: compared exactly then."""
+def nib_sha(d, members_too=True):
+    """sha256 of a compiled nib with its objects numbered in a fixed order, its outlet collections sorted by the object
+    and property they fill and (members_too) the members of each by their number (rule 20). None if the file is not such a nib or does not fit the rule: compared exactly then."""
     try: head, objs, keys, vals, classes = nib_read(d)
     except (ValueError, struct.error, IndexError): return None
 
@@ -4073,17 +4074,25 @@ def nib_sha(d):
         moved[(number[src], text[0])] = m
     if not moved: return None
     last = [moved[k] for k in sorted(moved)]
+    used = collections.Counter(b for _, t, b in vals if t == 10); sorted_fields = {}
+    for m in last if members_too else ():
+        dst = refs(m, b'UIDestination')
+        if dst is None or dst in number or used[dst] != 1: continue                      # something else reads this list too
+        fs = fields(dst)
+        if classes[objs[dst][0]][0] not in (b'NSArray\0', b'NSMutableArray\0') or fs[:1] != [(b'NSInlinedValue', 5, b'')] \
+                or any(k != b'UINibEncoderEmptyKey' or t != 10 or b not in number for k, t, b in fs[1:]): continue
+        sorted_fields[dst] = fs[:1] + sorted(fs[1:], key=lambda f: number[f[2]])
     for m in last: walk(m)
     it = iter(last); arranged = [m if m in kept else next(it) for m in members]     # collections change places only with each other
     if len(order) != len(objs): return None            # an object nothing refers to
-    h = hashlib.sha256(b'reproducible-ipa nib 1')
+    h = hashlib.sha256(b'reproducible-ipa nib 2')
 
     def put(b): h.update(struct.pack('<I', len(b)) + b)
     put(head)
     for o in order:
         name, instead = classes[objs[o][0]]; put(name); h.update(struct.pack('<I', len(instead)))
         for y in instead: put(classes[y][0]); h.update(struct.pack('<I', len(classes[y][1])))
-        fs = fields(o) if o != conns else fields(o)[:1] + [(b'UINibEncoderEmptyKey', 10, m) for m in arranged]
+        fs = sorted_fields.get(o) or fields(o) if o != conns else fields(o)[:1] + [(b'UINibEncoderEmptyKey', 10, m) for m in arranged]
         h.update(struct.pack('<I', len(fs)))
         for k, t, b in fs: put(k); put(bytes([t])); put(struct.pack('<I', number[b]) if t == 10 else b)
     return h.hexdigest()
@@ -5685,7 +5694,7 @@ def build_manifest(path, source='', entitlements=None, team=None, private_keys=N
                 if k: e['intent'] = k[0]
             if data[:10] == NIB_MAGIC:
                 k = nib_sha(data)
-                if k: e['nib'] = k
+                if k: e['nib'] = k; e['nib_order'] = nib_sha(data, members_too=False)
             files[rel] = e
         for rel, e in files.items():                   # app icons actool rendered from the catalog next to them
             cat = files.get(catalog_next_to(rel), {})
@@ -5991,7 +6000,8 @@ def cmd_check(a):
             if 'nib' in ref:                           # rule 20
                 same_nib = nib_sha(data) == ref['nib']
                 if same_nib and not a.strict:
-                    notes.append(f'{rel}: the same interface, its outlet collections written in another order (rule 20)'); continue
+                    also = '' if nib_sha(data, members_too=False) == ref.get('nib_order') else ', and the members of some of them too'
+                    notes.append(f'{rel}: the same interface, its outlet collections written in another order{also} (rule 20)'); continue
                 failures.append(f'{rel}: differs' + (' (rule 20, --strict)' if same_nib else ' beyond rule 20')); continue
             twin = same_model_elsewhere(rel, sha(data), ours)     # rule 19
             if twin and not a.strict:
