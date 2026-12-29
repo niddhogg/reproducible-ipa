@@ -39,7 +39,7 @@ Python 3.8+, standard library only. Read-only on the inputs (it writes only proo
 goes online, unless you ask for a signature (--signed-by). A proof made with --replay-tool or --replay-crate does: it
 fetches the published checksum of each tool, then runs that tool in a macOS sandbox without network.
 """
-import argparse, base64, collections, hashlib, json, os, plistlib, re, shutil, struct, subprocess, sys, tempfile, unicodedata, zipfile, zlib
+import argparse, base64, collections, hashlib, json, math, os, plistlib, re, shlex, shutil, struct, subprocess, sys, tempfile, unicodedata, zipfile, zlib
 
 FORMAT = 'ios-build-manifest/1'
 PAGE = 4096
@@ -60,6 +60,7 @@ RULES = """Allowed differences (each checked, nothing else is):
      register, in 64-bit and arm64_32 slices, and a 32-bit relative pointer to the slot in __TEXT,__const or the
      Swift metadata sections (Swift key paths). Only the slot number may differ; registers and every other bit are
      compared. For encrypted pages the manifest carries the hashes of both outputs, built from the reference build.
+     The same for a rebuilt framework or dynamic library (a proof), where every other byte is compared; the proof names it.
   4. LC_UUID: allowed with a note; fails with --strict. The linker computes it as a hash of the whole unstripped
      output (build paths, private symbol names, every byte of code), so it differs whenever anything there differs;
      the code pages are compared one by one regardless, so a code change still fails under rules 1-3.
@@ -103,6 +104,10 @@ RULES = """Allowed differences (each checked, nothing else is):
  10. App Intents phrase index (*.lproj/nlu.appintents/nlu.lzfse): Xcode writes the build time into it. Decompressed,
      only that one field may differ (a FlatBuffer: root table field 1, its field 1, a 64-bit Unix time from 2020 to
      2100), and only to another such time at the same place; every other byte is exact. Fails with --strict.
+     Beside it stands an empty-looking file NAME.version, and NAME, 32 hex digits, is written in the index too (the same
+     table's version id). In some apps Xcode computes another NAME on every build of the same phrases: it follows the order
+     of a Swift Set. Then NAME may differ too, if on both sides the index holds it at the same place, it is the name of
+     the only .version file in that folder, and both .version files have the same content. A note counts them.
  11. App Intents metadata (Metadata.appintents/extract.actionsdata, JSON): Xcode writes its Swift Sets and
      Dictionaries in random order. Only resolvableInputTypes and systemProtocols (unique names) are compared as sets, and
      typeSpecificMetadata, systemProtocolMetadata and systemProtocolMetadataV2 as key/value pairs (flattened
@@ -151,7 +156,10 @@ RULES = """Allowed differences (each checked, nothing else is):
      that changes from run to run, and compiles one model again for every target that uses it. The file must be, byte for
      byte, one the reference build itself made of the same model: a file of the same name in the same-named .momd elsewhere
      in the reference build, where the plain model beside it (VERSION.mom) is byte for byte the same as here. No content
-     is interpreted. A note; fails with --strict.
+     is interpreted. Or every byte is the same but the order of one kind of list: an entity together with all the entities
+     that inherit from it, a set the compiler writes in another order on every run. Which entities those are is read
+     from the VERSION.mom beside it, which must be byte for byte the reference build's; for each such entity the file must
+     have exactly one such list, at the same place, with the same members. A note; fails with --strict.
  20. Compiled interface files (*.nib, the NIBArchive form): ibtool writes the outlet collections of a nib in an order that
      changes from run to run, and numbers the objects after it. Both files are read whole and compared as graphs: the same
      objects, classes, keys, values and references, every list in the same order; only the connections of class
@@ -159,6 +167,22 @@ RULES = """Allowed differences (each checked, nothing else is):
      the same source and name), and the members of a collection, the same ones, may stand in another order (ibtool changes
      that too; a list something else refers to as well keeps its order). A file with any byte that this reading does not
      cover, or an object nothing refers to, is compared exactly. A note naming the file; fails with --strict.
+ 21. Pictures actool draws from an SVG or PDF drawing: now and then actool draws the same drawing a little differently (an
+     edge, seldom a whole shape in a neighbour's color), so one run proves nothing. With --redrawn, the reference build's
+     own catalogs drawn again from the same source (reproducible-ipa redraw), such a picture, or a packed atlas of them,
+     may be, byte for byte, the one in any of these redrawings. A redrawing counts only if it is the same catalog: every
+     table, key, name and other rendition as in the reference build. No difference in pixels is tolerated by this rule.
+     A note naming the pictures; fails with --strict.
+ 22. The same pictures (NAME.svg, NAME.pdf; never a packed atlas), when no rule above explains the difference: the slip of
+     actool can be in the App Store copy, and then no redrawing shows it. Such a slip is a thin sliver along a line the
+     drawing itself draws. So the drawing is read from the source (--source-root), and the pixels that differ by more than
+     1 of 255 in a channel (premultiplied) must be: at most 0.5% of the picture's visible pixels; none farther than 4
+     pixels from an outline of the drawing; one pixel thin, or, in a 2x or 3x picture, up to 4 pixels thick, at least 10
+     times as many as the thickness squared, and at most 5% of them off the outline where outlines crowd (a 10 x 10 square
+     that lies whole within 4 pixels of them). Name, size and every other field are exact. A dot, a line or a shape more or
+     less, another color or another place is a difference; a line moved by about half a point can pass. The note names the
+     picture and the number of pixels, for you to look at both. Compared against your own build; a manifest needs the
+     picture and its drawing in it (manifest --picture NAME). Fails with --strict.
 Every executable must carry Apple's App Store signature, or, in a copy the developer signed (a Mac app from their site,
 Developer ID; their own .ipa before upload, iPhone Distribution), the developer's: then nothing may be encrypted, every
 page is compared byte for byte, and the result names the team (--team requires one). Checked in pure Python on any OS (chain to the pinned Apple Root
@@ -2299,13 +2323,41 @@ def nlu_time_offset(raw):
         return None
 
 
+def nlu_id_offset(raw):
+    """Offset of the version id in an App Intents phrase index: a string of 32 hex digits in the table that holds the build
+    time (rule 10), there once in the whole file. None if there is no such string."""
+    try:
+        root = struct.unpack('<I', raw[0:4])[0]; f = _fb_field(raw, root, 1)
+        if f is None: return None
+        meta = f + struct.unpack('<I', raw[f:f+4])[0]; found = []
+        vt = meta - struct.unpack('<i', raw[meta:meta+4])[0]
+        for i in range((struct.unpack('<H', raw[vt:vt+2])[0] - 4) // 2):
+            o = _fb_field(raw, meta, i)
+            if i == 1 or o is None or o + 4 > len(raw): continue                          # field 1 is the time
+            at = o + struct.unpack('<I', raw[o:o+4])[0]
+            if at + 37 <= len(raw) and raw[at:at+4] == b'\x20\0\0\0' and re.fullmatch(rb'[0-9a-f]{32}\0', raw[at+4:at+37]): found.append(at + 4)
+        return found[0] if len(found) == 1 and raw.count(raw[found[0]:found[0]+32]) == 1 else None
+    except struct.error:
+        return None
+
+
+def nlu_version(names, index, raw):
+    """The version id of this phrase index if the only .version file in its folder has it as its name, else None."""
+    d = index[:-len('nlu.lzfse')]; at = nlu_id_offset(raw)
+    v = [n[len(d):-len('.version')] for n in names if n.startswith(d) and n.endswith('.version')]
+    return v[0] if at is not None and v == [raw[at:at+32].decode()] else None
+
+
 def nlu_masked(raw, t):
     return sha(raw[:t] + bytes(8) + raw[t+8:])
 
 
 def nlu_manifest(data):
     raw = lzfse_decode(data, whole=True); t = nlu_time_offset(raw)
-    return dict(size=len(raw), time=t, masked=nlu_masked(raw, t)) if t is not None else None
+    if t is None: return None
+    m = dict(size=len(raw), time=t, masked=nlu_masked(raw, t)); at = nlu_id_offset(raw)
+    if at is not None: m.update(id_at=at, id=raw[at:at+32].decode(), masked_id=nlu_masked(raw[:at] + bytes(32) + raw[at+32:], t))
+    return m
 
 
 def same_model_elsewhere(rel, h, ours):
@@ -2320,6 +2372,51 @@ def same_model_elsewhere(rel, h, ours):
     return None
 
 
+def model_families(mom):
+    """Entity number -> the numbers of that entity and all that inherit from it, for every parent in a compiled model (.mom,
+    a keyed archive). The numbers are the places in the sorted names. None if it does not read that way."""
+    try: objs = plistlib.loads(mom)['$objects']
+    except Exception: return None
+    get = lambda x: objs[x.data] if isinstance(x, plistlib.UID) and x.data < len(objs) else None
+    parent = {}
+    for o in objs:
+        if not isinstance(o, dict) or 'NSEntityName' not in o or 'NSProperties' not in o: continue
+        name, up = get(o['NSEntityName']), get(o.get('NSSuperentity'))
+        up = get(up.get('NSEntityName')) if isinstance(up, dict) else None
+        if not isinstance(name, str) or name in parent: return None
+        parent[name] = up if isinstance(up, str) and up != '$null' else None
+    names = sorted(parent, key=lambda n: n.encode('utf-16-be')); number = {n: i for i, n in enumerate(names)}
+    out = {i: {i} for i in range(len(names))}
+    for n in names:
+        up, steps = parent[n], 0
+        while up is not None:
+            if up not in number or steps > len(names): return None
+            out[number[up]].add(number[n]); up = parent[up]; steps += 1
+    return {i: f for i, f in out.items() if len(f) > 1}
+
+
+def model_sha(omo, mom):
+    """Hash of a compiled Core Data model (.omo) with its lists of an entity and its heirs sorted (rule 19), or None if it
+    has no such lists, or not exactly one for every parent entity. A list: its length, the entity numbers (all 64-bit, big
+    endian), then the number of the parent entity itself (32-bit)."""
+    fam = model_families(mom) if omo[:6] == b'momv2$' else None
+    if not fam: return None
+    b = bytearray(omo); taken = []
+    for e, f in sorted(fam.items()):
+        n = len(f); head = struct.pack('>Q', n); found = []; at = omo.find(head, 64)
+        while at >= 0:
+            end = at + 8 + 8 * n
+            if at % 4 == 0 and end + 4 <= len(omo) and struct.unpack('>I', omo[end:end+4])[0] == e:
+                m = struct.unpack(f'>{n}Q', omo[at+8:end])
+                if len(set(m)) == n and set(m) == f: found.append((at, end))
+            at = omo.find(head, at + 1)
+        if len(found) != 1: return None
+        taken.append(found[0]); b[found[0][0]+8:found[0][1]] = struct.pack(f'>{n}Q', *sorted(f))
+    taken.sort()
+    if any(x[1] > y[0] for x, y in zip(taken, taken[1:])): return None
+    return sha(bytes(b))
+
+
 def check_nlu(data, ref):
     """None if the phrase index equals the reference build's but for its build time (rule 10), else why not."""
     try: raw = lzfse_decode(data, whole=True)
@@ -2328,6 +2425,24 @@ def check_nlu(data, ref):
     if nlu_time_offset(raw) != ref['time']: return 'no build time where the reference build has it'
     if nlu_masked(raw, ref['time']) != ref['masked']: return 'differs beyond the build time'
     return None
+
+
+def nlu_renamed(ours, theirs, read):
+    """The phrase indexes whose version id is another one, all else the same (rule 10): their paths, and the paths of the two
+    .version files of each. theirs: path -> file; read: path -> bytes."""
+    ok, versions = set(), set()
+    for rel, e in ours.items():
+        n = e.get('nlu') or {}; d = rel[:-len('nlu.lzfse')]
+        if 'id' not in n or rel not in theirs: continue
+        try: raw = lzfse_decode(read(rel), whole=True)
+        except (LZFSEError, IndexError, struct.error): continue
+        at = nlu_id_offset(raw); v = nlu_version(theirs, rel, raw)
+        if v is None or at != n['id_at'] or len(raw) != n['size'] or nlu_time_offset(raw) != n['time'] or v == n['id']: continue
+        mine = [x for x in ours if x.startswith(d) and x.endswith('.version')]
+        if mine != [f'{d}{n["id"]}.version'] or sha(read(f'{d}{v}.version')) != ours[mine[0]].get('sha256'): continue
+        if nlu_masked(raw[:at] + bytes(32) + raw[at+32:], n['time']) != n['masked_id']: continue
+        ok.add(rel); versions |= {mine[0], f'{d}{v}.version'}
+    return ok, versions
 
 
 def _no_dup_keys(pairs):
@@ -2618,6 +2733,425 @@ def car_manifest(data, images=None):
     return out
 
 
+DRAWN = re.compile(r'\.(svg|pdf)$', re.I)              # rule 21: the drawings actool turns into bitmaps
+
+
+def drawn_rendition(parts):
+    """A bitmap actool drew from an SVG or PDF, or a packed atlas of small pictures."""
+    return bool(parts) and parts[3][:4] == b'MLEC' and bool(DRAWN.search(parts[1]) or PACKED_ATLAS.match(parts[1]))
+
+
+def redrawn_pictures(data, again):
+    """Rule 21: {key hex: [sha256 of the whole rendition]} of the pictures that the catalogs in `again`, each the catalog
+    `data` drawn once more, hold in another form. A catalog that differs from `data` in anything else is not a redrawing
+    of it and gives nothing."""
+    def tables(bom):
+        return {n: ({k: v for k, v in bom.tree(n)} if bom.is_tree(n) else bom.block(bom.vars[n]))
+                for n in bom.vars if n not in ('RENDITIONS', 'FACETKEYS')}
+    bom = BOM(data); ours = dict(bom.tree('RENDITIONS')); rest = tables(bom); names = {k for k, _ in bom.tree('FACETKEYS')}; out = {}
+    for b in again:
+        try:
+            other = BOM(b)
+            theirs = dict(other.tree('RENDITIONS'))
+            if set(theirs) != set(ours) or tables(other) != rest or {k for k, _ in other.tree('FACETKEYS')} != names: continue
+        except (ValueError, KeyError, struct.error, IndexError): continue
+        found = {}
+        for k, v in theirs.items():
+            if v == ours[k]: continue
+            x, y = csi_parts(v), csi_parts(ours[k])
+            if x and y and RENDERED_ICON.match(x[1]) and RENDERED_ICON.match(y[1]): continue      # rule 6 is about these
+            if not drawn_rendition(x) or not drawn_rendition(y) or (x[0], x[1]) != (y[0], y[1]): break
+            found[k.hex()] = sha(v)
+        else:
+            for k, h in found.items():
+                if h not in out.setdefault(k, []): out[k].append(h)
+    return out
+
+
+PICTURE_SHARE = 0.005                                  # rule 22: visible pixels that may differ
+PICTURE_LEVEL = 1                                      # ... by more than this, of 255, in a channel
+PICTURE_NEAR = 4                                       # ... this near to an outline of the drawing, in pixels
+MAX_SEGMENTS = 400000
+
+# The outlines a drawing draws: [(points in pixels of the bitmap, width of the stroke in pixels, 0 for a fill)]. What is not
+# read here (text, style sheets, pictures inside) gives no outline, so a change there is a difference.
+
+_NUM = re.compile(r'[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?')
+
+
+def _mul(a, b):
+    return (a[0]*b[0] + a[2]*b[1], a[1]*b[0] + a[3]*b[1], a[0]*b[2] + a[2]*b[3], a[1]*b[2] + a[3]*b[3],
+            a[0]*b[4] + a[2]*b[5] + a[4], a[1]*b[4] + a[3]*b[5] + a[5])
+
+
+def _apply(m, p): return (m[0]*p[0] + m[2]*p[1] + m[4], m[1]*p[0] + m[3]*p[1] + m[5])
+
+
+def _svg_transform(s):
+    m = (1, 0, 0, 1, 0, 0)
+    for n, a in re.findall(r'(\w+)\s*\(([^)]*)\)', s or ''):
+        v = [float(x) for x in _NUM.findall(a)]
+        if n == 'matrix' and len(v) == 6: t = tuple(v)
+        elif n == 'translate': t = (1, 0, 0, 1, v[0], v[1] if len(v) > 1 else 0)
+        elif n == 'scale': t = (v[0], 0, 0, v[1] if len(v) > 1 else v[0], 0, 0)
+        elif n == 'rotate':
+            c, z = math.cos(math.radians(v[0])), math.sin(math.radians(v[0])); t = (c, z, -z, c, 0, 0)
+            if len(v) > 2: t = _mul(_mul((1, 0, 0, 1, v[1], v[2]), t), (1, 0, 0, 1, -v[1], -v[2]))
+        elif n == 'skewX': t = (1, 0, math.tan(math.radians(v[0])), 1, 0, 0)
+        elif n == 'skewY': t = (1, math.tan(math.radians(v[0])), 0, 1, 0, 0)
+        else: raise ValueError(f'transform {n}')
+        m = _mul(m, t)
+    return m
+
+
+def _cubic(p, a, b, c, n=24):
+    return [tuple((1-t)**3*p[i] + 3*(1-t)**2*t*a[i] + 3*(1-t)*t*t*b[i] + t**3*c[i] for i in (0, 1)) for t in (k/n for k in range(1, n+1))]
+
+
+def _arc(p, rx, ry, phi, large, sweep, q, n=48):
+    if not rx or not ry or p == q: return [q]
+    rx, ry = abs(rx), abs(ry); c, s = math.cos(math.radians(phi)), math.sin(math.radians(phi)); dx, dy = (p[0]-q[0])/2, (p[1]-q[1])/2
+    x, y = c*dx + s*dy, -s*dx + c*dy; k = x*x/rx/rx + y*y/ry/ry
+    if k > 1: rx *= math.sqrt(k); ry *= math.sqrt(k)
+    d = rx*rx*y*y + ry*ry*x*x; k = math.sqrt(max(0, (rx*rx*ry*ry - d)/d))*(-1 if large == sweep else 1); cx, cy = k*rx*y/ry, -k*ry*x/rx
+    a = math.atan2((y-cy)/ry, (x-cx)/rx); b = math.atan2((-y-cy)/ry, (-x-cx)/rx) - a
+    if sweep and b < 0: b += 2*math.pi
+    if not sweep and b > 0: b -= 2*math.pi
+    ox, oy = c*cx - s*cy + (p[0]+q[0])/2, s*cx + c*cy + (p[1]+q[1])/2
+    return [(ox + c*rx*math.cos(a+b*i/n) - s*ry*math.sin(a+b*i/n), oy + s*rx*math.cos(a+b*i/n) + c*ry*math.sin(a+b*i/n)) for i in range(1, n+1)]
+
+
+def _svg_path(d):
+    """The points of every subpath of an SVG path, each closed, as a fill closes it."""
+    i, out, cur, start, sub, cmd, prev, ctl = 0, [], (0, 0), (0, 0), [], None, None, None
+    ws = re.compile(r'[\s,]*')
+    def num():
+        nonlocal i
+        i = ws.match(d, i).end(); m = _NUM.match(d, i)
+        if not m: raise ValueError('path data')
+        i = m.end(); return float(m.group())
+    def flag():
+        nonlocal i
+        i = ws.match(d, i).end(); c = d[i:i+1]; i += 1
+        if c not in ('0', '1'): raise ValueError('path data')
+        return c == '1'
+    while True:
+        i = ws.match(d, i).end()
+        if i >= len(d): break
+        if d[i].isalpha(): cmd = d[i]; i += 1
+        elif cmd is None or cmd in 'zZ': raise ValueError('path data')
+        o = cur if cmd.islower() else (0, 0); C = cmd.upper(); c2 = None
+        def pt(): x = num(); return x + o[0], num() + o[1]
+        if C == 'Z':
+            if sub: out.append(sub + [start])
+            cur = start; sub = []; prev = C; continue
+        if C == 'M':
+            if len(sub) > 1: out.append(sub + [start])
+            cur = start = pt(); sub = [cur]; cmd = 'l' if cmd == 'm' else 'L'; prev = 'M'; continue
+        if not sub: sub = [cur]
+        if C == 'L': q = pt(); sub.append(q)
+        elif C == 'H': q = (num() + o[0], cur[1]); sub.append(q)
+        elif C == 'V': q = (cur[0], num() + o[1]); sub.append(q)
+        elif C in 'CS':
+            a = pt() if C == 'C' else ((2*cur[0]-ctl[0], 2*cur[1]-ctl[1]) if prev in ('C', 'S') else cur)
+            c2 = pt(); q = pt(); sub += _cubic(cur, a, c2, q)
+        elif C in 'QT':
+            c2 = pt() if C == 'Q' else ((2*cur[0]-ctl[0], 2*cur[1]-ctl[1]) if prev in ('Q', 'T') else cur); q = pt()
+            sub += _cubic(cur, tuple(cur[k] + 2/3*(c2[k]-cur[k]) for k in (0, 1)), tuple(q[k] + 2/3*(c2[k]-q[k]) for k in (0, 1)), q)
+        elif C == 'A': rx, ry, phi = num(), num(), num(); large, sweep = flag(), flag(); q = pt(); sub += _arc(cur, rx, ry, phi, large, sweep, q)
+        else: raise ValueError(f'path command {cmd}')
+        cur = q; prev = C; ctl = c2
+    if len(sub) > 1: out.append(sub + [start])
+    return out
+
+
+def _add_outline(out, q, width, left):
+    left[0] -= len(q)
+    if left[0] < 0: raise ValueError('too many outlines')
+    out.append((q, width))
+
+
+def svg_outlines(data, w, h):
+    import xml.etree.ElementTree as ET
+    if b'<!ENTITY' in data: raise ValueError('XML entities')
+    try: root = ET.fromstring(data)
+    except ET.ParseError as ex: raise ValueError(f'XML: {ex}')
+    out = []; left = [MAX_SEGMENTS]; ids = {e.get('id'): e for e in root.iter() if e.get('id')}
+    def ln(s, ref=0):
+        m = _NUM.match((s or '0').strip())
+        return (float(m.group())*(ref/100 if s and s.strip().endswith('%') else 1)) if m else 0.0
+    vb = [float(x) for x in _NUM.findall(root.get('viewBox') or '')]
+    if len(vb) != 4: vb = [0, 0, ln(root.get('width')), ln(root.get('height'))]
+    if not vb[2] or not vb[3]: raise ValueError('no size')
+    s = min(w/vb[2], h/vb[3])
+    def style(e, k, inherited):
+        for part in (e.get('style') or '').split(';'):
+            a, _, b = part.partition(':')
+            if a.strip() == k: return b.strip()
+        return e.get(k) or inherited
+    def walk(e, m, stroke, width, depth):
+        if depth > 40: raise ValueError('nested too deep')
+        t = e.tag.split('}')[-1] if isinstance(e.tag, str) else ''
+        if t in ('style', 'text', 'image', 'foreignObject', 'animate', 'script'): return
+        left[0] -= 1
+        if left[0] < 0: raise ValueError('too many outlines')
+        m = _mul(m, _svg_transform(e.get('transform'))); stroke = style(e, 'stroke', stroke); width = style(e, 'stroke-width', width); paths = []
+        def g(k, ref=0): return ln(e.get(k), ref)
+        if t == 'path': paths = _svg_path(e.get('d') or '')
+        elif t == 'rect':
+            x, y, ww, hh = g('x', vb[2]), g('y', vb[3]), g('width', vb[2]), g('height', vb[3]); rx, ry = e.get('rx'), e.get('ry')
+            rx, ry = min(ln(rx if rx is not None else ry), ww/2), min(ln(ry if ry is not None else rx), hh/2)
+            p = [(x+ww-rx, y)] + _arc((x+ww-rx, y), rx, ry, 0, 0, 1, (x+ww, y+ry)) + [(x+ww, y+hh-ry)] + _arc((x+ww, y+hh-ry), rx, ry, 0, 0, 1, (x+ww-rx, y+hh)) \
+                + [(x+rx, y+hh)] + _arc((x+rx, y+hh), rx, ry, 0, 0, 1, (x, y+hh-ry)) + [(x, y+ry)] + _arc((x, y+ry), rx, ry, 0, 0, 1, (x+rx, y))
+            paths = [p + p[:1]]
+        elif t in ('circle', 'ellipse'):
+            cx, cy = g('cx', vb[2]), g('cy', vb[3]); rx, ry = (g('r'), g('r')) if t == 'circle' else (g('rx'), g('ry'))
+            paths = [[(cx + rx*math.cos(k*math.pi/64), cy + ry*math.sin(k*math.pi/64)) for k in range(129)]]
+        elif t == 'line': paths = [[(g('x1'), g('y1')), (g('x2'), g('y2'))]]
+        elif t in ('polyline', 'polygon'):
+            v = [float(x) for x in _NUM.findall(e.get('points') or '')]; q = list(zip(v[::2], v[1::2])); paths = [q + q[:1]]
+        elif t == 'use':
+            r = ids.get((e.get('href') or e.get('{http://www.w3.org/1999/xlink}href') or '#')[1:])
+            if r is not None and r is not e: walk(r, _mul(m, (1, 0, 0, 1, g('x'), g('y'))), stroke, width, depth + 1)
+        k = math.sqrt(abs(m[0]*m[3] - m[1]*m[2]))
+        for q in paths:
+            q = [_apply(m, p) for p in q]; _add_outline(out, q, 0, left)
+            if stroke and stroke != 'none': _add_outline(out, q, ln(width or '1')*k, left)
+        if t != 'use':
+            for c in e: walk(c, m, stroke, width, depth + 1)
+    walk(root, (s, 0, 0, s, (w - s*vb[2])/2 - s*vb[0], (h - s*vb[3])/2 - s*vb[1]), None, None, 0)
+    return out
+
+
+_PDF_TOKEN = re.compile(rb'\((?:\\.|[^()\\])*\)|<<|>>|<[0-9A-Fa-f\s]*>|[\[\]]|/[^\s/<>\[\]()]*|[^\s/<>\[\]()]+')
+
+
+def pdf_outlines(data, w, h):
+    def nums(b, k):
+        m = re.search(rb'/' + k + rb'\s*\[([^\]]*)\]', b); return tuple(float(t) for t in m.group(1).split()) if m else None
+    obs = pdf_objects(data)
+    for d, raw in list(obs.values()):                                             # objects inside object streams
+        if raw is None or b'/ObjStm' not in d: continue
+        t = pdf_stream(d, raw); n, first = (int(re.search(rb'/' + k + rb'\s+(\d+)', d).group(1)) for k in (b'N', b'First'))
+        v = [int(x) for x in t[:first].split()][:2*n]
+        for j in range(len(v)//2): obs.setdefault(v[2*j], (t[first + v[2*j+1]:first + v[2*j+3] if 2*j + 3 < len(v) else len(t)], None))
+    pages = [d for d, _ in obs.values() if re.search(rb'/Type\s*/Page\b(?!s)', d)]
+    if len(pages) != 1: raise ValueError(f'{len(pages)} pages')
+    page = pages[0]; box = nums(page, b'CropBox') or nums(page, b'MediaBox') or next((nums(d, b'MediaBox') for d, _ in obs.values() if nums(d, b'MediaBox')), None)
+    if not box or len(box) != 4 or box[2] <= box[0] or box[3] <= box[1]: raise ValueError('no page size')
+    s = min(w/(box[2]-box[0]), h/(box[3]-box[1])); out = []; left = [MAX_SEGMENTS]
+    def sub(b, k):                                                               # the dictionary /k in b, inline or by reference
+        m = re.search(rb'/' + k + rb'\s+(\d+)\s+0\s+R', b)
+        if m: return obs[int(m.group(1))][0]
+        m = re.search(rb'/' + k + rb'\s*<<', b)
+        if not m: return b''
+        p = q = m.end(); deep = 1
+        while deep and q < len(b) - 1:
+            two = b[q:q+2]
+            if two == b'<<': deep += 1; q += 2
+            elif two == b'>>': deep -= 1; q += 2
+            else: q += 1
+        return b[p:q-2]
+    def run(code, res, m, depth):
+        if depth > 12: raise ValueError('nested too deep')
+        args, pts, paths, width, stack, cur = [], [], [], 1.0, [], (0, 0); forms, states = sub(res, b'XObject'), sub(res, b'ExtGState')
+        def form(n):
+            d, raw = obs[n]
+            if b'/Form' in d: run(pdf_stream(d, raw), sub(d, b'Resources') or res, _mul(m, nums(d, b'Matrix') or (1, 0, 0, 1, 0, 0)), depth + 1)
+        for t in _PDF_TOKEN.findall(code):
+            left[0] -= 1
+            if left[0] < 0: raise ValueError('too many outlines')
+            try: args.append(float(t)); continue
+            except ValueError: pass
+            if t[:1] in b'/([]<>': args.append(t); continue
+            a = [x for x in args if isinstance(x, float)]
+            if t == b'q': stack.append((m, width))
+            elif t == b'Q': m, width = stack.pop() if stack else (m, width)
+            elif t == b'cm': m = _mul(m, tuple(a[-6:]))
+            elif t == b'w': width = a[-1]
+            elif t == b'm':
+                if len(pts) > 1: paths.append(pts)
+                cur = tuple(a[-2:]); pts = [cur]
+            elif t == b'l': cur = tuple(a[-2:]); pts.append(cur)
+            elif t in (b'c', b'v', b'y'):
+                p = a[-6:] if t == b'c' else list(cur) + a[-4:] if t == b'v' else a[-4:] + a[-2:]
+                pts += _cubic(cur, p[0:2], p[2:4], p[4:6]); cur = tuple(p[4:6])
+            elif t == b'h':
+                if pts: pts.append(pts[0]); cur = pts[0]
+            elif t == b're': x, y, ww, hh = a[-4:]; paths.append([(x, y), (x+ww, y), (x+ww, y+hh), (x, y+hh), (x, y)])
+            elif t in (b'S', b's', b'f', b'F', b'f*', b'B', b'B*', b'b', b'b*', b'n'):
+                if len(pts) > 1: paths.append(pts)
+                k = abs(m[0]*m[3] - m[1]*m[2])**.5
+                for p in paths:
+                    q = [_apply(m, x) for x in p + p[:1]]; _add_outline(out, q, 0, left)
+                    if t in (b'S', b's', b'B', b'B*', b'b', b'b*'): _add_outline(out, q, width*k, left)
+                paths, pts = [], []
+            elif t == b'Do':
+                f = re.search(re.escape(args[-1]) + rb'\s+(\d+)\s+0\s+R', forms)
+                if f: form(int(f.group(1)))
+            elif t == b'gs':
+                g = sub(states, re.escape(args[-1][1:])); f = re.search(rb'/G\s+(\d+)\s+0\s+R', g) or re.search(rb'/G\s+(\d+)\s+0\s+R', sub(g, b'SMask'))
+                if f: form(int(f.group(1)))
+            args = []
+    c = re.search(rb'/Contents\s*(?:\[([^\]]*)\]|(\d+)\s+0\s+R)', page)
+    if not c: raise ValueError('no page contents')
+    ids = [int(x) for x in re.findall(rb'(\d+)\s+0\s+R', c.group(1))] if c.group(1) is not None else [int(c.group(2))]
+    run(b'\n'.join(pdf_stream(*obs[i]) for i in ids), sub(page, b'Resources') or page, (s, 0, 0, -s, -box[0]*s, h + box[1]*s), 0)
+    return out
+
+
+def sliver_problem(changed, outlines, w, h, scale):
+    """Rule 22: why the changed pixels (a set of (x, y)) are not a thin sliver along the outlines, or None."""
+    cells, size, memo, square = {}, 32, {}, {}
+    for q, width in outlines:
+        half = width / 2; r = half + PICTURE_NEAR + 1
+        for (x0, y0), (x1, y1) in zip(q, q[1:]):
+            ends = [max(0, min(x0, x1) - r), min(w, max(x0, x1) + r), max(0, min(y0, y1) - r), min(h, max(y0, y1) + r)]
+            if not all(map(math.isfinite, ends)): return 'the drawing has no usable outlines'
+            for cy in range(int(ends[2]) // size, int(ends[3]) // size + 1):
+                for cx in range(int(ends[0]) // size, int(ends[1]) // size + 1): cells.setdefault((cx, cy), []).append((x0, y0, x1 - x0, y1 - y0, half))
+    def away(x, y):                                                              # from the nearest outline, a stroke's own edge included
+        if (x, y) in memo: return memo[x, y]
+        best = math.inf; px, py = x + .5, y + .5
+        for x0, y0, dx, dy, half in cells.get((x // size, y // size), ()):
+            n = dx*dx + dy*dy; t = max(0, min(1, ((px-x0)*dx + (py-y0)*dy)/n)) if n else 0
+            best = min(best, abs(math.hypot(px - x0 - t*dx, py - y0 - t*dy) - half))
+        memo[x, y] = best; return best
+    def whole(x, y):                                                             # a 10 x 10 square, all of it near outlines
+        if (x, y) not in square:
+            square[x, y] = 0 <= x <= w - 10 and 0 <= y <= h - 10 and all(away(x + i, y + j) <= PICTURE_NEAR for j in range(10) for i in range(10))
+        return square[x, y]
+    if any(away(x, y) > PICTURE_NEAR for x, y in changed): return f'a change farther than {PICTURE_NEAR} pixels from any line of the drawing (rule 22)'
+    run = {}
+    for x, y in sorted(changed, key=lambda p: (p[1], p[0])): run[x, y] = 1 + min(run.get((x-1, y), 0), run.get((x, y-1), 0), run.get((x-1, y-1), 0))
+    thick = max(run.values(), default=0)
+    if thick <= 1: return None
+    if scale < 2 or thick > 4: return f'a change {thick} pixels thick (rule 22)'
+    if len(changed) < 10 * thick * thick: return f'a change {thick} pixels thick and only {len(changed)} large, not a sliver along a line (rule 22)'
+    limit = 0.05 * len(changed); n = 0
+    for x, y in changed:
+        if away(x, y) > 1 and any(whole(x - i, y - j) for j in range(10) for i in range(10)):
+            n += 1
+            if n > limit: return 'a change where the lines of the drawing crowd (rule 22)'
+    return None
+
+
+def small_difference(v, ours, drawings):
+    """Rule 22 for one picture actool drew from an SVG or PDF; drawings: [(path, bytes)] of the source files with its name.
+    Returns (None, (pixels that differ, visible pixels)) or (reason, None)."""
+    x, y = csi_parts(v), csi_parts(ours)
+    if not x or not y or x[:3] != y[:3]: return 'header differs', None
+    if not DRAWN.search(x[1]) or x[3][:4] != b'MLEC' or y[3][:4] != b'MLEC': return 'no picture drawn from an SVG or PDF', None
+    w, h = struct.unpack('<II', v[12:20]); scale = struct.unpack('<I', v[20:24])[0] / 100
+    try: a, b = rendition_pixels(x[3], w, h), rendition_pixels(y[3], w, h)
+    except (ImageRuleError, LZFSEError, ValueError, KeyError, IndexError, struct.error, zlib.error) as ex: return f'{ex}', None
+    n, code = {b'BGRA': (4, 'B'), b' 8AG': (2, 'B'), b'WBGR': (4, 'e')}.get(v[24:28], (0, 'B'))     # alpha is the last channel
+    size = struct.calcsize(code) * n
+    if not n or not w * h or not len(a) == len(b) == size * w * h: return 'pixel format not supported by rule 22', None
+    level = PICTURE_LEVEL if code == 'B' else PICTURE_LEVEL / 255                   # half floats: 1.0 is 255
+    row = size * w; bad = set(); seen = 0; unpack = struct.Struct(f'<{n * w}{code}').unpack
+    for i in range(0, len(a), row):
+        same = a[i:i + row] == b[i:i + row]
+        p = unpack(a[i:i + row]); q = p if same else unpack(b[i:i + row])
+        seen += w - sum(not (c or d) for c, d in zip(p[n - 1::n], q[n - 1::n])) if not same else w - p[n - 1::n].count(0)
+        if not same:
+            far = [not abs(c - d) <= level for c, d in zip(p, q)]                      # not a number: differs
+            if True in far: bad.update((k // n, i // row) for k, f in enumerate(far) if f)
+    if len(bad) > PICTURE_SHARE * seen:
+        return f'{len(bad)} of {seen} visible pixels ({100 * len(bad) / max(seen, 1):.2f}%, rule 22 allows {100 * PICTURE_SHARE:g}%)', None
+    if not bad: return None, (0, seen)
+    if not drawings: return f'rule 22 needs --source-root (the build tree with {x[1]})', None
+    why = None
+    for path, data in drawings:
+        try: r = sliver_problem(bad, (svg_outlines if x[1].lower().endswith('.svg') else pdf_outlines)(data, w, h), w, h, scale)
+        except (ValueError, KeyError, IndexError, TypeError, AttributeError, OverflowError, RecursionError, ZeroDivisionError, ImageRuleError, zlib.error) as ex:
+            r = f'the drawing cannot be read ({type(ex).__name__}, rule 22)'
+        if r is None: return None, (len(bad), seen)
+        why = why or r
+    return why, None
+
+
+def drawings_named(name):
+    """Rule 22: [(path, bytes)] of the files with this name in the asset catalogs of the build tree (--source-root), each content once."""
+    root = IMAGE_CTX['source_root']
+    if not root: return []
+    if IMAGE_CTX.get('drawings', (None,))[0] != root:
+        idx = {}
+        for dp, dns, fns in os.walk(root):
+            dns[:] = sorted(d for d in dns if d != '.git')
+            if '.xcassets' in dp:
+                for f in fns:
+                    if DRAWN.search(f): idx.setdefault(f, []).append(os.path.join(dp, f))
+        IMAGE_CTX['drawings'] = (root, idx)
+    out = {}
+    for p in IMAGE_CTX['drawings'][1].get(name, []):
+        with open(p, 'rb') as f: b = f.read()
+        out.setdefault(sha(b), (os.path.relpath(p, root), b))
+    return list(out.values())
+
+
+def kept_pictures(data, names):
+    """Rule 22 in a manifest: {key hex: the whole rendition and its drawings} of the pictures with these names."""
+    out = {}
+    for k, v in BOM(data).tree('RENDITIONS'):
+        x = csi_parts(v)
+        if not (x and x[1] in names and DRAWN.search(x[1]) and x[3][:4] == b'MLEC'): continue
+        d = drawings_named(x[1])
+        if not d: die(f'--picture {x[1]}: no such drawing in an asset catalog under --source-root')
+        out[k.hex()] = dict(picture=base64.b64encode(v).decode(), drawings=[[p, base64.b64encode(b).decode()] for p, b in d])
+    return out
+
+
+def redrawn_catalogs(folders):
+    """The bytes of every .car file under the folders (--redrawn), each content once."""
+    out = {}
+    for d in folders or []:
+        if not os.path.isdir(d): die(f'--redrawn {d}: no such folder')
+        n = 0
+        for dd, _, names in sorted(os.walk(d)):
+            for f in sorted(names):
+                if f.endswith('.car'):
+                    with open(os.path.join(dd, f), 'rb') as fh: b = fh.read()
+                    out[sha(b)] = b; n += 1
+        if not n: die(f'--redrawn {d}: no .car file in it')
+    return list(out.values())
+
+
+def cmd_redraw(a):
+    """Runs the actool commands of a build log again, each into a folder of its own, for rule 21."""
+    cmds = []
+    with open(a.log, errors='replace') as f:
+        for line in f:
+            if '/actool ' not in line or ' --compile ' not in line: continue
+            try: w = shlex.split(line.strip())
+            except ValueError: continue
+            while w and re.match(r'[A-Za-z_][A-Za-z0-9_]*=', w[0]): w.pop(0)
+            if not w or not w[0].endswith('/usr/bin/actool'): continue
+            args, i = [], 1
+            while i < len(w):
+                if w[i] in ('--compile', '--export-dependency-info', '--output-partial-info-plist', '--generate-swift-asset-symbols',
+                            '--generate-objc-asset-symbols', '--generate-asset-symbol-index'): i += 2; continue
+                args.append(w[i]); i += 1
+            missing = [x for x in args if x.endswith('.xcassets') and not os.path.isdir(x)]
+            if missing: die(f'{missing[0]}: no such catalog (run this in the build tree, right after the build)')
+            c = [w[0]] + args
+            if c not in cmds: cmds.append(c)
+    if not cmds: die(f'{a.log}: no actool command in it (it needs the full xcodebuild output, without -quiet)')
+    if os.path.exists(a.out): die(f'{a.out}: exists already')
+    def one(job):
+        n, t = job; d = os.path.join(a.out, f'{t + 1}', f'{n + 1}'); os.makedirs(d); c = cmds[n]
+        env = dict(os.environ, DEVELOPER_DIR=c[0][:-len('/usr/bin/actool')])
+        got = subprocess.run(c + ['--compile', d, '--output-partial-info-plist', os.path.join(d, 'partial.plist')], env=env,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode
+        return n, got == 0
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max(1, a.jobs)) as ex: done = list(ex.map(one, [(n, t) for t in range(a.times) for n in range(len(cmds))]))
+    bad = sorted({n + 1 for n, ok in done if not ok})
+    cars = sum(f.endswith('.car') for _, _, fs in os.walk(a.out) for f in fs)
+    print(f'{a.out}: {len(cmds)} actool command(s), each run {a.times} times: {cars} catalogs' + (f'; FAILED: command {", ".join(map(str, bad))}' if bad else ''))
+    return 1 if bad or not cars else 0
+
+
 def check_car(rel, data, ref, strict, notes, failures, stats):
     """Rule 6: every rendition, name and key of the catalog must equal the reference build's; icons actool renders at build
     time may differ by their random file name and, within ICON_TOLERANCE, in pixels."""
@@ -2645,22 +3179,34 @@ def check_car(rel, data, ref, strict, notes, failures, stats):
         if ident in icon_ids: icon_ids[ident].add(car_key_attr(key, fmt, ATTR_PART))
     if set(theirs) != set(ours):
         bad.append(f'{len(set(theirs) - set(ours))} rendition(s) only in the App Store copy, {len(set(ours) - set(theirs))} only in ours')
-    decoded = {}; imgs_ok = []; atl = []
+    decoded = {}; imgs_ok = []; atl = []; again = []; small = []
     for kh in sorted(set(theirs) & set(ours)):
         v, e = theirs[kh], ours[kh]
         stats['renditions'] += 1
         if sha(v) == e['sha256']: stats['identical'] += 1; continue
         parts = csi_parts(v)
-        img = ref.get('images', {}).get(kh)
-        if img is None and parts and parts[1].lower().endswith('.pdf') and rel in REF_CARS:
-            if REF_CARS.get('_tree', (None,))[0] != rel: REF_CARS['_tree'] = (rel, dict(BOM(REF_CARS[rel]).tree('RENDITIONS')))
-            ov = REF_CARS['_tree'][1].get(bytes.fromhex(kh))
-            if ov is not None and csi_parts(ov) and csi_parts(ov)[3][:4] == b'MLEC': img = _rim_entry(ov, colours=True)
+        if not strict and sha(v) in ref.get('redrawn', {}).get(kh, ()):      # rule 21
+            again.append(parts[1] if parts else kh[:16]); stats['redrawn'] = stats.get('redrawn', 0) + 1; continue
+        img = ref.get('images', {}).get(kh); ov = None
+        if parts and DRAWN.search(parts[1]) and 'icon' not in e:
+            if rel in REF_CARS:
+                if REF_CARS.get('_tree', (None,))[0] != rel: REF_CARS['_tree'] = (rel, dict(BOM(REF_CARS[rel]).tree('RENDITIONS')))
+                ov = REF_CARS['_tree'][1].get(bytes.fromhex(kh))
+            elif kh in ref.get('pictures', {}): ov = base64.b64decode(ref['pictures'][kh]['picture'])
+            if ov is not None and sha(ov) != e['sha256']: ov = None                   # not the picture of the reference build
+            if img is None and parts[1].lower().endswith('.pdf') and rel in REF_CARS and ov is not None and csi_parts(ov) and csi_parts(ov)[3][:4] == b'MLEC':
+                img = _rim_entry(ov, colours=True)
         if img and parts:                              # rules 13-15: images actool derives from PDFs
             why = check_image(v, img)
             if why is None and not strict:
                 stats['images'] += 1; stats['image_rules'].add(img['rule']); imgs_ok.append(f'{parts[1]} (rule {img["rule"]}{IMAGE_CTX.get("detail", "") if img["rule"] == 15 else ""})'); continue
-            bad.append(f'rendition {parts[1]} differs' + (f': {why}' if why else ' (--strict)')); continue
+            if strict or img['rule'] != 15 or ov is None:
+                bad.append(f'rendition {parts[1]} differs' + (f': {why}' if why else ' (--strict)')); continue
+        if ov is not None and not strict:                                    # rule 22, when nothing above explains it
+            kept = ref.get('pictures', {}).get(kh)
+            why, n = small_difference(v, ov, [(p, base64.b64decode(b)) for p, b in kept['drawings']] if kept else drawings_named(parts[1]))
+            if why: bad.append(f'rendition {parts[1]} differs: {why}'); continue
+            small.append(f'{parts[1]} ({n[0]} of {n[1]} pixels)'); stats['small'] = stats.get('small', 0) + 1; continue
         if 'atlas' in e:                               # rule 6 for the pictures of a packed atlas
             at = ref.get('atlases', {}).get(e['data'])
             if strict or not at or not parts or sha(parts[0] + parts[1].encode() + parts[2]) != e['atlas']:
@@ -2701,6 +3247,12 @@ def check_car(rel, data, ref, strict, notes, failures, stats):
         bad.append(f'asset name {name!r} points elsewhere')
     if imgs_ok and not bad:
         notes.append(f'{rel}: {len(imgs_ok)} image(s) derived from PDFs differ within rules 13-15: {", ".join(imgs_ok)}')
+    if again and not bad:
+        notes.append(f'{rel}: {len(again)} picture(s) byte for byte as in another drawing of the same source, not as in the first '
+                     f'(rule 21): {", ".join(sorted(set(again)))}')
+    if small and not bad:
+        notes.append(f'{rel}: {len(small)} picture(s) drawn from an SVG or PDF differ in thin slivers along their lines, '
+                     f'look at both copies (rule 22): {", ".join(small)}')
     if bad:
         failures.append(f'{rel}: {"; ".join(bad[:6])}{" ..." if len(bad) > 6 else ""}')
     elif tol or fp or atl:
@@ -3054,22 +3606,29 @@ def macho_platform(b):
         if off + 8 > len(b): break
         cmd, size = struct.unpack_from('<2I', b, off)
         if cmd == 0x32: return PLATFORMS.get(struct.unpack_from('<I', b, off + 8)[0], 'other')
-        if cmd in VERSION_MIN: return VERSION_MIN[cmd]
+        if cmd in VERSION_MIN:                             # the old command does not say simulator; no such device had an Intel chip
+            intel = struct.unpack_from('<I', b, 4)[0] & 0xffffff == 7
+            return VERSION_MIN[cmd] + ('-simulator' if intel and VERSION_MIN[cmd] in DEVICE else '')
         if size < 8: break
         off += size
     return None
 
 
 def code_kind(d):
-    """(kind, {arch: platform}) of a file of machine code, or None: kind is static, object, dylib, executable, wasm."""
+    """(kind, {arch: platform}) of a file of machine code, or None: kind is static, object, dylib, executable, wasm, dart. An
+    archive has the platforms of all its objects (more than one: 'arm64', 'arm64 (2)', ...); one that names none, as
+    rustc's lib.rmeta does, says nothing about the others. Platform None: no object names any."""
     if d[:8] == WASM_MAGIC: return 'wasm', {'wasm': 'wasm'}
+    if d[:4] == KERNEL_MAGIC: return 'dart', {'dart': 'dart'}
     sl = code_slices(d)
     if not sl: return None
     kind, plat = None, {}
     for arch, b in sl.items():
         if b[:8] == AR_MAGIC:
             kind = 'static'
-            plat[arch] = 'wasm' if arch == 'wasm' else next((macho_platform(m) for _, m in ar_members(b) if m[:4] in THIN_MAGIC), None)
+            if arch == 'wasm': plat[arch] = 'wasm'; continue
+            named = sorted({macho_platform(m) for _, m in ar_members(b) if m[:4] in THIN_MAGIC} - {None}) or [None]
+            for i, x in enumerate(named): plat[arch if not i else f'{arch} ({i + 1})'] = x
         else:
             ft = struct.unpack_from('<I', b, 12)[0]
             if ft == 10: return None                   # MH_DSYM: debug information only, no code
@@ -3773,10 +4332,31 @@ def under(path, dirs):
 RUSTLIB = re.compile(r'(^|[ /])rustlib/')                 # a Rust toolchain's library folder
 # a compiler's own runtime folder (clang's lib/clang/VERSION/lib/darwin, compiler-rt's libclang_rt.*): what of it goes
 # into a program is decided by the link (os_version_check for @available, builtins), not by the build's sources
+BY_SYMBOLS = 'symbols (no map)'
+RUNTIME_WHY = ('a compiler runtime archive; whether it is linked is not known: the output is stripped and there is no link map '
+               '(relink with -Wl,-map,FILE, or give the unstripped output)')
 COMPILER_RUNTIME = re.compile(r'/lib/clang/[^/]+/lib/[^/]+/|(^|/)libclang_rt\.[^/]*\.a$')
 # Xcode's Swift back-deployment archives, seen in a program by the sections they put there
 SWIFT_COMPAT_SECTIONS = {'__swift_hooks': 'libswiftCompatibility50.a', '__swift51_hooks': 'libswiftCompatibility51.a',
                          '__swift56_hooks': 'libswiftCompatibility56.a', '__s_async_hook': 'libswiftCompatibilityConcurrency.a'}
+# Dart's core libraries as Flutter downloads them, compiled to Dart's kernel format; the app's own Dart code is compiled
+# together with them into one file of machine code. A release build takes the "product" one.
+KERNEL_MAGIC = b'\x90\xab\xcd\xef'
+DART_CORE = re.compile(r'(?:^|/)flutter_patched_sdk(_product)?/platform_strong\.dill$')
+# compiled Dart code: the magic number of a snapshot, its length and kind, Dart's version hash, the features it was made with
+DART_CODE = re.compile(rb'\xf5\xf5\xdc\xdc.{16}([0-9a-f]{32})((?:product|release|debug) [\x20-\x7e]*)\0', re.S)
+
+
+def dart_modes(d):
+    """The modes of the compiled Dart code in this file: product (a release build) or release (Flutter's profile build)."""
+    return {m.group(2).split(b' ')[0].decode() for m in DART_CODE.finditer(d)} if b'\xf5\xf5\xdc\xdc' in d else set()
+
+
+def dart_core_of(it, modes):
+    """True if this surveyed file is the core library that compiled Dart code of one of these modes was made with."""
+    return it['kind'] == 'dart' and any((m == 'product') == bool(DART_CORE.search(x).group(1)) for m in modes for x in it['paths'])
+
+
 RUSTC_PATH = re.compile(rb'/rustc/([0-9a-f]{40})/')      # Rust code: its compiler's commit, in panic locations
 RUST_STD = re.compile(r'^(std|core|alloc|compiler_builtins)-[0-9a-f]{16}\.')
 SYSTEM_LIB = re.compile(r'^/(usr/lib|System/Library)/')     # loaded from iOS at run time, never inside the app
@@ -4187,7 +4767,7 @@ def survey(inputs, linkmaps=(), builds=(), for_mac=False, outputs=(), link_logs=
                 if os.path.islink(p) or not os.path.isfile(p) or os.path.realpath(p) in skip_files: continue
                 try:
                     with open(p, 'rb') as f: head = f.read(8)
-                    code = is_macho(head) or head == AR_MAGIC or head == WASM_MAGIC
+                    code = is_macho(head) or head == AR_MAGIC or head == WASM_MAGIC or (head[:4] == KERNEL_MAGIC and bool(DART_CORE.search(p)))
                     if not code and os.path.getsize(p) > SURVEY_B64_MAX: continue
                     data = open(p, 'rb').read()
                 except OSError as ex:
@@ -4199,7 +4779,8 @@ def survey(inputs, linkmaps=(), builds=(), for_mac=False, outputs=(), link_logs=
                 except (ValueError, struct.error, IndexError): k = None
                 if not k: continue
                 kind, plat = k
-                if kind != 'wasm' and 'wasm' not in plat.values() and not (set(plat.values()) & want): continue
+                if kind not in ('wasm', 'dart') and 'wasm' not in plat.values() and not (set(plat.values()) & want) \
+                        and not any(v is None and (for_mac or a.startswith('arm')) for a, v in plat.items()): continue
                 h = sha(data); rel = os.path.relpath(p, root); where.setdefault(h, p)
                 it = items.setdefault(h, dict(sha256=h, size=len(data), kind=kind, platforms=plat, paths=[],
                                               name=guess_name(rel), linked=False))
@@ -4219,13 +4800,20 @@ def survey(inputs, linkmaps=(), builds=(), for_mac=False, outputs=(), link_logs=
                     if '/rustlib/' in p:                 # the Rust standard library, as rustup downloads it
                         o = dict(o, package='https://github.com/rust-lang/rust (the Rust standard library, from rustup)',
                                  version=rv.group(1) if rv else None)
+                    if kind == 'dart':                   # beside Flutter's cache folder: the commit of the engine it belongs to
+                        try: eng = open(p.split('/artifacts/engine/')[0] + '/engine.stamp').read().strip()
+                        except (OSError, UnicodeDecodeError): eng = None
+                        o = dict(o or {}, package='https://github.com/flutter/flutter (Dart\'s core libraries, compiled, as Flutter downloads them)',
+                                 version=eng if re.fullmatch('[0-9a-f]{40}', eng or '') else None)
                     if o: it['origin'] = o
     overlap = {}
     if outputs:                                        # a library build: what of the inputs went into its output
         used = set(); outs = [(o, open(o, 'rb').read()) for o in outputs]
         for o, d in outs: used |= member_hashes(d)
+        dart_modes_out = {m for _, d in outs for m in dart_modes(d)}
         for it in items.values():
             if it['kind'] == 'wasm' and find_wasm(it, outs): it['linked'] = True
+            if dart_core_of(it, dart_modes_out): it['linked'] = True
         # a WASM output with a name section: an archive of WASM objects (an rlib for wasm32) went in exactly
         # where a function one of its members defines (not local) is named in the output; those members are named
         def is_wasm(d):                                    # a WASM module, or an archive of WASM objects (an rlib)
@@ -4419,10 +5007,10 @@ def survey(inputs, linkmaps=(), builds=(), for_mac=False, outputs=(), link_logs=
                 unknown.append(dict(path=p, sha256=h, why='linked, prebuilt, but not in the surveyed inputs '
                                     '(Bazel: add the output base\'s external/ folder to --inputs)'))
     if outputs:                                          # what the outputs' own symbols and sections show
-        out_syms, out_local, out_sects = set(), 0, set()
+        out_syms, out_local, out_sects, out_plats = set(), 0, set(), set()
         for o in outputs:
-            try: sl = code_slices(open(o, 'rb').read())
-            except (OSError, ValueError, struct.error, IndexError): continue
+            try: d = open(o, 'rb').read(); sl = code_slices(d); out_plats |= set((code_kind(d) or (None, {None: None}))[1].values())
+            except (OSError, ValueError, struct.error, IndexError): out_plats.add(None); continue
             for b in sl.values():                        # a program or library, or the objects of an archive
                 for _, m in (ar_members(b) if b[:8] == AR_MAGIC else [('', b)]):
                     if m[:4] not in THIN_MAGIC: continue
@@ -4436,6 +5024,9 @@ def survey(inputs, linkmaps=(), builds=(), for_mac=False, outputs=(), link_logs=
                 continue
             if all(TOOLCHAIN.search('/' + x) for x in it['paths']): continue   # Xcode's own (a copy of its toolchain)
             if maps or link_logs: continue               # the map (or Bazel's link actions) decided it
+            plats = set(real_platforms(it).values())     # the linker never mixes platforms, and every copy has the same symbols
+            if out_plats and None not in plats | out_plats and not plats & out_plats:
+                it['linked_by'] = 'not linked: code for another platform than the output'; continue
             try: d = open(where[h], 'rb').read()
             except (OSError, KeyError): continue
             names = set()
@@ -4444,14 +5035,12 @@ def survey(inputs, linkmaps=(), builds=(), for_mac=False, outputs=(), link_logs=
                     if m[:4] in THIN_MAGIC: names |= {n for n, ext in macho_symbols_sections(m)[0].items() if ext}
             hit = sorted(names & out_syms)
             if hit:
-                it['linked'] = True; it['linked_by'] = f'symbols (no map): {", ".join(hit[:8])}'
+                it['linked'] = True; it['linked_by'] = f'{BY_SYMBOLS}: {", ".join(hit[:8])}'
             elif out_local:                              # the output keeps its own symbols: none of the runtime's is there
                 it['linked_by'] = 'not linked: none of its symbols is in the output (no map)'
             else:                                        # stripped, no map: nothing can decide
                 it['linked_by'] = 'not known: the output is stripped and there is no link map'
-                unknown.append(dict(path=it['paths'][0], sha256=h, why='a compiler runtime archive; whether it is linked is not '
-                                    'known: the output is stripped and there is no link map (relink with -Wl,-map,FILE, or '
-                                    'give the unstripped output)'))
+                unknown.append(dict(path=it['paths'][0], sha256=h, why=RUNTIME_WHY))
     return dict(format=SURVEY, for_platforms=sorted(want), inputs=[os.path.basename(os.path.abspath(r)) for r in inputs],
                 link_maps=maps, linked_outputs=sorted(linked_outputs), outputs=len(outputs), xcode=sorted(from_xcode),
                 **({'sdk_stubs': sorted(sdk_stubs)} if sdk_stubs else {}), items=sorted(items.values(), key=lambda e: e['paths'][0]), unknown=unknown,
@@ -4650,6 +5239,23 @@ def uuid_masked(b):
     return bytes(out) if found else None
 
 
+def with_their_slots(ours, theirs):
+    """Our thin Mach-O with every reference to a GOT slot that has a twin (rule 3) pointed at the twin theirs uses there, or
+    None if there is none to change. Only slot numbers of references our own file has are rewritten, only to the other
+    slot binding the same symbol; the caller compares every byte of the result with theirs."""
+    if len(ours) != len(theirs): return None
+    try:
+        m, t = MachO(ours), MachO(theirs); dups = m.dup_slots(); out = bytearray(ours); n = 0
+        for o, pc, slot in (m._stub_pairs() + m.text_pairs()) if dups else []:
+            if slot in dups and t._got_slot(*struct.unpack_from('<2I', theirs, o), pc) == dups[slot]:
+                struct.pack_into('<2I', out, o, *m._set_slot(*struct.unpack_from('<2I', ours, o), pc, dups[slot])); n += 1
+        for o, vm, slot, bit in m.data_pairs():
+            if struct.unpack_from('<i', theirs, o)[0] == (dups[slot] - vm) | bit:
+                struct.pack_into('<i', out, o, (dups[slot] - vm) | bit); n += 1
+        return bytes(out) if n else None
+    except (struct.error, ValueError, IndexError): return None
+
+
 def unsigned_view(b):
     """A thin Mach-O without its code signature (rule 18), or None: the bytes up to where the signature starts, with the
     signature's size and the __LINKEDIT size that includes it zeroed. An unsigned file is first laid out as codesign does.
@@ -4711,8 +5317,12 @@ def compare_library(theirs, ours_files):
         same = any(o == theirs for o in ours_files)
         lines.append(f'WASM module: {"identical" if same else "differs"}')
         return ('MATCH' if same else 'DIFFERS'), lines, dict(kind='wasm', identical=same)
+    if theirs[:4] == KERNEL_MAGIC:
+        same = any(o == theirs for o in ours_files)
+        lines.append(f'compiled Dart library: {"identical" if same else "differs"}')
+        return ('MATCH' if same else 'DIFFERS'), lines, dict(kind='dart', identical=same)
     tsl = code_slices(theirs)
-    if not tsl: die('their file is not machine code (a static library, a Mach-O file or a WASM module)')
+    if not tsl: die('their file is not machine code (a static library, a Mach-O file, a WASM module or a compiled Dart library)')
     pools = {}
     for o in ours_files:
         for arch, b in code_slices(o).items(): pools.setdefault(arch, []).append(b)
@@ -4729,9 +5339,17 @@ def compare_library(theirs, ours_files):
                 if bare in views: allowed = ['code signature']
                 elif bare and uuid_masked(bare) and any(uuid_masked(v) == uuid_masked(bare) for v in views):
                     allowed = ['code signature', 'LC_UUID']
+                if not allowed:                        # rule 3: the other of two GOT slots that bind the same symbol
+                    for a, os_, sig in ((tb, mine, []), (bare, views, ['code signature'])):
+                        for x in filter(None, (with_their_slots(o, a) for o in os_)) if a else []:
+                            if x == a: allowed = ['GOT slots'] + sig
+                            elif uuid_masked(a) and uuid_masked(x) == uuid_masked(a): allowed = ['GOT slots'] + sig + ['LC_UUID']
+                            if allowed: break
+                        if allowed: break
             lines.append(f'[{arch}] ' + ('identical byte for byte' if same else 'DIFFERS' if not allowed else
                          'identical but for ' + ' and '.join(
                              {'LC_UUID': 'LC_UUID (the linker computes it from debug information that strip removed)',
+                              'GOT slots': 'the choice between two GOT slots that bind the same symbol (rule 3)',
                               'code signature': 'the code signature (rule 18: only its owner can make it)'}[x] for x in allowed)))
             details[arch] = dict(kind='mach-o', identical=same, allowed=allowed)
             bad += not (same or allowed); continue
@@ -4962,17 +5580,29 @@ def compared_text(pred):
             if d.get('renamed'): only.append('random object names (rule 17)')
         elif d.get('kind') == 'mach-o':
             if not d.get('identical') and not d.get('allowed'): parts.append(f'{arch}: the code differs')
-            only += [{'LC_UUID': 'LC_UUID', 'code signature': 'the code signature (rule 18)'}.get(x, str(x)) for x in d.get('allowed') or []]
+            only += [{'LC_UUID': 'LC_UUID', 'code signature': 'the code signature (rule 18)',
+                      'GOT slots': 'the choice between two equal GOT slots (rule 3)'}.get(x, str(x)) for x in d.get('allowed') or []]
         elif d.get('kind') == 'wasm' and not d.get('identical'): parts.append('the WASM module differs')
+        elif d.get('kind') == 'dart' and not d.get('identical'): parts.append('the compiled Dart library differs')
     if pred.get('result') == 'MATCH':
         only = list(dict.fromkeys(only))
         return 'MATCH' + (f' (differs only in {", ".join(only)})' if only else '')
     return 'DIFFERS' + (f' ({"; ".join(parts)})' if parts else '')
 
 
+CODE_FOR = [set()]         # the platforms of the app's file whose proofs are being read (empty: not known)
 COUNTED = [0]              # how many prebuilt files prebuilt_report counted as inside the app
 OURS_ONLY = []             # (path, why, sha256, origin) of each file accounted for only by OUR rebuild (not their file)
 PROVEN_DIFFERS = []        # missing entries that are "rebuilt, does not match" with a surveyed, compared, fully accounted proof
+
+
+def other_platform(it):
+    """True if a file in the survey of a proof can only be code for other platforms than the app's file: a survey without a map
+    took every library that may be inside, also those (one compiler runtime per platform, with the same symbols), and the
+    linker never mixes platforms. A file a map or a log names, WASM and a platform nobody knows: False."""
+    plats = set(real_platforms(it).values())
+    guess = not it.get('linked') or str(it.get('linked_by') or '').startswith(BY_SYMBOLS)
+    return bool(guess and CODE_FOR[0] and plats and not {None, 'wasm'} & (plats | CODE_FOR[0]) and not plats & CODE_FOR[0])
 
 
 def _nested(st, pool, path, depth, ours):
@@ -4982,12 +5612,14 @@ def _nested(st, pool, path, depth, ours):
     closed, missing = [], []
     for it in sub['items']:
         if not counts(it, sub): continue
+        if other_platform(it): continue
         inner = f'{it.get("name")}, inside {path}'
         st_, det_, c, m = resolve(it['sha256'], pool, inner, depth + 1, it.get('origin'), ours, shipped=subject_sha(st))
         closed += c; missing += m
         if st_ == 'rebuilt': REBUILT_INSIDE.append((path, os.path.dirname((it.get('paths') or [''])[0]), det_, it.get('name')))
     for u in sub['unknown']:
         if survey_lto_object(sub, u): continue            # wasm-ld's own LTO object of the link
+        if u.get('why') == RUNTIME_WHY and any(it['sha256'] == u.get('sha256') and other_platform(it) for it in sub['items']): continue
         missing.append((f'{u.get("path")}, inside {path}', u.get('why', 'unknown origin'), u.get('sha256'), None))
     return closed, missing
 
@@ -5214,7 +5846,10 @@ def prebuilt_report(man, own, trust=None):
     left = [it for it in pb['items'] if it.get('used_by') and id(it) not in skip]
     twins = [it for it in left if any(same_slices(a, it, man.get('files') or {}) or same_slices(it, a, man.get('files') or {}) for a in left)]
     if twins:                                          # the one with a proof stands for the others, or else the linked one
-        rank = {id(it): (resolve(it['sha256'], pool, it.get('name'), origin=it.get('origin'), ours=ours)[0] != 'rebuilt',
+        def state_of(it):
+            CODE_FOR[0] = set(real_platforms(it).values())
+            return resolve(it['sha256'], pool, it.get('name'), origin=it.get('origin'), ours=ours)[0]
+        rank = {id(it): (state_of(it) != 'rebuilt',
                          not it.get('linked')) for it in twins}
         for it in sorted(twins, key=lambda x: rank[id(x)], reverse=True):
             a = next((a for a in twins if id(a) not in skip and rank[id(a)] <= rank[id(it)] and same_slices(a, it, man.get('files') or {})), None)
@@ -5225,7 +5860,7 @@ def prebuilt_report(man, own, trust=None):
         if not it.get('used_by') or id(it) in skip: continue
         n += 1
         name = it.get('name') or it['sha256'][:12]
-        REBUILT_INSIDE.clear(); OURS_ONLY.clear()
+        REBUILT_INSIDE.clear(); OURS_ONLY.clear(); CODE_FOR[0] = set(real_platforms(it).values())
         state, detail, c, m = resolve(it['sha256'], pool, name, origin=it.get('origin'), ours=ours)
         differs += OURS_ONLY
         inside = {}
@@ -5274,6 +5909,13 @@ def prebuilt_report(man, own, trust=None):
                f'Rust toolchain too (rules_rust: Bazel\'s external/ folder; Cargo: RUSTUP_HOME)')
         missing.append((', '.join(rels[:3]) + (' ...' if len(rels) > 3 else ''), why, None, None)); n += 1
         lines.append(f'  {rels[0]}: {why}')
+    # the same net for Dart: compiled Dart code in the app, but not the core library it was compiled with
+    for mode, rels in sorted((pb.get('dart_in_app') or {}).items()):
+        if any(it.get('used_by') and dart_core_of(it, [mode]) for it in pb['items']): continue
+        why = ('compiled Dart code is inside, but the ready-made Dart core library it was compiled with is not in the survey: survey '
+               'Flutter\'s download folder too (--inputs FLUTTER/bin/cache/artifacts/engine/common)')
+        missing.append((', '.join(rels[:3]) + (' ...' if len(rels) > 3 else ''), why, None, None)); n += 1
+        lines.append(f'  {rels[0]}: {why}')
     if not n: lines.insert(0, '  none: everything linked was compiled in this build or comes with Xcode')
     for rel_ in pb.get('codeless') or []: lines.append(f'  {rel_}: no code inside (an empty stub): nothing linked into it')
     for rel_, out_ in (pb.get('paired') or []) if isinstance((pb.get('paired') or [None])[0], list) else []:
@@ -5307,7 +5949,8 @@ def counts(it, sv, platforms=None):
     if it.get('linked') or it.get('used_by'): return True
     if it['kind'] not in ('static', 'object'): return False
     if sv.get('link_maps') and not sv.get('_uncovered') or sv.get('outputs'): return False
-    return not platforms or bool(set((it.get('platforms') or {}).values()) & platforms)   # no platform known: count
+    mine = set((it.get('platforms') or {}).values())
+    return not platforms or None in mine or bool(mine & platforms)       # no platform known: count
 
 
 WASM_EMBED_MIN = 64     # a smaller module (an empty one, a fuzzer's corpus file) is found only as a whole file
@@ -5491,11 +6134,37 @@ def apple_own_file(path):
     except (OSError, ValueError, struct.error, IndexError, KeyError): return False
 
 
+XCFRAMEWORK_SLICE = re.compile(r'\.xcframework/(ios|macos|tvos|watchos|xros)-[a-z0-9_]+(?:-(simulator|maccatalyst))?/')
+
+
+def xcframework_platform(paths):
+    """The one platform that the .xcframework slice folders of all these paths name (xcodebuild writes the name from the
+    platform and picks a slice by it: ios-arm64_x86_64-simulator), or None if one path is elsewhere or they disagree."""
+    out = set()
+    for p in paths:
+        m = XCFRAMEWORK_SLICE.search(p)
+        if not m: return None
+        os_ = 'visionos' if m.group(1) == 'xros' else m.group(1)
+        out.add('maccatalyst' if m.group(2) == 'maccatalyst' else os_ + ('-simulator' if m.group(2) else ''))
+    return out.pop() if len(out) == 1 else None
+
+
+def real_platforms(it):
+    """{arch: platform} of a surveyed file, also where a survey of an older tool did not know it."""
+    out = dict(it.get('platforms') or {})
+    for arch, p in out.items():                        # it called an Intel simulator object 'ios'
+        if arch.startswith(('x86_64', 'i386')) and p in DEVICE: out[arch] = p + '-simulator'
+    named = xcframework_platform(it.get('paths') or [])   # objects without a platform (old, or bitcode): the slice's own name
+    if named and out and set(out.values()) == {None}: out = dict.fromkeys(out, named)
+    return out
+
+
 def mark_used(survey_, app, files):
     """Which surveyed prebuilt files the app holds: linked (link maps) or embedded (same __TEXT in an executable). Every
     executable of the app needs link evidence (a map or a Bazel link action that wrote it), or the survey counts every
     static library for the app's platforms, as if there were no maps."""
     s = json.loads(json.dumps(survey_))
+    for it in s['items']: it['platforms'] = real_platforms(it)
     texts, platforms, exes, uuids = {}, set(), [], {}
     for rel, e in files.items():
         if 'slices' not in e: continue
@@ -5531,13 +6200,16 @@ def mark_used(survey_, app, files):
             for b in code_slices(open(os.path.join(app, rel), 'rb').read()).values():
                 if b[:4] in THIN_MAGIC: loads |= {os.path.basename(x) for x in dylib_paths(b)}
         except (OSError, ValueError, struct.error): pass
-    rust = {}                                          # rustc commit -> app files with Rust code of it
+    rust, dart = {}, {}                                # rustc commit -> app files with Rust code of it; mode -> with Dart code
     for rel, e in files.items():
         if 'slices' not in e: continue
         try:
-            for m in set(RUSTC_PATH.findall(open(os.path.join(app, rel), 'rb').read())): rust.setdefault(m.decode(), []).append(rel)
+            data = open(os.path.join(app, rel), 'rb').read()
+            for m in set(RUSTC_PATH.findall(data)): rust.setdefault(m.decode(), []).append(rel)
+            for m in dart_modes(data): dart.setdefault(m, []).append(rel)
         except OSError: pass
     if rust: s['rustc_in_app'] = rust
+    if dart: s['dart_in_app'] = dart
     # where the app's file has an LC_UUID and one candidate of the same code has that UUID, a candidate whose
     # UUID differs (an SDK's twin build, e.g. Flutter's extension_safe) is not the file the app holds
     same_uuid = set()
@@ -5570,6 +6242,8 @@ def mark_used(survey_, app, files):
             # Rust code of this compiler is in the app: its standard library is inside, even where link-time optimisation
             # merged it into the library's own objects (then no link map or object shows it)
             used = [f'Rust code of its compiler is inside {rust[it["rustc"]][0]}']
+        if not used and dart_core_of(it, dart):
+            used = [f'compiled Dart code is inside {next(v[0] for m, v in sorted(dart.items()) if dart_core_of(it, [m]))}']
         if not used and counts(it, s, platforms):
             used = [f'maybe linked: no link evidence for {s["_uncovered"][0]}' if s.get('_uncovered') else 'maybe linked: no link maps']
         it['used_by'] = used
@@ -5647,7 +6321,7 @@ def cmd_manifest(a):
     man = build_manifest(a.app, source=a.source or '', entitlements=a.entitlements, team=a.team,
                          private_keys=a.private_plist_key, source_root=a.source_root,
                          image_fingerprint=a.image_fingerprint, build_settings=a.build_setting, prebuilt=a.prebuilt,
-                         recovered=a.recovered_input)
+                         recovered=a.recovered_input, redrawn=a.redrawn, pictures=a.picture)
     if 'prebuilt' in man: man['proofs'] = proofs_for(man['prebuilt'], a.proofs or [])
     with open(a.out, 'w') as f: json.dump(man, f, indent=None, separators=(',', ':'))
     files = man['files']
@@ -5657,11 +6331,13 @@ def cmd_manifest(a):
 
 
 def build_manifest(path, source='', entitlements=None, team=None, private_keys=None, source_root=None,
-                   image_fingerprint=None, keep_cars=False, build_settings=None, prebuilt=None, recovered=None):
+                   image_fingerprint=None, keep_cars=False, build_settings=None, prebuilt=None, recovered=None,
+                   redrawn=None, pictures=None):
     """The manifest (fingerprint) of a build: every file's hash, every code page's hash, entitlements, links."""
     a = argparse.Namespace(app=path, source=source, entitlements=entitlements, team=team,
                            private_plist_key=private_keys, source_root=source_root, image_fingerprint=image_fingerprint)
     index = source_index(a.source_root) if a.source_root else None
+    again = redrawn_catalogs(redrawn)
     with tempfile.TemporaryDirectory() as tmp:
         app = open_app(a.app, tmp)
         files = {}
@@ -5682,6 +6358,13 @@ def build_manifest(path, source='', entitlements=None, team=None, private_keys=N
                 # every bitmap actool rasterized from a PDF gets rule 15 (or 13/14 with --source-root): no flag to know
                 e['car'] = car_manifest(data, car_images(data, a.source_root, index or {}, rim=not keep_cars))
                 if keep_cars: REF_CARS[rel] = data
+                if again:
+                    k = redrawn_pictures(data, again)
+                    if k: e['car']['redrawn'] = k
+                if pictures:
+                    IMAGE_CTX['source_root'] = a.source_root
+                    k = kept_pictures(data, set(pictures))
+                    if k: e['car']['pictures'] = k
             if rel.endswith(NLU_SUFFIX):
                 try: n = nlu_manifest(data)
                 except (LZFSEError, IndexError, struct.error): n = None
@@ -5695,6 +6378,10 @@ def build_manifest(path, source='', entitlements=None, team=None, private_keys=N
             if data[:10] == NIB_MAGIC:
                 k = nib_sha(data)
                 if k: e['nib'] = k; e['nib_order'] = nib_sha(data, members_too=False)
+            if re.search(r'\.momd/[^/]+\.omo$', rel):
+                mom = os.path.join(app, rel[:-4] + '.mom')
+                k = model_sha(data, open(mom, 'rb').read()) if os.path.isfile(mom) else None
+                if k: e['model'] = k
             files[rel] = e
         for rel, e in files.items():                   # app icons actool rendered from the catalog next to them
             cat = files.get(catalog_next_to(rel), {})
@@ -5788,6 +6475,15 @@ def manifest_problem(man):
             except (KeyError, TypeError, ValueError, struct.error): return f'{rel} [{name}]: not a valid description of an executable'
         if 'slices' in e and not e['slices']: return f'{rel}: no architecture slices'
         if rel.endswith('.car') and 'car' not in e: return f'{rel}: no catalog contents (made by an older version? make it again)'
+        rd = e['car'].get('redrawn', {}) if isinstance(e.get('car'), dict) else {}
+        if not isinstance(rd, dict) or not all(isinstance(v, list) and all(isinstance(h, str) and re.fullmatch('[0-9a-f]{64}', h) for h in v) for v in rd.values()):
+            return f'{rel}: redrawn: not a list of sha256'
+        for kh, b in (e['car'].get('pictures') or {}).items() if isinstance(e.get('car'), dict) else ():
+            try:
+                ok = sha(base64.b64decode(b['picture'], validate=True)) == e['car']['renditions'][kh]['sha256'] and len(b['drawings']) > 0
+                for p, d in b['drawings']: ok = ok and isinstance(p, str) and bool(base64.b64decode(d, validate=True))
+            except (KeyError, TypeError, ValueError): ok = False
+            if not ok: return f'{rel}: pictures: not the picture of this build'
     rec = man.get('recovered_inputs', [])
     if not isinstance(rec, list) or not all(isinstance(r, str) and r.strip() for r in rec):
         return 'recovered_inputs: not a list of texts'
@@ -5859,11 +6555,12 @@ def load_reference(ref, a):
         why = manifest_problem(man)
         if why: die(f'{ref}: {why}')
         if getattr(a, 'prebuilt', None): die('--prebuilt goes with your own build; a manifest carries its own survey')
+        if getattr(a, 'redrawn', None): die('--redrawn goes with your own build; a manifest carries its own redrawings')
         return man
     man = build_manifest(ref, source=f'(build {os.path.basename(ref.rstrip("/"))})',
                          entitlements=getattr(a, 'entitlements', None), team=a.team, source_root=a.source_root,
                          keep_cars=True, build_settings=getattr(a, 'build_setting', None),
-                         prebuilt=getattr(a, 'prebuilt', None))
+                         prebuilt=getattr(a, 'prebuilt', None), redrawn=getattr(a, 'redrawn', None))
     man['_own'] = True
     return man
 
@@ -5900,12 +6597,16 @@ def cmd_check(a):
             failures.append(f'{main_exe}: the main executable is not in the App Store copy, or not in the reference build')
         same = 0
         cs = dict(renditions=0, identical=0, icon_renamed=0, icon_tolerance=0, facet_part=0, catalogs=0, png=0, icns=0, atlas=0,
-                  nlu=0, actions=0, images=0, image_rules=set())
+                  nlu=0, nlu_id=0, actions=0, images=0, image_rules=set())
         IMAGE_CTX['source_root'] = a.source_root
+        def read_theirs(p_):
+            with open(theirs[p_], 'rb') as f_: return f_.read()
+        renamed, versions = (set(), set()) if a.strict else nlu_renamed(ours, theirs, read_theirs)
         for rel in sorted(set(ours) | set(theirs)):
             hit = next((i for i in ignore if rel == i or (i.endswith('/') and rel.startswith(i))), None)
             if hit:
                 skipped[hit] = skipped.get(hit, 0) + 1; continue
+            if rel in versions: continue               # rule 10, with its nlu.lzfse
             if rel not in theirs: failures.append(f'{rel}: missing in the App Store copy'); continue
             if rel not in ours: failures.append(f'{rel}: not in the reference build'); continue
             data = open(theirs[rel], 'rb').read(); ref = ours[rel]
@@ -5976,6 +6677,7 @@ def cmd_check(a):
                 if d is None or d > ICON_TOLERANCE: failures.append(f'{rel}: rendered icon differs in pixels beyond rule 6 ({d})')
                 else: cs['png'] += 1; notes.append(f'{rel}: rendered icon within rule 6 (largest block change {d:.2f}/255)')
                 continue
+            if rel in renamed: cs['nlu_id'] += 1; continue      # rule 10
             if 'nlu' in ref:                           # rule 10
                 why = 'differs (--strict)' if a.strict else check_nlu(data, ref['nlu'])
                 if why: failures.append(f'{rel}: {why}')
@@ -6007,8 +6709,16 @@ def cmd_check(a):
             if twin and not a.strict:
                 notes.append(f'{rel}: a compiled data model Xcode writes in a varying order: byte for byte the one this build made '
                              f'of the same model at {twin} (rule 19)'); continue
+            if not twin and 'model' in ref:
+                mom = rel[:-4] + '.mom'; plain = open(theirs[mom], 'rb').read() if mom in theirs and mom in ours else None
+                twin = plain is not None and sha(plain) == ours[mom]['sha256'] and model_sha(data, plain) == ref['model']
+                if twin and not a.strict:
+                    notes.append(f'{rel}: the same compiled data model; Xcode wrote an entity and its heirs, a set, in another '
+                                 f'order (rule 19)'); continue
             failures.append(f'{rel}: differs' + (' (rule 19, --strict)' if twin else ''))
         if cs['nlu']: notes.append(f'{cs["nlu"]} App Intents phrase index file(s) (nlu.lzfse): equal but for the build time (rule 10)')
+        if cs['nlu_id']: notes.append(f'{cs["nlu_id"]} App Intents phrase index file(s) (nlu.lzfse): equal but for the build time and '
+                                      f'the version id, which is also the name of the .version file beside it (rule 10)')
         exes = {}
         for r, p in theirs.items():
             with open(p, 'rb') as f:
@@ -6056,6 +6766,8 @@ def cmd_check(a):
               f'pixel tolerance of rule 6' + (f'; {cs["png"]} PNG icon(s) within it' if cs['png'] else '')
               + (f'; {cs["atlas"]} packed atlas(es) of rendered icons within it' if cs['atlas'] else '')
               + (f'; {cs["icns"]} .icns within it' if cs['icns'] else '')
+              + (f'; {cs["redrawn"]} picture(s) as in a redrawing (rule 21)' if cs.get('redrawn') else '')
+              + (f'; {cs["small"]} picture(s) with a small difference (rule 22)' if cs.get('small') else '')
               + (f'; images derived from PDFs: {cs["images"]} within rule' + ('s ' if len(cs['image_rules']) > 1 else ' ')
                  + ', '.join(map(str, sorted(cs['image_rules']))) if cs['images'] else ''))
     print('Executables:'); print('\n'.join(map(esc, out)) if out else '  all identical')
@@ -6153,7 +6865,8 @@ def cmd_default(argv):
                     help='an unsigned reference build: the project .entitlements file of this executable (path inside the app), so entitlements are compared too')
     ap.add_argument('--build-setting', action='append', metavar='NAME=VALUE',
                    help='a build setting the .entitlements files use, e.g. BASE_BUNDLE_ID=com.example.app (from xcodebuild -showBuildSettings); repeatable')
-    ap.add_argument('--source-root', help='the build tree (same commit as the reference): needed for rules 13 and 14')
+    ap.add_argument('--source-root', help='the build tree (same commit as the reference): needed for rules 13, 14 and 22')
+    ap.add_argument('--redrawn', action='append', metavar='DIR', help='your build\'s catalogs drawn again (reproducible-ipa redraw): needed for rule 21; repeatable')
     ap.add_argument('--codesign', action='store_true', help="macOS only: also ask codesign to verify Apple's signature")
     ap.add_argument('--prebuilt', metavar='SURVEY',
                     help='your build: its survey of prebuilt code (reproducible-ipa survey); a library: the survey of your rebuild of it')
@@ -6206,7 +6919,7 @@ def cmd_default(argv):
         die(f'{a.copy}: no such file (give the copy to check: an .ipa or /Applications/X.app; the tool does not download)')
     if os.path.isfile(a.copy) and not zipfile.is_zipfile(a.copy):
         with open(a.copy, 'rb') as f: head = f.read(8)
-        if is_macho(head) or head in (AR_MAGIC, WASM_MAGIC):
+        if is_macho(head) or head in (AR_MAGIC, WASM_MAGIC) or head[:4] == KERNEL_MAGIC:
             if any(r.startswith('-') for r in rest): ap.error(f'unrecognized arguments: {" ".join(rest)}')
             a.reference = ([a.reference] if a.reference else []) + rest
             return cmd_library(a)
@@ -6336,7 +7049,7 @@ def main():
     argv = sys.argv[1:]
     if argv[:1] == ['--rules']: print(RULES); return
     if argv[:1] == ['fetch']: die('fetch was removed: the tool only reads files; get the .ipa yourself (see the README)')
-    if argv[:1] not in (['manifest'], ['check'], ['rules'], ['survey'], ['wasm-scan']): sys.exit(cmd_default(argv))
+    if argv[:1] not in (['manifest'], ['check'], ['rules'], ['survey'], ['wasm-scan'], ['redraw']): sys.exit(cmd_default(argv))
     ap = argparse.ArgumentParser(prog='reproducible-ipa', description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest='cmd', required=True)
@@ -6353,6 +7066,8 @@ def main():
     m.add_argument('--source-root', help='the build tree: images actool derived from its PDFs get rules 13 and 14 (path and sha256 of the source PDF go into the manifest)')
     m.add_argument('--image-fingerprint', action='append', metavar='NAME',   # older recipes pass it: every PDF bitmap gets rule 15 now
                    help=argparse.SUPPRESS)
+    m.add_argument('--redrawn', action='append', metavar='DIR', help='the catalogs of this build drawn again (reproducible-ipa redraw): needed for rule 21; repeatable')
+    m.add_argument('--picture', action='append', metavar='NAME', help='keep this picture of an asset catalog (NAME.svg, NAME.pdf) and its drawing (from --source-root) in the manifest, needed to check it with rule 22; repeatable')
     m.add_argument('--prebuilt', metavar='SURVEY', help='the survey of prebuilt code of this build (reproducible-ipa survey)')
     m.add_argument('--recovered-input', action='append', metavar='WHAT',
                    help='a build input that is not in the source but was read back from their own build, its file or its log '
@@ -6377,11 +7092,15 @@ def main():
     c.add_argument('--trust', help=argparse.SUPPRESS)
     c.add_argument('--signed-by', help=argparse.SUPPRESS)
     sub.add_parser('rules')
+    d = sub.add_parser('redraw', help='draw the asset catalogs of a build again, with the actool commands of its log (for --redrawn, rule 21)')
+    d.add_argument('--log', required=True, help='the full xcodebuild output of the build'); d.add_argument('-o', '--out', required=True, metavar='DIR')
+    d.add_argument('--times', type=int, default=8, help='how many times (default: 8)'); d.add_argument('--jobs', type=int, default=2, help='how many at once (default: 2)')
     w = sub.add_parser('wasm-scan', help='list every WASM module in files or folders: .wasm files, modules inside other files (programs, .pak resource packs) and base64 in JavaScript')
     w.add_argument('paths', nargs='+'); w.add_argument('-o', '--out')
     a = ap.parse_args()
     if a.cmd == 'manifest': cmd_manifest(a)
     elif a.cmd == 'survey': cmd_survey(a)
+    elif a.cmd == 'redraw': sys.exit(cmd_redraw(a))
     elif a.cmd == 'wasm-scan': cmd_wasm_scan(a)
     elif a.cmd == 'check': sys.exit(cmd_check(a))
     else: print(RULES)

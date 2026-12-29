@@ -33,7 +33,8 @@ reproducible-ipa survey --inputs SOURCE-TREE --inputs DerivedData/SourcePackages
 ```
 
 The survey finds static libraries, object files, frameworks and WASM modules for iPhone, Apple Watch, Apple TV and
-Vision Pro (simulator code, Mac tools and debug symbols are skipped). The link maps tell which of them went into the
+Vision Pro (simulator code, Mac tools and debug symbols are skipped). A library whose objects name no platform
+is taken for the one its `.xcframework` slice folder names, if every copy of it lies in such a folder; otherwise it counts. The link maps tell which of them went into the
 app. A file the linker loaded from anywhere else (not the inputs, not the build's own output, not Xcode) is reported as
 of unknown origin. Xcode copies the ready-made libraries of Swift packages next to its own products, so the survey also
 reads the `SourcePackages` folder beside the build when you leave it out, and a framework linked from the products
@@ -43,6 +44,13 @@ maps nobody knows what was linked, so every static library found counts. A WASM 
 in other code as bytes, which no link map shows. The tool finds modules in programs, in resource packs and written as
 base64 in JavaScript, and each one needs its own proof. `reproducible-ipa wasm-scan APP-OR-FOLDER` lists them all; the
 encrypted pages of an App Store copy cannot be searched, so scan your build too.
+
+A Flutter app also takes in Dart's core libraries, which Flutter downloads already compiled
+(`flutter_patched_sdk_product/platform_strong.dill`) and compiles into the app together with the app's own Dart code. No link
+map shows that file. Give Flutter's download folder to the survey (`--inputs FLUTTER/bin/cache/artifacts/engine/common`):
+when the app holds compiled Dart code, the file needs a proof like any other library, and without it in the survey the
+result stays `INCOMPLETE`. Google builds it on Intel processors; built on Apple silicon it differs in one byte (the sign of
+`double.nan`), so rebuild it with the Intel Dart SDK (Rosetta is enough).
 
 A compiler's own runtime (`libclang_rt`) counts as Xcode's only when it comes from Xcode. When a project brings another
 compiler, as Chromium does, its ready-made runtime is prebuilt code like any other. If the output is stripped and there is no

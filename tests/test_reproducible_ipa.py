@@ -8,8 +8,8 @@ changes the app, the archive, the signature or the manifest in one way, and the 
 
 usage: python3 tests/test_reproducible_ipa.py        (needs the openssl command)
 """
-import contextlib, copy, hashlib, importlib.machinery, importlib.util, io, json, os, plistlib, shutil, struct, subprocess, sys
-import tempfile, unittest, warnings, zipfile, zlib
+import argparse, base64, collections, contextlib, copy, hashlib, importlib.machinery, importlib.util, io, json, os, plistlib, shutil, struct, subprocess, sys
+import tempfile, unittest, unittest.mock, warnings, zipfile, zlib
 
 sys.dont_write_bytecode = True
 TOOL = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'reproducible-ipa')
@@ -649,6 +649,115 @@ class Check(unittest.TestCase):
             copy = self.app(f'copy{i}', self.store(executable()), **{'V.nib': data})
             self.assertRefused(copy, 'V.nib: differs beyond rule 20', reference=manifest)
 
+    # rule 10: the App Intents phrase index holds its build time and a version id, the name of the .version file beside it
+
+    ID, OTHER = '619679deb61c87a8e499afe138dd2777', '4cfd01e7b61c87a8e499afe138dd2701'
+
+    @staticmethod
+    def nlu(id=ID, time=1764449409, phrases=b'turn on the light', twice=False):
+        """A phrase index: a FlatBuffer whose root field 1 is a table with the time (field 1) and the id (field 2), stored
+        as an uncompressed LZFSE block."""
+        text = phrases + (id.encode() if twice else b'')
+        head = struct.pack('<I', 12) + struct.pack('<4H', 8, 8, 0, 4)            # root at 12; its vtable at 4: field 1 at +4
+        root = struct.pack('<iI', 8, 16)                                         # the table meta at 16 + 16 = 32
+        meta_vt = struct.pack('<5H', 10, 20, 0, 8, 4) + bytes(2)                 # at 20: field 1 at +8, field 2 at +4
+        meta = struct.pack('<iIQ', 12, 12, time)                                 # at 32; the id's string at 36 + 12 = 48
+        raw = head + root + meta_vt + meta + struct.pack('<I', 32) + id.encode() + bytes(4) + text
+        return b'bvx-' + struct.pack('<I', len(raw)) + raw + b'bvx$'
+
+    def nlu_app(self, name, exe, data, version=ID, content=b'', **more):
+        d = 'en.lproj/nlu.appintents/'
+        return self.app(name, exe, **{d + 'nlu.lzfse': data, d + version + '.version': content}, **more)
+
+    def nlu_reference(self, **k):
+        m = os.path.join(self.tmp, 'nlu.json')
+        self.run_tool('manifest', self.nlu_app('nlu', signed(executable()), self.nlu(**k)), '-o', m)
+        return m
+
+    def test_phrase_index_with_another_time_and_id(self):
+        raw = tool.lzfse_decode(self.nlu(), whole=True)
+        self.assertEqual((tool.nlu_time_offset(raw), tool.nlu_id_offset(raw)), (40, 52))
+        manifest = self.nlu_reference()
+        copy = self.nlu_app('time', self.store(executable()), self.nlu(time=1764449999))
+        self.assertIn('equal but for the build time (rule 10)', self.assertMatch(copy, reference=manifest))
+        copy = self.nlu_app('id', self.store(executable()), self.nlu(id=self.OTHER, time=1764449999), self.OTHER)
+        self.assertIn('the version id, which is also the name of the .version file beside it (rule 10)', self.assertMatch(copy, reference=manifest))
+        self.assertRefused(copy, 'nlu.lzfse: differs (--strict)', '--strict', reference=manifest)
+
+    def test_phrase_index_changed(self):
+        manifest = self.nlu_reference(); o = self.OTHER; index = 'nlu.appintents/nlu.lzfse: '
+        for i, (data, version, content, more) in enumerate((
+                (self.nlu(id=o, phrases=b'turn on the LIGHT'), o, b'', {}),                   # other phrases
+                (self.nlu(id=o, time=5), o, b'', {}),                                         # not a time
+                (self.nlu(id=o), self.ID, b'', {}),                                           # the file keeps the old name
+                (self.nlu(id=o), o[::-1], b'', {}),                                           # the file has a third name
+                (self.nlu(id=o), o, b'more', {}),                                             # something in the .version file
+                (self.nlu(id=o), o, b'', {'en.lproj/nlu.appintents/x.version': b''}),         # a second .version file
+                (self.nlu(id=o.upper()), o.upper(), b'', {}),                                 # not an id as Xcode writes it
+                (self.nlu(id=o, twice=True), o, b'', {}))):
+            copy = self.nlu_app(f'copy{i}', self.store(executable()), data, version, content, **more)
+            self.assertRefused(copy, index, reference=manifest)
+        copy = self.nlu_app('name', self.store(executable()), self.nlu(), o)                  # only the file's name is another
+        self.assertRefused(copy, f'{o}.version: not in the reference build', reference=manifest)
+
+    # rule 19, second half: a compiled Core Data model whose list of an entity and its heirs momc wrote in another order
+
+    FAMILY = {'Audio': 'Message', 'Contact': None, 'Message': None, 'Text': 'Message', 'Video': 'Message'}
+
+    @staticmethod
+    def mom(model):
+        """A compiled model as momc writes it: a keyed archive with one NSEntityDescription for every entity."""
+        objs = ['$null']; at = {}
+        for n in model: at[n] = len(objs); objs += [{}, n]
+        for n, up in model.items():
+            objs[at[n]] = {'NSEntityName': plistlib.UID(at[n] + 1), 'NSProperties': plistlib.UID(0),
+                           'NSSuperentity': plistlib.UID(at[up] if up else 0)}
+        return plistlib.dumps({'$archiver': 'NSKeyedArchiver', '$objects': objs}, fmt=plistlib.FMT_BINARY)
+
+    @staticmethod
+    def omo(order=(0, 2, 3, 4), entity=2, other=(4, 3), twice=False, end=b'end.'):
+        """Its optimized form: a head, a list that is not one of a parent and its heirs, that list, the parent's number."""
+        one = struct.pack(f'>Q{len(order)}QI', len(order), *order, entity)
+        return b'momv2$' + bytes(74) + struct.pack(f'>Q{len(other)}QI', len(other), *other, 2) + one * (2 if twice else 1) + end
+
+    def family_app(self, name, exe, omo, mom=None):
+        return self.app(name, exe, **{'M.momd/V.omo': omo, 'M.momd/V.mom': mom or self.mom(self.FAMILY)})
+
+    def family_reference(self, **k):
+        m = os.path.join(self.tmp, 'family.json')
+        self.run_tool('manifest', self.family_app('family', signed(executable()), self.omo(**k)), '-o', m)
+        return m
+
+    def test_data_model_with_a_family_in_another_order(self):
+        manifest = self.family_reference()
+        copy = self.family_app('copy', self.store(executable()), self.omo(order=(4, 0, 3, 2)))
+        self.assertIn('M.momd/V.omo: the same compiled data model', self.assertMatch(copy, reference=manifest))
+        self.assertRefused(copy, 'M.momd/V.omo: differs (rule 19, --strict)', '--strict', reference=manifest)
+
+    def test_data_model_changed(self):
+        manifest = self.family_reference()
+        for i, omo in enumerate((self.omo(order=(4, 0, 3, 1)), self.omo(order=(4, 0, 3, 3)), self.omo(order=(4, 0, 2)),   # other members
+                                 self.omo(order=(4, 0, 3, 2), other=(3, 4)),                     # another list in another order
+                                 self.omo(order=(4, 0, 3, 2), entity=1), self.omo(order=(4, 0, 3, 2), end=b'End.'),
+                                 self.omo(order=(4, 0, 3, 2), twice=True), self.omo(order=(4, 0, 3, 2))[:-1])):
+            copy = self.family_app(f'copy{i}', self.store(executable()), omo)
+            self.assertRefused(copy, 'M.momd/V.omo: differs', reference=manifest)
+        # another plain model beside it: both files are refused, also when the family is the same
+        copy = self.family_app('plain', self.store(executable()), self.omo(order=(4, 0, 3, 2)), self.mom(dict(self.FAMILY, Contact='Text')))
+        self.assertRefused(copy, 'M.momd/V.omo: differs', reference=manifest)
+        copy = self.family_app('renamed', self.store(executable()), self.omo(order=(4, 0, 3, 2)),
+                              self.mom({('Card' if k == 'Contact' else k): v for k, v in self.FAMILY.items()}))
+        self.assertRefused(copy, 'M.momd/V.omo: differs', reference=manifest)
+
+    def test_data_model_the_reading_does_not_cover(self):
+        two = dict(self.FAMILY, Video='Text')                                    # a parent whose heir has an heir: two lists needed
+        self.assertEqual(tool.model_families(self.mom(two)), {2: {0, 2, 3, 4}, 3: {3, 4}})
+        self.assertIsNone(tool.model_sha(self.omo(), self.mom(two)))
+        self.assertIsNone(tool.model_sha(self.omo(twice=True), self.mom(self.FAMILY)))
+        self.assertIsNone(tool.model_families(self.mom({'A': 'B', 'B': 'A'})))   # a circle
+        self.assertIsNone(tool.model_families(b'not a plist'))
+        self.assertIsNone(tool.model_sha(b'other!' + self.omo()[6:], self.mom(self.FAMILY)))
+
     # the developer's own .ipa (e.g. attached to a GitHub release): signed by the developer, not encrypted, not Apple's word
 
     def test_developers_own_copy(self):
@@ -680,13 +789,13 @@ def obj(payload, platform=2, cpu=0x100000c):
     return struct.pack('<7I', 0xfeedfacf, cpu, 0, 1, 1, len(lc), 0) + b'\0' * 4 + lc + payload
 
 
-def macho_with(symbols=(), sections=(), filetype=1):
+def macho_with(symbols=(), sections=(), filetype=1, platform=2):
     """A thin arm64 Mach-O (object, or with filetype 6 a dylib) for iOS with these sections ((segment, section)) and
     defined symbols ((name, external)) in __TEXT,__text."""
     secs = [(b'__TEXT', b'__text')] + [(g.encode(), n.encode()) for g, n in sections]
     seg = struct.pack('<2I16s4Q4I', 0x19, 72 + 80 * len(secs), b'', 0, 0x100, 0, 0x100, 7, 7, len(secs), 0) + b''.join(
         struct.pack('<16s16s2Q8I', n, g, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0) for g, n in secs)
-    bv = struct.pack('<6I', 0x32, 24, 2, 0x110000, 0x110000, 0)
+    bv = struct.pack('<6I', 0x32, 24, platform, 0x110000, 0x110000, 0)
     strtab = b'\0'; ents = b''
     for nm, ext in symbols:
         ents += struct.pack('<IBBHQ', len(strtab), 0x0e | (1 if ext else 0), 1, 0, 0); strtab += nm.encode() + b'\0'
@@ -899,6 +1008,22 @@ class Prebuilt(unittest.TestCase):
         self.run_tool('manifest', self.build, '-o', m, survey=False)
         code, out = self.check(m)
         self.assertEqual(code, 3, out); self.assertIn('NOT SURVEYED', out); self.assertNotIn('\nMATCH', out)
+
+    def test_a_library_whose_first_object_names_no_platform(self):
+        # rustc 1.63 puts lib.rmeta first, a Mach-O without a platform: the library is still one for the iPhone
+        silent = lambda payload, cpu=0x100000c: obj(payload, cpu=cpu).replace(struct.pack('<2I', 0x32, 24), struct.pack('<2I', 0x26, 24), 1)
+        mixed = self.put('std/libcore.rlib', ar(('lib.rmeta', silent(b'meta')), ('core.o', obj(b'core'))))
+        late = self.put('two/libtwo.a', ar(('mac.o', obj(b'mac', platform=1)), ('ios.o', obj(b'ios'))))
+        none = self.put('none/libasm.a', ar(('a.o', silent(b'asm')), ('b.o', silent(b'asm2'))))
+        self.put('mac/libmac.a', ar(('lib.rmeta', silent(b'meta')), ('mac.o', obj(b'mac', platform=1))))
+        self.put('pc/libpc.a', ar(('a.o', silent(b'pc', cpu=0x1000007)),))
+        self.assertEqual(tool.code_kind(open(late, 'rb').read()), ('static', {'arm64': 'ios', 'arm64 (2)': 'macos'}))
+        self.linkmap(mixed)
+        with open(self.survey()) as f: found = {os.path.basename(x['paths'][0]): x for x in json.load(f)['items']}
+        self.assertEqual(set(found), {'libfoo.a', 'libcore.rlib', 'libtwo.a', 'libasm.a'})
+        self.assertTrue(found['libcore.rlib']['linked'])
+        self.assertTrue(tool.counts(found['libasm.a'], {}, {'ios'}))            # no link maps: it may be inside
+        self.assertFalse(tool.counts(dict(found['libasm.a'], platforms={'arm64': 'macos'}), {}, {'ios'}))
 
     def test_a_difference_is_no_match_and_names_the_libraries_not_rebuilt(self):
         # a library still to rebuild cannot make the build equal to the app; it is named all the same
@@ -1144,6 +1269,63 @@ class Prebuilt(unittest.TestCase):
         code, out = self.rebuild(theirs, executable(plain=b'evil', extra=struct.pack('<2I', 0x1B, 24) + b'B' * 16), '--prebuilt', EMPTY_SURVEY)
         self.assertEqual(code, 1, out); self.assertIn('DIFFERS', out)
 
+    def test_framework_with_the_other_got_slot(self):
+        # Trezor's ExpoModulesCore 58.0.28: every stub loads _objc_msgSend from the other of two equal GOT slots
+        def f(u=None, **kw): return executable(unsigned=True, extra=struct.pack('<2I', 0x1B, 24) + u * 16 if u else b'', **kw)
+        theirs = self.put('G/Core.framework/Core', f())
+        code, out = self.rebuild(theirs, f(slots=(1, 1)), '--prebuilt', EMPTY_SURVEY)
+        self.assertEqual(code, 0, out); self.assertIn('identical but for the choice between two GOT slots', out)
+        def other(b): return b[:GOT + 8] + struct.pack('<Q', 1 << 63 | 1 << 24) + b[GOT + 16:]   # slot 1 binds something else
+        code, out = self.rebuild(self.put('O/Core.framework/Core', other(f())), other(f(slots=(1, 1))), '--prebuilt', EMPTY_SURVEY)
+        self.assertEqual(code, 1, out); self.assertIn('DIFFERS', out)
+        def third(b):                                                    # twins 0 and 1, and a slot 2 bound to something else
+            return b.replace(struct.pack('<2Q', BASE + GOT, 16), struct.pack('<2Q', BASE + GOT, 24), 1)
+        code, out = self.rebuild(self.put('T/Core.framework/Core', third(f())), third(f(slots=(2, 1))), '--prebuilt', EMPTY_SURVEY)
+        self.assertEqual(code, 1, out); self.assertIn('DIFFERS', out)
+        for evil in (f(slots=(1, 1), plain=b'evil'), f(slots=(1, 1), hidden=b'evil')):    # the twin slot and one thing more
+            code, out = self.rebuild(theirs, evil, '--prebuilt', EMPTY_SURVEY)
+            self.assertEqual(code, 1, out); self.assertIn('DIFFERS', out)
+        theirs = self.put('U/Core.framework/Core', f(b'A'))
+        code, out = self.rebuild(theirs, f(b'B', slots=(1, 1)), '--prebuilt', EMPTY_SURVEY)
+        self.assertEqual(code, 0, out); self.assertIn('(rule 3) and LC_UUID', out)
+        theirs = self.put('S/Core.framework/Core', signed(executable()))
+        code, out = self.rebuild(theirs, executable(unsigned=True, slots=(1, 1)), '--prebuilt', EMPTY_SURVEY)
+        self.assertEqual(code, 0, out); self.assertIn('rule 3', out); self.assertIn('rule 18', out)
+
+    def test_old_version_command_of_an_intel_object_is_the_simulator(self):
+        # Immich 4.0.1: rustc's x86_64-apple-ios objects hold LC_VERSION_MIN_IPHONEOS; no iPhone ever had an Intel chip
+        def o(cpu, cmd): return struct.pack('<8I', 0xfeedfacf, cpu, 0, 1, 1, 16, 0, 0) + struct.pack('<4I', cmd, 16, 0xC0000, 0)
+        self.assertEqual([tool.macho_platform(o(c, 0x25)) for c in (0x01000007, 0x0100000C)], ['ios-simulator', 'ios'])
+        self.assertEqual([tool.macho_platform(o(0x01000007, c)) for c in (0x24, 0x2f, 0x30)], ['macos', 'tvos-simulator', 'watchos-simulator'])
+
+    def test_survey_that_calls_an_intel_simulator_library_ios(self):
+        # Immich 4.0.1: a finished survey stays usable; the same library for the phone's own chip still counts
+        app = self.c.app('b-intel', signed(executable(plain=b'/rustc/' + b'ef' * 20 + b'/library/core/src/panicking.rs',
+                                                         extra=struct.pack('<6I', 0x32, 24, 2, 0xF0000, 0xF0000, 0))))
+        files = {'Example': {'slices': {}, 'size': 1}}
+        def used(platforms):
+            it = dict(sha256='ab' * 32, kind='static', name='std', linked=False, rustc='ef' * 20, platforms=platforms,
+                      paths=['toolchains/1.99.1/lib/rustlib/x/lib/libstd-1.rlib'])
+            return tool.mark_used(dict(items=[it], link_maps=1, linked_outputs=['Example']), app, files)['items'][0]['used_by']
+        self.assertEqual(used({'x86_64': 'ios', 'x86_64 (2)': 'ios-simulator'}), [])
+        self.assertIn('Rust code of its compiler', used({'arm64': 'ios'})[0])
+
+    def test_library_without_a_platform_in_another_platforms_slice(self):
+        # LocalSend 1.19.1: libopus' objects name no platform; its simulator and macOS slices are not in an iPhone app
+        app = self.c.app('b-slice', signed(executable(extra=struct.pack('<6I', 0x32, 24, 2, 0xF0000, 0xF0000, 0))))
+        def used(*paths, platforms=None):
+            it = dict(sha256='ab' * 32, kind='static', name='opus', linked=False, paths=list(paths),
+                      platforms=platforms or {'x86_64': None, 'arm64': None})
+            return tool.mark_used(dict(items=[it]), app, {'Example': {'slices': {}, 'size': 1}})['items'][0]['used_by']   # no maps
+        x = 'p/libopus.xcframework/'
+        self.assertEqual(used(x + 'ios-arm64_x86_64-simulator/libopus.a', 'q/' + x + 'ios-arm64_x86_64-simulator/libopus.a'), [])
+        self.assertEqual(used(x + 'macos-arm64_x86_64/libopus.a'), [])
+        for paths in ((x + 'ios-arm64/libopus.a',), ('p/ios-arm64_x86_64-simulator/libopus.a',),       # the phone's slice; no xcframework
+                      (x + 'ios-arm64_x86_64-simulator/libopus.a', 'lib/libopus.a'),                    # the same file elsewhere too
+                      (x + 'ios-arm64_x86_64-simulator/libopus.a', x + 'ios-arm64/libopus.a')):
+            self.assertIn('maybe linked', used(*paths)[0], paths)
+        self.assertIn('maybe linked', used(x + 'macos-arm64_x86_64/libopus.a', platforms={'arm64': 'ios'})[0])  # the code says iPhone
+
     def test_framework_signed_by_its_author(self):
         # GuardianConnect 2.1.1: their framework is signed by Guardian, a rebuild cannot be
         theirs = self.put('G/Guardian.framework/Guardian', signed(executable()))
@@ -1152,7 +1334,7 @@ class Prebuilt(unittest.TestCase):
         code, out = self.rebuild(theirs, signed(executable(), entitlements=b'<plist>other signer</plist>'), '--prebuilt', EMPTY_SURVEY)
         self.assertEqual(code, 0, out); self.assertIn('rule 18', out)
         for evil in (executable(plain=b'evil', unsigned=True), executable(hidden=b'evil', unsigned=True),
-                     executable(slots=(1, 0), unsigned=True), signed(executable(hidden=b'evil'))):
+                     executable(slots=(1, 0), hidden=b'evil', unsigned=True), signed(executable(hidden=b'evil'))):
             code, out = self.rebuild(theirs, evil, '--prebuilt', EMPTY_SURVEY)
             self.assertEqual(code, 1, out); self.assertIn('DIFFERS', out)
         good = signed(executable())
@@ -2106,6 +2288,39 @@ class Prebuilt(unittest.TestCase):
         code, text = self.run_tool('survey', '--inputs', os.path.join(self.tmp, 'fl-src2'), '--outputs', o, '-o', sv)
         self.assertEqual(json.load(open(sv))['unknown'], [], text)                # Xcode's own copy: not asked
 
+    def test_a_compiler_runtime_for_another_platform_is_not_inside(self):
+        # WebRTC 158.0.0 (Home Assistant): Chromium's clang has one runtime archive per platform, all with the same symbols
+        src = os.path.join(self.tmp, 'web-src'); lib = 'llvm-build/lib/clang/24/lib/darwin/libclang_rt.'
+        for name, platform in (('ios', 2), ('tvos', 3), ('xros', 11)):
+            self.put(f'{lib}{name}.a', ar(('emutls.c.o', macho_with([('___emutls_get_address', True)], platform=platform))), root=src)
+        o = self.put('out/web/WebRTC', macho_with([('_RTC', True), ('___emutls_get_address', False)], (), 6), root=self.tmp)
+        sv = os.path.join(self.tmp, 'web.json')
+        code, text = self.run_tool('survey', '--inputs', src, '--outputs', o, '-o', sv); self.assertEqual(code, 0, text)
+        d = json.load(open(sv)); self.assertEqual([i['name'] for i in d['items'] if i['linked']], ['clang_rt.ios'])
+        self.assertIn('another platform', next(i for i in d['items'] if i['name'] == 'clang_rt.tvos')['linked_by'])
+        # a finished proof whose survey took all of them
+        for i in d['items']: i['linked'] = True; i['linked_by'] = 'symbols (no map): ___emutls_get_address'
+        st = dict(subject=[dict(name='WebRTC', digest=dict(sha256='cd' * 32))], predicate=dict(prebuilt=d))
+        def inside(*platforms):
+            tool.CODE_FOR[0] = set(platforms)
+            try: return sorted(m[0].split(',')[0] for m in tool._nested(st, {}, 'WebRTC', 0, {})[1])
+            finally: tool.CODE_FOR[0] = set()
+        everything = ['clang_rt.ios', 'clang_rt.tvos', 'clang_rt.xros']
+        # Rocket.Chat's WebRTC 124.0.2: the survey could not tell (a stripped output) and lists the simulator's runtime as unknown
+        for i in d['items']: i['linked'] = False; i['linked_by'] = 'not known: the output is stripped and there is no link map'
+        d['unknown'] = [dict(path=i['name'], sha256=i['sha256'], why=tool.RUNTIME_WHY) for i in d['items']]
+        self.assertEqual(inside('ios'), ['clang_rt.ios']); self.assertEqual(inside(), everything)
+        d['unknown'][1]['why'] = 'linked; not in the surveyed inputs'; self.assertEqual(inside('ios'), everything[:2])
+        d['unknown'] = []
+        for i in d['items']: i['linked'] = True; i['linked_by'] = 'symbols (no map): ___emutls_get_address'
+        self.assertEqual(inside('ios'), ['clang_rt.ios']); self.assertEqual(inside('ios', 'tvos'), everything[:2])
+        self.assertEqual(inside(), everything); self.assertEqual(inside(None), everything)      # platform not known: all count
+        for i in d['items']: i['linked'] = False; del i['linked_by']                           # Threema: a survey with neither
+        d['outputs'] = 0; self.assertEqual(inside('ios'), ['clang_rt.ios']); self.assertEqual(inside(None), everything)
+        d['items'][1]['platforms'] = {'wasm': 'wasm'}; self.assertEqual(inside('ios'), everything[:2])   # it may be inside as data
+        for i in d['items']: i['linked'] = True; i['linked_by'] = 'the link map'                # a map named it: it counts
+        self.assertEqual(inside('ios'), everything)
+
     def test_two_modules_in_one_file_each_need_their_own_proof(self):
         # two modules sit in one file of the app; they were
         # taken as "the same code" and counted once. Only the same sha256 is the same code.
@@ -2366,6 +2581,53 @@ class Prebuilt(unittest.TestCase):
         self.linkmap(std)
         code, out = self.check(self.manifest(self.survey()))
         self.assertEqual(code, 3, out); self.assertNotIn('Rust code of compiler', out); self.assertIn('std-0123456789abcdef', out)
+
+    def dart_app(self, mode, name):
+        """A build and its App Store copy with compiled Dart code of this mode inside App.framework, as Flutter makes it."""
+        code = b'\xf5\xf5\xdc\xdc' + struct.pack('<QQ', 64, 3) + b'0d7b1a4c' * 4 + mode + b' no-code_comments no-dwarf_stack_traces\0'
+        app = 'Frameworks/App.framework/App'
+        self.build = self.c.app('b' + name, signed(executable()), **{app: signed(executable(plain=code))})
+        self._copy = self.c.app('c' + name, signed(executable(), self.certificates), **{app: signed(executable(plain=code), self.certificates)})
+        for n in ('Example', 'App'):
+            with open(os.path.join(self.maps, f'{n}-LinkMap.txt'), 'w') as f:
+                f.write(f'# Path: {n}\n# Object files:\n[  0] linker synthesized\n# Sections:\n')
+
+    def test_dart_code_needs_its_core_library(self):
+        core = lambda x: b'\x90\xab\xcd\xef\0\0\0\x82d684a57a66' + x
+        cache = 'flutter/bin/cache/'; common = cache + 'artifacts/engine/common/'
+        self.dart_app(b'product', 'dart')
+        code, out = self.check(self.manifest(self.survey()))
+        self.assertEqual(code, 3, out); self.assertIn('compiled Dart code is inside, but the ready-made Dart core library', out)
+        self.put(cache + 'engine.stamp', b'89c39edf' * 5 + b'\n')
+        self.put(cache + 'dart-sdk/lib/_internal/vm_platform.dill', core(b'for programs on the Mac'))   # no app takes it
+        self.put(common + 'flutter_patched_sdk/platform_strong.dill', core(b'for debug builds'))
+        code, out = self.check(self.manifest(self.survey()))                  # only the debug one: still not the one it took
+        self.assertEqual(code, 3, out); self.assertIn('compiled Dart code is inside, but', out)
+        theirs = self.put(common + 'flutter_patched_sdk_product/platform_strong.dill', core(b'for release builds, nan 7f'))
+        s = self.survey(); it = [i for i in json.load(open(s))['items'] if i['kind'] == 'dart']
+        self.assertEqual(len(it), 2); self.assertEqual({i['origin']['version'] for i in it}, {'89c39edf' * 5})
+        code, out = self.check(self.manifest(s))
+        self.assertEqual(code, 3, out); self.assertNotIn('compiled Dart code is inside, but', out)
+        used = [x for x in out.splitlines() if 'compiled Dart code is inside Frameworks/App.framework/App' in x]
+        self.assertEqual(len(used), 1, out)
+        ours = self.put('ours.dill', core(b'for release builds, nan ff'), root=self.tmp)       # one byte differs
+        empty = os.path.join(self.tmp, 'lib.json'); json.dump(dict(json.load(open(s)), items=[], unknown=[], outputs=1), open(empty, 'w'))
+        proof = ('--source', 'https://github.com/flutter/flutter@' + '89c39edf' * 5, '--version', '3.47.9', '--prebuilt', empty)
+        code, out = self.run_tool(theirs, ours, *proof, survey=False)
+        self.assertEqual(code, 1, out); self.assertIn('compiled Dart library: differs', out)
+        code, out = self.check(self.manifest(s)); self.assertEqual(code, 3, out)
+        self.put('ours.dill', core(b'for release builds, nan 7f'), root=self.tmp)
+        code, out = self.run_tool(theirs, ours, *proof, survey=False)
+        self.assertEqual(code, 0, out); self.assertIn('compiled Dart library: identical', out)
+        code, out = self.check(self.manifest(s)); self.assertEqual(code, 0, out)
+
+    def test_dart_code_of_a_profile_build_took_the_other_core_library(self):
+        self.dart_app(b'release', 'profile')                                  # Flutter's profile mode calls itself release
+        for x in ('_product', ''): self.put(f'common/flutter_patched_sdk{x}/platform_strong.dill', b'\x90\xab\xcd\xef' + x.encode())
+        code, out = self.check(self.manifest(self.survey()))
+        self.assertEqual(code, 3, out); self.assertEqual(out.count('compiled Dart code is inside Frameworks/App.framework/App'), 1, out)
+        line = next(x for x in json.load(open(os.path.join(self.tmp, 'manifest.json')))['prebuilt']['items'] if x.get('used_by') and x['kind'] == 'dart')
+        self.assertFalse('_product' in line['paths'][0])
 
     def test_relative_and_moved_paths_in_a_link_map(self):
         built = os.path.join(self.inputs, 'build')
@@ -2720,6 +2982,236 @@ class AssetCatalog(unittest.TestCase):
                                        ('a leaf twice', [([a], 1), ([b], None)], [0, 1, 1]),
                                        ('a chain in a circle', [([a], 1), ([b], 0)], [0, 1])):
             with self.subTest(name), self.assertRaises(ValueError): self.catalog(leaves, children).tree('T')
+
+
+class Redrawn(unittest.TestCase):
+    """Rule 21: a picture actool draws from an SVG or PDF may be, byte for byte, the one in another drawing of the same catalog."""
+
+    def csi(self, name, body, w=4, kind=b'MLEC'):
+        body = kind + body
+        return (b'ISTC' + struct.pack('<IIIII', 1, 0, w, 4, 100) + b'BGRA' + bytes(8)).ljust(40, b'\0') + name.encode().ljust(128, b'\0') + \
+            struct.pack('<4I', 4, 0, 0, len(body)) + b'tlv.' + body
+
+    def car(self, icon=b'one', photo=b'photo', name='icon.svg', atlas=b'a', header=b'header', facet=b'icon', w=4, extra=(), code=b'MLEC'):
+        trees = {'RENDITIONS': [(b'k1', self.csi(name, icon, w, code)), (b'k2', self.csi('photo.png', photo)),
+                                (b'k3', self.csi('ZZZZPackedAsset-1.0.0-gamut0', atlas))] + list(extra), 'FACETKEYS': [(facet, b'\0' * 6)]}
+        blocks = [b'', header, struct.pack('<4s2I', b'tmfk', 0, 1) + struct.pack('<I', 17)]; at = {'CARHEADER': 1, 'KEYFORMAT': 2}
+        def add(b): blocks.append(b); return len(blocks) - 1
+        for n, items in trees.items():
+            leaf = add(struct.pack('>2H2I', 1, len(items), 0, 0) + b''.join(struct.pack('>2I', add(v), add(k)) for k, v in items))
+            at[n] = add(b'tree' + struct.pack('>2I', 1, leaf))
+        data = bytearray(512); table = []
+        for b in blocks: table.append((len(data), len(b))); data += b
+        index = len(data); data += struct.pack('>I', len(table)) + b''.join(struct.pack('>2I', *t) for t in table)
+        names = len(data); data += struct.pack('>I', len(at)) + b''.join(struct.pack('>IB', i, len(n)) + n.encode() for n, i in at.items())
+        data[:28] = b'BOMStore' + struct.pack('>5I', 1, len(blocks), index, 0, names)
+        return bytes(data)
+
+    def check(self, theirs, again, ours=None, strict=False):
+        ours = ours or self.car(); ref = tool.car_manifest(ours); ref['redrawn'] = tool.redrawn_pictures(ours, again)
+        notes, failures, st = [], [], collections.defaultdict(int); st['image_rules'] = set()
+        tool.check_car('Assets.car', theirs, json.loads(json.dumps(ref)), strict, notes, failures, st)
+        return notes, failures
+
+    def test_the_same_drawing_in_a_redrawing_passes(self):
+        for kw in (dict(icon=b'two'), dict(name='icon.pdf', icon=b'two'), dict(atlas=b'b')):
+            with self.subTest(kw):
+                ours = self.car(**{k: v for k, v in kw.items() if k == 'name'})
+                notes, failures = self.check(self.car(**kw), [self.car(icon=b'three'), self.car(**kw)], ours)
+                self.assertEqual(failures, []); self.assertIn('rule 21', notes[0])
+
+    def test_two_pictures_from_two_redrawings_pass(self):
+        notes, failures = self.check(self.car(icon=b'two', atlas=b'b'), [self.car(icon=b'two'), self.car(atlas=b'b')])
+        self.assertEqual(failures, []); self.assertIn('2 picture(s)', notes[0])
+
+    def test_without_it_or_with_another_drawing_fails(self):
+        for again in ([], [self.car()], [self.car(icon=b'twi')], [b'not a catalog'], [self.car(icon=b'two')[:-9]]):
+            with self.subTest(len(again)): self.assertTrue(self.check(self.car(icon=b'two'), again)[1])
+
+    def test_strict_fails(self):
+        self.assertTrue(self.check(self.car(icon=b'two'), [self.car(icon=b'two')], strict=True)[1])
+
+    def test_a_catalog_that_differs_in_anything_else_is_no_redrawing(self):
+        for kw in (dict(photo=b'other'), dict(header=b'another'), dict(facet=b'other'), dict(w=8), dict(name='other.svg'),
+                   dict(extra=[(b'k4', b'more')]), dict(code=b'RAWD')):
+            with self.subTest(kw):
+                self.assertEqual(tool.redrawn_pictures(self.car(), [self.car(**{'icon': b'two', **kw})]), {})
+                self.assertTrue(self.check(self.car(icon=b'two'), [self.car(**{'icon': b'two', **kw})])[1])
+
+    def test_only_drawings_never_a_photo_or_data(self):
+        self.assertTrue(self.check(self.car(photo=b'evil'), [self.car(photo=b'evil')])[1])
+        for n in ('icon.png', 'svg', 'icon.svg.png'):
+            self.assertTrue(self.check(self.car(name=n, icon=b'two'), [self.car(name=n, icon=b'two')], self.car(name=n))[1], n)
+
+    def test_another_change_beside_it_still_fails(self):
+        notes, failures = self.check(self.car(icon=b'two', photo=b'evil'), [self.car(icon=b'two')])
+        self.assertIn('photo.png differs', failures[0]); self.assertEqual(notes, [])
+
+    def test_the_picture_of_another_key_does_not_count(self):
+        a = self.csi('icon.svg', b'x'); b = self.csi('icon.svg', b'y')
+        ours, again, theirs = (self.car(extra=[(b'k4', v), (b'k5', w)]) for v, w in ((a, a), (a, b), (b, a)))
+        self.assertTrue(self.check(theirs, [again], ours)[1])
+
+    def test_redraw_runs_the_commands_of_the_log(self):
+        with tempfile.TemporaryDirectory() as d:
+            dev = os.path.join(d, 'X code.app/Contents/Developer'); os.makedirs(dev + '/usr/bin'); act = dev + '/usr/bin/actool'
+            with open(act, 'w') as f:
+                f.write('#!/bin/sh\necho "$DEVELOPER_DIR|$*" >> "%s/calls"\nwhile [ "$1" != --compile ]; do shift; done\necho car > "$2/Assets.car"\n' % d)
+            os.chmod(act, 0o755); cat = os.path.join(d, 'My Images.xcassets'); os.makedirs(cat); q = lambda x: x.replace(' ', '\\ ')
+            line = f'    {q(act)} {q(cat)} --compile {d}/built --export-dependency-info {d}/dep --platform iphoneos\n'
+            log = os.path.join(d, 'build.log'); out = os.path.join(d, 'again')
+            def run(text, o=out):
+                with open(log, 'w') as f: f.write(text)
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                    return tool.cmd_redraw(argparse.Namespace(log=log, out=o, times=3, jobs=2))
+            self.assertEqual(run('CompileAssetCatalog\n' + line + line), 0)
+            calls = open(d + '/calls').read().splitlines(); self.assertEqual(len(calls), 3)
+            self.assertTrue(all(c.startswith(dev + '|' + cat + ' --platform iphoneos --compile ' + out) for c in calls), calls)
+            self.assertFalse(os.path.exists(d + '/built')); self.assertFalse(os.path.exists(d + '/dep'))
+            self.assertEqual(len(tool.redrawn_catalogs([out])), 1)          # the same content once
+            with self.assertRaises(SystemExit): run(line)                   # never into an existing folder
+            with self.assertRaises(SystemExit): run('no command here', d + '/b')
+            with self.assertRaises(SystemExit): run(line.replace('My\\ Images', 'Gone'), d + '/c')
+            with self.assertRaises(SystemExit): tool.redrawn_catalogs([d + '/nowhere'])
+
+class SmallPicture(unittest.TestCase):
+    """Rule 22: a picture drawn from an SVG or PDF may differ in a thin sliver along the lines of its drawing, and is named."""
+    LINES = b'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 40 40"><path d="M0 0.5H40M0 17.5h40M0 37.5L40 37.5"/></svg>'
+    PDF = (b'%PDF-1.4\n1 0 obj\n<</Type/Page/MediaBox [0 0 40 40]/Contents 2 0 R>>\nendobj\n'
+           b'2 0 obj\n<</Length 53>>\nstream\n0 39.5 m 40 39.5 l S 0 22.5 m 40 22.5 l S 0 2.5 m 40 2.5 l S\nendstream\nendobj\n').replace(b'/Length 53', b'/Length 68')
+
+    def pic(self, change=(), w=40, h=40, clear=0, fmt=b'BGRA', name='icon.svg', by=90, tlv=b'tlv.', scale=100):
+        n = 2 if fmt == b' 8AG' else 4; px = bytearray(b'\x64' * (n - 1) + b'\xff') * (w * h)
+        px[:n * clear] = bytes(n * clear)
+        for i in change: px[n * i] = px[n * i] + by
+        body = b'MLEC' + struct.pack('<3I', 0, 0, 1) + bytes(px)
+        return (b'ISTC' + struct.pack('<IIIII', 1, 0, w, h, scale) + fmt + bytes(8)).ljust(40, b'\0') + name.encode().ljust(128, b'\0') + \
+            struct.pack('<4I', 4, 0, 0, len(body)) + tlv + body
+
+    def csi(self, name, body, w=4, kind=b'MLEC'):
+        return body if body[:4] == b'ISTC' else Redrawn.csi(self, name, body, w, kind)
+
+    car = Redrawn.car
+
+    def small(self, theirs, ours=None, strict=False, own=True, keep=('icon.svg', 'icon.pdf'), break_=False, drawing=None):
+        o = self.car(icon=ours or self.pic()); ref = tool.car_manifest(o, None if own else {}); notes, failures = [], []
+        st = collections.defaultdict(int); st['image_rules'] = set(); tool.REF_CARS.clear()
+        with tempfile.TemporaryDirectory() as d, unittest.mock.patch.dict(tool.IMAGE_CTX, source_root=d if drawing != b'' else None):
+            os.makedirs(d + '/A.xcassets/icon.imageset')
+            for n, b in (('icon.svg', drawing or self.LINES), ('icon.pdf', drawing or self.PDF)):
+                with open(d + '/A.xcassets/icon.imageset/' + n, 'wb') as f: f.write(b)
+            if not own: ref['pictures'] = tool.kept_pictures(o, set(keep)); tool.IMAGE_CTX['source_root'] = None
+            if break_: ref['pictures'] = {k: dict(e, picture=base64.b64encode(theirs).decode()) for k, e in ref['pictures'].items()}
+            if own: tool.REF_CARS['Assets.car'] = o
+            try: tool.check_car('Assets.car', self.car(icon=theirs), json.loads(json.dumps(ref)), strict, notes, failures, st)
+            finally: tool.REF_CARS.clear()
+        return notes, failures
+
+    def drawn(self, body, size=40): return b'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 %d %d">%s</svg>' % (size, size, body)
+
+    def big(self, change, drawing, scale=200, w=200):    # 40000 pixels: 200 are 0.5%
+        return self.small(self.pic([y * w + x for x, y in change], w, w, scale=scale), self.pic(w=w, h=w, scale=scale), drawing=self.drawn(drawing, w))[1]
+
+    def test_only_along_the_lines_of_the_drawing(self):
+        line = b'<path d="M0 100H200"/>'; row = lambda y, n=50, x=20: [(x + i, y) for i in range(n)]
+        self.assertEqual(self.big(row(100), line), []); self.assertEqual(self.big(row(103), line), []); self.assertEqual(self.big(row(96), line), [])
+        for y in (95, 104, 20): self.assertIn('farther than 4 pixels', self.big(row(y), line)[0])
+        self.assertIn('farther than 4 pixels', self.big(row(100) + [(150, 50)], line)[0])                 # one dot elsewhere
+
+    def test_a_sliver_is_long_and_thin(self):
+        line = b'<path d="M0 100H200"/>'; block = lambda n, t, y=99: [(20 + i, y + j) for i in range(n) for j in range(t)]
+        self.assertEqual(self.big(block(45, 2), line), []); self.assertEqual(self.big(block(20, 2), line), [])
+        self.assertIn('not a sliver', self.big(block(19, 2), line)[0]); self.assertIn('not a sliver', self.big(block(5, 4, 98), line)[0])
+        self.assertEqual(self.big(block(40, 4, 98), line), []); self.assertIn('5 pixels thick (rule 22)', self.big(block(60, 5, 97), b'<path d="M0 100H300"/>', w=300)[0])
+        self.assertIn('2 pixels thick', self.big(block(45, 2), line, scale=100)[0])                       # 1x: one pixel only
+
+    def test_not_where_lines_crowd(self):
+        many = b''.join(b'<path d="M0 %dH200"/>' % y for y in range(60, 141, 6)); block = [(20 + i, 98 + j) for i in range(45) for j in range(2)]
+        self.assertIn('crowd', self.big(block, many)[0]); self.assertEqual(self.big(block, b'<path d="M0 100H200"/>'), [])
+
+    def test_without_the_drawing_or_with_an_unreadable_one_fails(self):
+        self.assertIn('needs --source-root', self.small(self.pic([3]), drawing=b'')[1][0])
+        for d in (b'no xml', b'<svg/>', self.drawn(b'<path d="M0 0 L"/>'), self.drawn(b'<path d="M0 0 X 3 4"/>'), b'<!DOCTYPE svg [<!ENTITY a "b">]>' + self.LINES,
+                  self.drawn(b'<g transform="twist(3)"><path d="M0 0H40"/></g>'), self.drawn(b'<g id="a"><use href="#b"/></g><g id="b"><use href="#a"/><path d="M0 0H40"/></g>')):
+            with self.subTest(d): self.assertIn('cannot be read', self.small(self.pic([3]), drawing=d)[1][0])
+        self.assertIn('cannot be read', self.small(self.pic([3], name='icon.pdf'), self.pic(name='icon.pdf'), drawing=b'%PDF-1.4 nothing')[1][0])
+        self.assertIn('farther than', self.small(self.pic([3]), drawing=self.drawn(b'<text x="0" y="3">a</text>'))[1][0])
+
+    def test_outlines_of_shapes(self):
+        def near(body, *points):
+            q = tool.svg_outlines(self.drawn(body, 100), 100, 100)
+            return [tool.sliver_problem({p}, q, 100, 100, 2) is None for p in points]
+        self.assertEqual(near(b'<circle cx="50" cy="50" r="30"/>', (80, 50), (50, 20), (50, 50)), [True, True, False])
+        self.assertEqual(near(b'<ellipse cx="50" cy="50" rx="30" ry="10"/>', (80, 50), (50, 40), (50, 20)), [True, True, False])
+        self.assertEqual(near(b'<rect x="10" y="10" width="80" height="40"/>', (10, 10), (90, 30), (50, 30)), [True, True, False])
+        self.assertEqual(near(b'<rect x="10" y="10" width="80" height="80" rx="40"/>', (50, 10), (10, 50), (12, 12)), [True, True, False])
+        self.assertEqual(near(b'<line x1="0" y1="50" x2="100" y2="50" stroke="red" stroke-width="40"/>', (50, 30), (50, 70), (50, 50), (50, 40)), [True, True, True, False])
+        self.assertEqual(near(b'<polygon points="10,10 90,10 90,90"/>', (50, 10), (50, 50), (20, 80)), [True, True, False])
+        self.assertEqual(near(b'<g transform="translate(50 0) scale(2)"><path d="M10 10v20"/></g>', (70, 40), (10, 20)), [True, False])
+        self.assertEqual(near(b'<g transform="rotate(90 50 50)"><path d="M10 50H90"/></g>', (50, 20), (20, 50)), [True, False])
+        self.assertEqual(near(b'<path d="M10 50A40 40 0 0 1 90 50"/>', (50, 10), (50, 90)), [True, False])
+        self.assertEqual(near(b'<path d="M10 50Q50 -30 90 50"/>', (50, 10), (50, 30)), [True, False])
+        self.assertEqual(near(b'<path d="m10 50c0-40 80-40 80 0s-80 40-80 0z"/>', (50, 20), (50, 80), (50, 50)), [True, True, False])
+        self.assertEqual(near(b'<defs><path id="a" d="M0 0V9"/></defs><use href="#a" x="60" y="60"/>', (60, 65), (60, 30)), [True, False])
+
+    def test_a_drawing_with_endless_uses_stops(self):
+        body = b'<path id="g0" d="M0 0H9"/>' + b''.join(b'<g id="g%d">%s</g>' % (i, b'<use href="#g%d"/>' % (i - 1) * 10) for i in range(1, 12))
+        with self.assertRaises(ValueError): tool.svg_outlines(self.drawn(body), 40, 40)
+
+    def test_at_the_limit_passes_and_is_named(self):       # 1600 pixels: 8 are 0.5%
+        for own in (True, False):
+            notes, failures = self.small(self.pic(range(8)), own=own); self.assertEqual(failures, [])
+            self.assertIn('rule 22', notes[0]); self.assertIn('icon.svg (8 of 1600 pixels)', notes[0])
+            f = self.small(self.pic(range(9)), own=own)[1]; self.assertEqual(len(f), 1); self.assertIn('9 of 1600', f[0])
+
+    def test_one_level_everywhere_is_no_difference_two_are(self):
+        self.assertIn('(0 of 1600 pixels)', self.small(self.pic(range(1600), by=1))[0][0]); self.assertTrue(self.small(self.pic(range(1600), by=2))[1])
+
+    def test_only_visible_pixels_count(self):
+        o = self.pic(clear=1400)                            # 200 visible: 1 pixel is 0.5%
+        self.assertEqual(self.small(self.pic([1500], clear=1400), o)[1], []); self.assertIn('2 of 200', self.small(self.pic([1500, 1501], clear=1400), o)[1][0])
+        self.assertTrue(self.small(self.pic(), o)[1])       # something drawn where ours is empty
+
+    def test_gray_pictures_and_pdf(self):
+        self.assertEqual(self.small(self.pic([3], fmt=b' 8AG'), self.pic(fmt=b' 8AG'))[1], []); self.assertTrue(self.small(self.pic(range(9), fmt=b' 8AG'), self.pic(fmt=b' 8AG'))[1])
+        notes, failures = self.small(self.pic([700], name='icon.pdf'), self.pic(name='icon.pdf')); self.assertEqual(failures, []); self.assertIn('rule 22', notes[0])
+        self.assertTrue(self.small(self.pic(range(700, 709), name='icon.pdf'), self.pic(name='icon.pdf'))[1])
+
+    def test_half_float_pictures(self):
+        def f(change=(), to=0.5, alpha=1.0):
+            px = [0.25, 0.25, 0.25, alpha] * 1600
+            for i in change: px[4 * i] = to
+            body = b'MLEC' + struct.pack('<3I', 0, 0, 1) + struct.pack(f'<{len(px)}e', *px)
+            return (b'ISTC' + struct.pack('<IIIII', 1, 0, 40, 40, 100) + b'WBGR' + bytes(8)).ljust(40, b'\0') + b'icon.svg'.ljust(128, b'\0') + struct.pack('<4I', 4, 0, 0, len(body)) + b'tlv.' + body
+        notes, failures = self.small(f(range(8)), f()); self.assertEqual(failures, []); self.assertIn('8 of 1600', notes[0])
+        self.assertTrue(self.small(f(range(9)), f())[1]); self.assertTrue(self.small(f(range(9), float('nan')), f())[1])
+        self.assertEqual(self.small(f(range(1600), 0.25 + 0.9 / 255), f())[1], []); self.assertTrue(self.small(f(range(1600), 0.25 + 1.5 / 255), f())[1])
+        self.assertTrue(self.small(f([1], alpha=0.0), f(alpha=0.0))[1])       # nothing visible: no pixel may differ
+
+    def test_strict_other_names_formats_and_headers_fail(self):
+        self.assertTrue(self.small(self.pic([3]), strict=True)[1])
+        for kw in (dict(name='icon.png'), dict(name='ZZZZPackedAsset-1.0.0-gamut0'), dict(fmt=b'61AG'), dict(name='icon.svg.png')):
+            with self.subTest(kw): self.assertTrue(self.small(self.pic([3], **kw), self.pic(**kw))[1])
+        for kw in (dict(name='other.svg'), dict(w=80, h=20), dict(tlv=b'vlt.'), dict(fmt=b'RGBA')):
+            with self.subTest(kw): self.assertTrue(self.small(self.pic([3], **kw))[1])
+
+    def test_a_manifest_without_the_picture_or_with_another_one_fails(self):
+        self.assertTrue(self.small(self.pic([3]), own=False, keep=())[1]); self.assertTrue(self.small(self.pic(range(900)), own=False, break_=True)[1])
+
+    def test_a_manifest_may_only_hold_its_own_picture(self):
+        car = tool.car_manifest(self.car(icon=self.pic())); k = next(k for k, v in tool.BOM(self.car(icon=self.pic())).tree('RENDITIONS') if v == self.pic()).hex()
+        b = lambda x: base64.b64encode(x).decode(); good = dict(picture=b(self.pic()), drawings=[['a/icon.svg', b(self.LINES)]]); car['pictures'] = {k: good}
+        man = dict(format=tool.FORMAT, files={'Assets.car': dict(sha256='0' * 64, car=car)}, links={}, bundle_id='a', version='1', build='1'); self.assertIsNone(tool.manifest_problem(man))
+        for bad in ({k: dict(good, picture=b(self.pic([3])))}, {'00': good}, {k: dict(good, picture='no base64!')}, {k: 5}, {k: b(self.pic())}, {k: dict(good, drawings=[])},
+                    {k: dict(good, drawings=[['a', 'no base64!']])}, {k: dict(good, drawings=[[3, b(b'x')]])}, {k: dict(picture=good['picture'])}):
+            with self.subTest(bad): car['pictures'] = bad; self.assertIn('not the picture of this build', tool.manifest_problem(man))
+
+    def test_another_change_beside_it_still_fails(self):
+        o = self.car(icon=self.pic()); ref = tool.car_manifest(o); notes, failures, st = [], [], collections.defaultdict(int); st['image_rules'] = set(); tool.REF_CARS['Assets.car'] = o
+        ref['pictures'] = {k.hex(): dict(picture='', drawings=[['a', base64.b64encode(self.LINES).decode()]]) for k, v in tool.BOM(o).tree('RENDITIONS')}
+        try: tool.check_car('Assets.car', self.car(icon=self.pic([3]), photo=b'evil'), ref, False, notes, failures, st)
+        finally: tool.REF_CARS.clear()
+        self.assertTrue(failures); self.assertEqual(notes, [])
 
 
 class Formats(unittest.TestCase):
