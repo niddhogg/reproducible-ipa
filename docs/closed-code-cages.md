@@ -14,9 +14,15 @@ inside a process.
 
 We showed this with a throwaway notes app: a linked "analytics SDK", called only as `start()`, read the app's
 encryption key from the Keychain and from memory and decrypted the note the app had only shown as ciphertext. On
-iPhone, Apple Watch and Mac alike. The same SDK moved into a separate process on the Mac reached nothing.
+iPhone, Apple Watch and Mac alike. The same SDK moved into a separate process on the Mac reached neither the key
+nor the note. (That was a plain second process: it still had the network.)
 
 An App Store app on iPhone cannot start a process of its own. Two cages are left, and both hold when used correctly.
+
+**Neither can hold a native library.** The closed code has to be JavaScript or WebAssembly. An app that uses a closed
+native SDK (`.framework`, `.a`) cannot cage it as it is; it has to replace it with such a version, if there is one. An
+app extension is not a way out either: it runs in its own process, but its network cannot be taken away, and the app
+cannot start it when it needs it.
 
 ## Cage 1: a WebView (separate process)
 
@@ -33,9 +39,9 @@ What it does **not** close by itself:
 - **The bridge.** Whatever the app's own handlers pass into the page, the closed code has. Keep the channel narrow
   (for analytics: an event name, never the user's data) and accept only a fixed message shape back.
 
-Good for: closed SDKs of any size, including ones with UI and camera (`getUserMedia`), and whole closed user
-interfaces. A larger test of the same cage, a full Flutter interface built for the web, held 74 ways out where the
-uncaged version leaked about 45.
+Good for: SDKs that also have a web version, including ones with UI and camera (`getUserMedia`), and whole closed user
+interfaces built for the web. A larger test of the same cage, a full Flutter interface built for the web, held 74 ways
+out where the uncaged version leaked about 45.
 
 Costs: one more process (tens of MB), slower first start; Lockdown Mode disables WebAssembly in every WebView, so an
 app needs a plain fallback screen for it.
@@ -80,5 +86,13 @@ five), **MATCH · BLACK BOX** (closed code linked in), **NO MATCH**.
 ## Who does this today
 
 Of the 20 large privacy-relevant apps we check, none: every closed library we found (Braze, Sumsub, Veriff, a
-key-sharing library, Google reCAPTCHA, Setapp) is linked into the app with its full rights. For most of them a cage
-was technically possible: identity checks and analytics have web versions, key math can be WebAssembly.
+key-sharing library, Google reCAPTCHA, Setapp) is native code linked into the app with its full rights, and none can be
+caged as it is. What replacing it would take:
+
+| Library | Version that can run in a cage |
+|---|---|
+| Sumsub, Veriff (identity checks) | the vendor's web version |
+| Braze (customer messaging) | the vendor's web version, without push notifications |
+| Key-sharing library | would have to be built as WebAssembly |
+| Google reCAPTCHA | Google's web version, and the app's server has to accept its answers |
+| Setapp (subscription check) | none that we know of |
